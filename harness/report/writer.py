@@ -75,6 +75,9 @@ class ReportWriter:
             lines.append(f"Run ID: {run.run_id}")
             lines.append(f"Run dir: {run.run_dir}")
             lines.append(f"Run status: {run.manifest.status}")
+            aborted = run.manifest.metadata.get("aborted")
+            if aborted:
+                lines.append(f"Aborted: {aborted}")
             lines.append("")
 
             if results or not_run:

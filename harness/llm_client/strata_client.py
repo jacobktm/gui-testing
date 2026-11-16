@@ -51,7 +51,7 @@ class StrataClient(LlmClient):
         if self.client:
             return
         if not self.host or not self.port:
-            print("ERROR: No Strata host or port.")
+            print("ERROR: No Strata host or port.", flush=True)
             return
         # The handle is the completions URL; truthy = connected.
         self.client = f"http://{self.host}:{self.port}/v1/chat/completions"
@@ -67,10 +67,10 @@ class StrataClient(LlmClient):
     def send_message(self, content: str, images: list | None = None,
                      options: dict | None = None):
         if not self.model:
-            print("ERROR: No model.")
+            print("ERROR: No model.", flush=True)
             return None
         if not self.client:
-            print("ERROR: Not connected!!")
+            print("ERROR: Not connected!!", flush=True)
             return None
 
         parts = [{"type": "text", "text": content}]
@@ -81,7 +81,7 @@ class StrataClient(LlmClient):
                     "image_url": {"url": self._image_data_uri(str(image))},
                 })
             except Exception as e:
-                print(f"ERROR: Strata: failed to read image {image}: {e}")
+                print(f"ERROR: Strata: failed to read image {image}: {e}", flush=True)
                 return None
 
         payload = json.dumps({
@@ -105,5 +105,5 @@ class StrataClient(LlmClient):
                 return None
             return str(content_out)
         except Exception as e:
-            print(f"ERROR: Strata request failed: {e}")
+            print(f"ERROR: Strata request failed: {e}", flush=True)
             return None

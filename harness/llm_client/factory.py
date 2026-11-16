@@ -22,7 +22,7 @@ def get_llm_client() -> OllamaClient | StrataClient:
     elif provider == "ollama":
         client = OllamaClient()
     else:
-        print(f"ERROR: Unknown LLM provider {provider!r}; using ollama.")
+        print(f"ERROR: Unknown LLM provider {provider!r}; using ollama.", flush=True)
         client = OllamaClient()
     try:
         client.connect()

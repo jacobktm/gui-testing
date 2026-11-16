@@ -117,9 +117,17 @@ After reboot and autologin:
 - `conftest.py` loads the previous run
 - Tests completed before reboot are skipped (outcome overridden)
 - Remaining tests execute
-- Attempts are capped (default 12 boots). On the cap the unit disables itself
-  and leaves `<run_dir>/resume/GAVE_UP` behind so the give-up is visible in the
-  run directory.
+- Boot budget: each collected reboot test costs exactly one boot, so the cap is
+  derived at collection time — `attempt_budget(reboot_tests)` = reboot tests + 8,
+  clamped to 12..80 (a 13-item Pop!_OS 22.04 switchable run gets 21, not 12).
+  The real loop guard is forward progress: `<run_dir>/resume/completed.json` is
+  counted before every attempt, and `NO_PROGRESS_LIMIT` (3) consecutive boots
+  that complete nothing new end the run.
+- On give-up the unit disables itself, writes a readable
+  `<run_dir>/resume/GAVE_UP.txt` (reason, boot count, verdicts so far, which
+  items were still in `"phase": "rebooting"`), keeps the `GAVE_UP` marker,
+  regenerates the report with `python -m harness.report <run-dir> "<reason>"`
+  and restores the idle/lock settings it changed.
 - `conftest.py` refreshes the run marker (`~/.local/share/gui-testing/run-active`)
   on every boot, which keeps boot-time recovery from cleaning up a live run.
 

@@ -8,8 +8,11 @@ from .base import LlmClient, request_slot
 __all__ = ["OllamaClient"]
 
 # Requests time out instead of hanging the suite forever; the ollama SDK
-# passes this through to httpx.
-_DEFAULT_TIMEOUT = 120.0
+# passes this through to httpx.  Generous on purpose: requests are queued
+# behind every machine testing in parallel against the same server, so a
+# vision request can sit waiting and still be healthy.  A 120s budget showed
+# up in runs as "request failed: timed out" -> an empty detection response.
+_DEFAULT_TIMEOUT = 300.0
 
 
 class OllamaClient(LlmClient):
@@ -26,7 +29,7 @@ class OllamaClient(LlmClient):
         if self.client:
             return
         if not self.ip or not self.port:
-            print("ERROR: No IP or port.")
+            print("ERROR: No IP or port.", flush=True)
             return
         self.client = Client(host=f"http://{self.ip}:{self.port}",
                              timeout=self.timeout)
@@ -34,10 +37,10 @@ class OllamaClient(LlmClient):
     def send_message(self, content: str, images: list | None = None,
                      options: dict | None = None):
         if not self.model:
-            print("ERROR: No model.")
+            print("ERROR: No model.", flush=True)
             return None
         if not self.client:
-            print("ERROR: Not connected!!")
+            print("ERROR: Not connected!!", flush=True)
             return None
 
         # The SDK base64-encodes image file paths itself.
@@ -55,5 +58,5 @@ class OllamaClient(LlmClient):
                 return response["message"]["content"]
             return None
         except Exception as e:
-            print(f"ERROR: Ollama request failed: {e}")
+            print(f"ERROR: Ollama request failed: {e}", flush=True)
             return None

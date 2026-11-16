@@ -7,6 +7,9 @@ import pytest
 
 from harness.artifacts import KeepFailures, KeepLast, RetentionPlan, RunArtifacts
 from harness.reboot import (
+    ATTEMPT_OVERHEAD,
+    NO_PROGRESS_LIMIT,
+    attempt_budget,
     finish_reboot,
     load_completed,
     prepare_reboot,
@@ -113,6 +116,8 @@ def _finalize_run(config) -> None:
         print(f"report: could not load completed ledger: {error}", flush=True)
     results.update(getattr(config, "_gui_pytest_results", {}))
     collected = list(getattr(config, "_gui_collected_nodeids", []))
+    if not collected:
+        collected = list(run.manifest.metadata.get("pytest_collected") or [])
     not_run = [nodeid for nodeid in collected if nodeid not in results]
 
     counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
@@ -312,6 +317,15 @@ def pytest_collection_finish(session):
         mark_run_active(run.run_dir)
     except Exception as error:
         print(f"GUI testing: run marker failed: {error}", flush=True)
+    # Record what this run collects.  A boot that reboots never reaches
+    # sessionfinish, so without this the report of an aborted run cannot say
+    # which tests never ran — and "not run" is exactly what a truncated
+    # switchable-graphics run needs spelled out.
+    try:
+        run.manifest.metadata["pytest_collected"] = list(getattr(config, "_gui_collected_nodeids", []))
+        run._save()
+    except Exception as error:
+        print(f"GUI testing: could not record collection: {error}", flush=True)
     # On a resumed run the autologin config and resume unit are already in
     # place from the initial run, so skip the (privileged) setup step.
     if config._gui_resume_requested or getattr(config, "_gui_resumed", False):
@@ -319,6 +333,13 @@ def pytest_collection_finish(session):
         return
     # If pytest.sh already did the privileged autologin setup, only install
     # the resume unit here (no sudo needed).
+    budget = attempt_budget(len(config._gui_reboot_items))
+    print(
+        f"GUI testing: resume budget {budget} boots "
+        f"({len(config._gui_reboot_items)} reboot tests + {ATTEMPT_OVERHEAD} overhead); "
+        f"gives up after {NO_PROGRESS_LIMIT} boots that complete no test",
+        flush=True,
+    )
     if os.environ.get("GUI_TESTING_SETUP_DONE") == "1":
         try:
             from harness.reboot import install_resume_unit
@@ -327,6 +348,7 @@ def pytest_collection_finish(session):
                 pytest_args=list(sys.argv[1:]),
                 workdir=os.getcwd(),
                 python=sys.executable,
+                max_attempts=budget,
             )
             config._gui_reboot_setup = None
             if not plan.installed:
@@ -340,6 +362,7 @@ def pytest_collection_finish(session):
             pytest_args=list(sys.argv[1:]),
             workdir=os.getcwd(),
             python=sys.executable,
+            max_attempts=budget,
         )
     except Exception as error:  # preparation is best-effort; never fail the run
         config._gui_reboot_error = f"{type(error).__name__}: {error}"

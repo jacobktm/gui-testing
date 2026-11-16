@@ -27,7 +27,15 @@ import pwd
 import subprocess
 import sys
 
-from .autostart import ResumePlan, install_resume_unit, remove_resume_unit
+from .autostart import (
+    ATTEMPT_OVERHEAD,
+    MIN_ATTEMPT_BUDGET,
+    NO_PROGRESS_LIMIT,
+    ResumePlan,
+    attempt_budget,
+    install_resume_unit,
+    remove_resume_unit,
+)
 from .helper import HELPER_PATH, UNIT_FILE_NAME, priv_cleanup_sudoers, priv_cleanup_unit
 from .idle import disable_idle, restore_idle, save_idle_state
 from .resume import (
@@ -57,6 +65,7 @@ __all__ = [
     "DesktopSession",
     "RebootSetup",
     "ResumePlan",
+    "attempt_budget",
     "detect_desktop",
     "detect_display_manager",
     "detect_gui_user",
@@ -118,6 +127,7 @@ def prepare_reboot(
     pytest_args: list[str] | None = None,
     workdir: Path | str | None = None,
     python: str | None = None,
+    max_attempts: int = MIN_ATTEMPT_BUDGET,
 ) -> RebootSetup:
     """Enable autologin and install the pytest resume unit for ``run_dir``."""
     session = detect_session(username)
@@ -128,6 +138,7 @@ def prepare_reboot(
         pytest_args=pytest_args,
         workdir=workdir,
         python=python,
+        max_attempts=max_attempts,
     )
     return RebootSetup(session=session, autologin=autologin, resume=resume)
 

@@ -66,16 +66,11 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
         gui_wf = None
         try:
             from .gui import System76PowerGUIWorkflow
-            import time
 
             gui_wf = System76PowerGUIWorkflow(artifacts=self.artifacts)
-            opened = gui_wf.open_power_settings(os_id)
-            if not opened.success:
-                # detect_graphics_mode dismisses and re-opens the panel itself,
-                # up to 5 attempts — a transient open failure right after a
-                # reboot is not fatal yet.
-                print(f"  [gui_verify] open failed: {opened.summary}; letting detection retry", flush=True)
-            time.sleep(6)
+            # No open here: detect_graphics_mode clears and opens the panel at
+            # the start of every attempt, so opening first only doubles the
+            # click sequence (~6s and a second tray toggle per transition).
             kwargs = {"os_id": os_id, "target": target}
             if detect_item_id:
                 kwargs["item_id"] = detect_item_id

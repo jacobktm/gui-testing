@@ -25,6 +25,7 @@ from .recovery import RESUME_GAVE_UP_NAME
 
 __all__ = [
     "ResumePlan",
+    "attempt_budget",
     "build_pytest_args",
     "build_resume_script",
     "install_resume_unit",
@@ -35,11 +36,31 @@ __all__ = [
 
 # Single source of truth: the privileged helper allowlists unit removal by name.
 UNIT_NAME = UNIT_FILE_NAME
-# Each attempt is a full boot; 12 covers legitimate multi-boot runs with room
-# to spare while keeping a broken loop short.  (The attempt count lives in the
-# generated script's ``resume/attempts`` file, maintained by that wrapper
-# script alone.)
-MAX_ATTEMPTS = 12
+#: Boots a run may take *without* the suite collecting a single reboot test:
+#: the first boot, reboots that belong to no collected item (graphics restore,
+#: finalization) and a margin for the odd retry.
+ATTEMPT_OVERHEAD = 8
+#: A switchable-graphics run on Pop!_OS 22.04 needs one boot per transition, so
+#: a budget below this just gets in the way of hardware we know works.
+MIN_ATTEMPT_BUDGET = 12
+#: Backstop for a suite that collects an absurd number of reboot tests (or for a
+#: resume loop that keeps rebooting while making no progress at all).  The real
+#: loop guard is progress, not this ceiling.
+MAX_ATTEMPT_BUDGET = 80
+#: Consecutive boots that complete nothing new before the run gives up.  This is
+#: the guard that actually means something: one boot per reboot test is normal,
+#: three boots in a row that finished nothing is a wedge.
+NO_PROGRESS_LIMIT = 3
+
+
+def attempt_budget(reboot_items: int) -> int:
+    """Resume boots a run is allowed, derived from what collection found.
+
+    Each collected reboot test costs exactly one boot (the reboot kills pytest,
+    and the next boot resumes from persisted state), so a fixed number of
+    attempts silently truncates long suites: a 22.04 switchable run needs 13.
+    """
+    return max(MIN_ATTEMPT_BUDGET, min(MAX_ATTEMPT_BUDGET, int(reboot_items) + ATTEMPT_OVERHEAD))
 
 
 @dataclass(frozen=True)
@@ -85,7 +106,8 @@ def build_resume_script(
     workdir: Path | str | None = None,
     python: str | None = None,
     username: str | None = None,
-    max_attempts: int = MAX_ATTEMPTS,
+    max_attempts: int = MIN_ATTEMPT_BUDGET,
+    no_progress_limit: int = NO_PROGRESS_LIMIT,
 ) -> str:
     """Render the shell wrapper that the systemd unit executes."""
     run_dir = Path(run_dir)
@@ -95,8 +117,14 @@ def build_resume_script(
         [shlex.quote(python), "-m", "pytest", *[shlex.quote(arg) for arg in pytest_args]]
     )
     attempts_file = Path(run_dir) / "resume" / "attempts"
+    completed_file = Path(run_dir) / "resume" / "completed.json"
+    progress_file = Path(run_dir) / "resume" / "progress"
+    stalls_file = Path(run_dir) / "resume" / "stalls"
     quoted_run_dir = shlex.quote(str(run_dir))
     quoted_attempts = shlex.quote(str(attempts_file))
+    quoted_completed = shlex.quote(str(completed_file))
+    quoted_progress = shlex.quote(str(progress_file))
+    quoted_stalls = shlex.quote(str(stalls_file))
     quoted_workdir = shlex.quote(str(workdir))
     quoted_helper = shlex.quote(str(HELPER_PATH))
 
@@ -197,12 +225,54 @@ fi
 ATTEMPTS=$(cat {quoted_attempts} 2>/dev/null || echo 0)
 ATTEMPTS=$((ATTEMPTS + 1))
 echo "$ATTEMPTS" > {quoted_attempts}
-if [ "$ATTEMPTS" -gt {max_attempts} ]; then
-    echo "resume attempt limit reached ($ATTEMPTS > {max_attempts}); giving up" >&2
-    echo "RESUME LIMIT REACHED: this boot will idle (please intervene)" | tee -a "$LOG_FILE" >&2
+
+# How far the run has actually got, counted across every boot: one entry per
+# test that reached a verdict in resume/completed.json.  Booting is normal here
+# (one boot per reboot test), so the loop guard is forward progress, not boots.
+PROGRESS=$(grep -o '": "' {quoted_completed} 2>/dev/null | wc -l | tr -d ' ')
+[ -n "$PROGRESS" ] || PROGRESS=0
+PREV=$(cat {quoted_progress} 2>/dev/null || echo "")
+STALLS=$(cat {quoted_stalls} 2>/dev/null || echo 0)
+[ -n "$STALLS" ] || STALLS=0
+if [ -z "$PREV" ] || [ "$PROGRESS" -gt "$PREV" ]; then
+    STALLS=0
+else
+    STALLS=$((STALLS + 1))
+fi
+echo "$PROGRESS" > {quoted_progress}
+echo "$STALLS" > {quoted_stalls}
+
+if [ "$STALLS" -gt {no_progress_limit} ] || [ "$ATTEMPTS" -gt {max_attempts} ]; then
+    if [ "$ATTEMPTS" -gt {max_attempts} ]; then
+        GIVE_UP_REASON="attempt ceiling reached ($ATTEMPTS > {max_attempts})"
+    else
+        GIVE_UP_REASON="no test completed on $STALLS boots in a row"
+    fi
+    echo "resume giving up: $GIVE_UP_REASON" >&2
+    {{
+        echo "GUI testing run stopped: $GIVE_UP_REASON"
+        echo "run directory: {quoted_run_dir}"
+        echo "resume boots: $ATTEMPTS"
+        echo "tests completed so far: $PROGRESS"
+        echo "items left waiting on a reboot that never came:"
+        grep -rl '"phase": "rebooting"' {quoted_run_dir}/items 2>/dev/null | sed 's#.*/items/##; s#/.*##' | sort -u | sed 's#^#  #'
+        echo "Inspect the log, then continue by hand with: ./pytest.sh --resume-run {quoted_run_dir}"
+    }} | tee {quoted_run_dir}/resume/{RESUME_GAVE_UP_NAME}.txt >> "$LOG_FILE" 2>&1
     : > {quoted_run_dir}/resume/{RESUME_GAVE_UP_NAME}
+    # A report is still worth having when a run aborts: it says what passed and
+    # what never ran.  Best effort, the machine may be mid-teardown.
+    if [ -d {quoted_workdir} ]; then
+        cd {quoted_workdir}
+        if [ -f .venv/bin/python ]; then
+            . .venv/bin/activate 2>/dev/null || true
+        fi
+        python3 -m harness.report {quoted_run_dir} "$GIVE_UP_REASON" >> "$LOG_FILE" 2>&1 || true
+        # No pytest session will finish on this boot, so nothing else puts the
+        # screensaver/lock settings back.
+        python3 -c "from harness.reboot.idle import restore_idle; restore_idle()" >> "$LOG_FILE" 2>&1 || true
+    fi
     if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical "GUI Testing" "Resume attempt limit reached — run gave up." >/dev/null 2>&1 || true
+        notify-send -u critical "GUI Testing" "Run stopped: $GIVE_UP_REASON — see {quoted_run_dir}/resume/{RESUME_GAVE_UP_NAME}.txt" >/dev/null 2>&1 || true
     fi
     systemctl --user disable {UNIT_NAME} >/dev/null 2>&1 || true
     exit 1
@@ -211,7 +281,7 @@ fi
 cd {quoted_workdir}
 echo "=== Resuming pytest run: {quoted_run_dir} ===" | tee -a "$LOG_FILE"
 echo "Started at: $(date)" | tee -a "$LOG_FILE"
-echo "Attempt $ATTEMPTS of max {max_attempts}" | tee -a "$LOG_FILE"
+echo "Attempt $ATTEMPTS (ceiling {max_attempts}), completed tests: $PROGRESS, no-progress boots: $STALLS" | tee -a "$LOG_FILE"
 # Append directly instead of piping through tee: PIPESTATUS is a bashism, and
 # this script runs under /bin/sh (dash on Ubuntu), where the substitution is a
 # fatal error that skipped the disable below and re-armed the unit every boot.
@@ -260,7 +330,8 @@ def install_resume_unit(
     pytest_args: list[str] | None = None,
     workdir: Path | str | None = None,
     python: str | None = None,
-    max_attempts: int = MAX_ATTEMPTS,
+    max_attempts: int = MIN_ATTEMPT_BUDGET,
+    no_progress_limit: int = NO_PROGRESS_LIMIT,
 ) -> ResumePlan:
     """Install and enable the resume unit for the GUI user."""
     run_dir = Path(run_dir)
@@ -276,6 +347,7 @@ def install_resume_unit(
         python=python,
         username=target_user,
         max_attempts=max_attempts,
+        no_progress_limit=no_progress_limit,
     )
     if not _write_as_user(script_path, script, target_user, mode=0o755):
         return ResumePlan(False, unit_path, script_path, f"could not write {script_path}")

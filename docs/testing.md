@@ -30,6 +30,10 @@
 
 # Just clean artifacts
 ./pytest.sh --clean-only
+
+# Undo machine state an aborted run left behind (passwordless sudoers rule,
+# autologin, resume units, idle/lock policy, run marker) and exit
+./pytest.sh --cleanup
 ```
 
 ### Environment Control

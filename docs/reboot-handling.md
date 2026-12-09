@@ -152,15 +152,77 @@ at boot instead of trusting the test process to clean up:
 
 - `harness/reboot/recovery.py` writes a per-user **run marker**
   (`~/.local/share/gui-testing/run-active`) at collection time and refreshes
-  it on every boot of a multi-boot run.
+  it on every boot of a multi-boot run. The marker records the **kernel boot
+  id**, which is what makes "is the run still alive" answerable: only a process
+  running on *this* boot can stamp this boot's id.
 - `pytest.sh` installs a root-owned script at
   `/usr/local/libexec/gui-testing-recover` plus a `gui-testing-recover.service`
-  unit that runs at every boot. If **no** marker is fresher than 12 hours it:
-  revokes `/etc/sudoers.d/gui-testing`, calls the privileged helper's
-  `recover` action (restore display-manager config, delete resume units),
-  deletes any leftovers by hand if the helper is gone, and disables itself.
+  unit that runs at every boot. It reads every marker:
+  - a marker carrying the current boot id → the run is live, change nothing;
+  - a marker older than `DEFAULT_MAX_RUN_AGE_MIN` (90 min) → the run is gone;
+  - otherwise (marker from an earlier boot, still recent) the run may simply
+    not have resumed yet, so the script schedules **one** recheck with
+    `systemd-run --on-active=360s` and leaves things alone. If nothing stamped
+    this boot by then, the run is gone.
+  When the run is gone it revokes `/etc/sudoers.d/gui-testing`, calls the
+  privileged helper's `recover` action (restore display-manager config, delete
+  resume units, disarm the safety net below), deletes leftovers by hand if the
+  helper is missing, and disables itself.
+
+  Before this, the only rule was "marker younger than 12 hours", so a machine
+  that hard-froze mid-run kept passwordless sudo and autologon enabled until
+  someone came back — which after a freeze may be hours later.
 - The unit stays enabled after a clean boot so the *next* boot re-verifies
   the machine is clean; each `./pytest.sh` run re-arms it.
+
+## Run-Scoped Safety Net
+
+Two things are armed by `pytest.sh` for the duration of a run and put back by
+its cleanup, by `--cleanup`, or by the boot-time recovery unit if the run died
+without cleaning up. Both are recorded under `/var/lib/gui-testing/` so the
+machine gets back exactly what it had before.
+
+- **Kernel guard** (`kernel.panic=30`, `kernel.panic_on_oops=1`,
+  `kernel.softlockup_panic=1`). A GPU driver Oops does not just fail a test:
+  with interrupts disabled the machine stops responding, so resume never runs
+  and the run waits for a power button. Panicking turns it into a reboot the
+  resume unit picks up in seconds.
+- **Linger** for the desktop user. logind stops `user@<uid>.service` when the
+  user's last session ends, and a resumed run is a unit inside that manager —
+  so stopping the display server (which a discrete-GPU power toggle needs)
+  would otherwise end the run with it.
+
+```bash
+# Undo an aborted run's leftovers without running anything:
+./pytest.sh --cleanup          # sudoers rule, autologin, resume units,
+                               # idle/lock policy, run marker, safety net
+```
+
+## Discrete GPU Power Toggles
+
+`test_graphics_power_query_set` unbinds the dGPU (`system76-power graphics
+power off`), and doing that while a process still has the device open is not a
+soft failure: on nvidia-open 595 / Pop!_OS 22.04 the driver unload NULL-derefs
+in `nvidia_modeset`, the kernel oopses, and Xorg exits with irqs disabled.
+The test is sorted last, so this looked like "the machine freezes after about
+twenty graphics transitions" when it was one test doing it every time.
+
+The workflow therefore:
+
+1. reads the discrete GPU's device nodes from sysfs and lists processes holding
+   them (`handlers/system76_power.system76_power.device_holders`);
+2. if anything holds it, stops the display manager through the privileged
+   helper (`$PRIV_BIN dm stop`) and waits for the holders to go;
+3. **skips** the test — with the holding processes and the reason in the
+   artifact — if the display server cannot be stopped, linger is off, or the
+   holders do not go away. It never attempts the toggle unsafely;
+4. restarts the display manager once the dGPU is powered back on.
+
+A hung `system76-power` client is handled by killing its own process group (the
+old `pkill -f system76-power` matched `pytest … tests/system76-power`, i.e. the
+harness itself, and killed the run). The power toggle gets one 45 s attempt
+instead of three 300 s ones, because a daemon that misses the first has already
+wedged.
 
 Useful controls:
 

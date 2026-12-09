@@ -90,7 +90,6 @@ class TestSystem76PowerCLIFull:
 
     def test_graphics_power_query_set(self, artifacts):
         import subprocess
-        import os
         from handlers.system76_power import System76Power, probe_switchable
         from handlers.system76_power.power_state import load_switchable_state
         _h = System76Power(artifacts=artifacts)
@@ -110,12 +109,7 @@ class TestSystem76PowerCLIFull:
         try:
             res = wf.get_graphics_power()
         except subprocess.TimeoutExpired:
-            # Try to recover and treat as failure but don't crash
-            try:
-                subprocess.run(['pkill', '-9', '-f', 'system76-power'], check=False)
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'], check=False, timeout=30)
-            except Exception:
-                pass
+            # The handler already restarted PowerDaemon; report, do not retry.
             pytest.fail("graphics power query timed out")
         except Exception as e:
             pytest.fail(f"graphics power query failed: {e}")
@@ -129,11 +123,18 @@ class TestSystem76PowerCLIFull:
         try:
             if "off" in str(p).lower():
                 res = wf.set_graphics_power("on")
+                if (res.data or {}).get("skipped"):
+                    pytest.skip(f"graphics power toggle unsafe here: {res.summary}")
                 assert res.success, f"failed to turn graphics power on: {res.summary}"
                 p2 = (res.data or {}).get("power")
                 assert "on" in str(p2).lower(), f"graphics power not on after set: {p2}"
             else:
                 res = wf.set_graphics_power("off")
+                if (res.data or {}).get("skipped"):
+                    # Unbinding the dGPU under a live display server oopses the
+                    # driver and freezes the machine; the workflow refuses and
+                    # says why.  That is a skipped check, not a failed one.
+                    pytest.skip(f"graphics power toggle unsafe here: {res.summary}")
                 assert res.success, f"failed to turn graphics power off: {res.summary}"
                 p2 = (res.data or {}).get("power")
                 assert "off" in str(p2).lower(), f"graphics power not off after set: {p2}"
@@ -145,11 +146,6 @@ class TestSystem76PowerCLIFull:
                 except Exception:
                     pass
         except subprocess.TimeoutExpired:
-            try:
-                subprocess.run(['pkill', '-9', '-f', 'system76-power'], check=False)
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'], check=False, timeout=30)
-            except Exception:
-                pass
             pytest.fail("graphics power set timed out")
         except Exception as e:
             pytest.fail(f"graphics power set failed: {e}")

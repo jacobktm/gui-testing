@@ -95,6 +95,28 @@ def _cmd_cleanup(username: str | None) -> int:
         return 1
 
 
+def _disarm_run_safety_net() -> list[str]:
+    """Undo the kernel guard and linger that ``pytest.sh`` armed for a run.
+
+    This runs on the recovery path, i.e. when a run died without cleaning
+    itself up.  A panic-on-Oops setting or a linger flag must never outlive the
+    run that asked for them, and both are recorded by the helper so this can
+    put back exactly what was there before.
+    """
+    lines: list[str] = []
+    rc, output = helper.cmd_kernel_guard("off")
+    lines.append(f"kernel guard: {output.strip() or f'rc={rc}'}")
+    armed: list[str] = []
+    try:
+        armed = list(json.loads(helper.LINGER_STATE.read_text(encoding="utf-8")).keys())
+    except (OSError, ValueError):
+        armed = []
+    for user in armed:
+        rc, output = helper.cmd_linger("off", user)
+        lines.append(f"linger off {user}: {output.strip()}")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gui-testing-privileged")
     parser.add_argument("action", choices=ALL_ACTIONS)
@@ -123,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
         # Boot-time repair path (recovery unit calls ``$HELPER recover``).
         # Detects the user itself; must not need a GUI session to exist.
         ok = finish_reboot(username=parsed.user)
+        # Anything armed *for the run* has to come back off here too: this is
+        # the only path that runs when the run died without cleaning up.
+        for line in _disarm_run_safety_net():
+            print(line, flush=True)
         print(f"recover: {'done' if ok else 'incomplete (machine may need attention)'}", flush=True)
         return 0 if ok else 1
 

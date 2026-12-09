@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from handlers.system76_power import System76Power
 from handlers.system76_power.power_state import load_switchable_state as _load_switchable, save_switchable_state as _save_switchable
 from harness.reboot.system import setup_autologin as _setup_autologin
@@ -7,6 +9,14 @@ from harness.reboot.system import setup_autologin as _setup_autologin
 from .graphics_transitions import GraphicsTransitionMixin
 
 from harness.workflows.base import Workflow, WorkflowResult
+
+#: How long the display server gets to release the discrete GPU after it has
+#: been stopped - the toggle is refused rather than attempted if it does not.
+_GPU_IDLE_WAIT_SEC = 30
+
+#: How long the display server is given to come back before the workflow
+#: returns, so a later GUI test is not handed a session that is still starting.
+_DISPLAY_SETTLE_SEC = 20
 
 
 def _reboot_and_wait(handler, graceful: bool = False) -> bool:
@@ -467,7 +477,121 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                 pass
         return WorkflowResult(success=p in ("on", "off", None), item_id=item_id, summary=str(p), data={"power": p})
 
+    def _make_dgpu_idle(self, item_id: str) -> WorkflowResult | None:
+        """Return ``None`` when the discrete GPU can be unbound safely.
+
+        Powering the dGPU off underneath a process that still has it open is not
+        a recoverable failure.  On nvidia-open 595 the driver unload trips a
+        NULL deref in ``nvidia_modeset`` and the kernel dies with interrupts
+        disabled: the machine goes headless but keeps renewing its DHCP lease,
+        so nothing resumes and the run sits there until someone presses the
+        power button.  Stopping the display server first is what makes the
+        toggle safe; when that is not possible the test is *skipped* with the
+        reason recorded, never attempted.
+        """
+        from handlers.system76_power.system76_power import device_holders
+
+        holders = device_holders()
+        if not holders:
+            return None
+
+        safe, detail = self._display_can_stop_safely()
+        if not safe:
+            return self._gpu_busy_result(item_id, holders, detail)
+
+        from harness.reboot.helper import helper_available, priv_dm
+
+        if not helper_available() or not priv_dm("stop"):
+            return self._gpu_busy_result(
+                item_id, holders, "no privileged helper available to stop the display server"
+            )
+        self._display_stopped = True
+        try:
+            from harness.cleanup import register_cleanup
+
+            register_cleanup(self._restore_display)
+        except Exception:
+            pass
+
+        # The session has to actually let go of the device, not just be stopped.
+        deadline = time.monotonic() + _GPU_IDLE_WAIT_SEC
+        while time.monotonic() < deadline:
+            holders = device_holders()
+            if not holders:
+                return None
+            time.sleep(2)
+        return self._gpu_busy_result(
+            item_id, holders,
+            f"still in use {_GPU_IDLE_WAIT_SEC}s after stopping the display server",
+        )
+
+    @staticmethod
+    def _display_can_stop_safely() -> tuple[bool, str]:
+        """Whether stopping the display server would take this run with it.
+
+        logind stops the user's systemd manager when their last session ends,
+        and a resumed run lives inside that manager, so this needs linger -
+        which ``pytest.sh`` arms for the run and the recovery unit puts back.
+        """
+        import os
+        import pwd
+        import subprocess
+
+        user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        try:
+            result = subprocess.run(
+                ["loginctl", "show-linger", user],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"could not check linger for {user}: {exc}"
+        if f"{user}: yes" in (result.stdout or ""):
+            return True, user
+        return False, f"linger is off for {user}; stopping the display server would end this run"
+
+    @staticmethod
+    def _gpu_busy_result(item_id: str, holders: list[tuple[int, str]], reason: str) -> WorkflowResult:
+        names = ", ".join(sorted({name for _, name in holders})) or "unknown process"
+        return WorkflowResult(
+            success=False,
+            item_id=item_id,
+            summary=f"dGPU in use by {names}: {reason}",
+            data={
+                "skipped": True,
+                "reason": reason,
+                "holders": [[pid, name] for pid, name in holders],
+            },
+        )
+
+    def _restore_display(self) -> None:
+        """Start the display server again if this workflow stopped it."""
+        if not getattr(self, "_display_stopped", False):
+            return
+        self._display_stopped = False
+        try:
+            from harness.reboot.helper import priv_dm
+
+            priv_dm("start")
+        except Exception:
+            pass
+        # The session has to be back before any later GUI test can trust it.
+        time.sleep(_DISPLAY_SETTLE_SEC)
+
+    @staticmethod
+    def _power_state_matches(observed: object, expected: str) -> bool:
+        """``power`` state comparison tolerant of the CLI's suffixes.
+
+        ``system76-power graphics power`` answers ``on (discrete)`` on switchable
+        machines, so a bare equality check would fail a toggle that worked.
+        """
+        text = str(observed or "").strip().lower()
+        return text.split()[0] == expected if text.split() else False
+
     def set_graphics_power(self, state: str, item_id: str = "cli.graphics_power") -> WorkflowResult:
+        if state == "off":
+            blocked = self._make_dgpu_idle(item_id)
+            if blocked is not None:
+                return blocked
         handler = System76Power(
             test_id="system76_power.cli.graphics_power",
             item_id=item_id,
@@ -476,7 +600,6 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
         )
         try:
             handler.set_graphics_power(state)
-            import time
             time.sleep(10)
         except Exception as e:
             if self.artifacts is not None and item_id:
@@ -491,5 +614,13 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                 self.artifacts.save_text(item_id, "action", f"set:{state} got:{p}\n", step="set")
             except Exception:
                 pass
-        return WorkflowResult(success=p == state, item_id=item_id, summary=f"{state}->{p}", data={"power": p})
+        if state == "on":
+            # The dGPU is back; only now is it safe to bring the session up.
+            self._restore_display()
+        return WorkflowResult(
+            success=self._power_state_matches(p, state),
+            item_id=item_id,
+            summary=f"{state}->{p}",
+            data={"power": p},
+        )
 

@@ -34,7 +34,9 @@ virtualenv.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import pwd
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -42,21 +44,25 @@ from pathlib import Path
 
 __all__ = [
     "COSMIC_GREETER_CONFIG",
+    "DM_UNITS",
     "GDM_CONFIGS",
     "GREETD_CONFIG",
     "HELPER_PATH",
+    "KERNEL_GUARD_STATE",
+    "KERNEL_GUARD_SYSCTLS",
     "LIGHTDM_CONFIG",
     "SDDM_CONFIG",
     "SERVER_ACTIONS",
     "SNAPSHOT_DIR",
     "STATE_DIR",
     "SUDOERS_FILE",
-    "SERVER_ACTIONS",
     "UNIT_FILE_NAME",
     "dispatch",
     "helper_available",
     "priv_cleanup_sudoers",
     "priv_cleanup_unit",
+    "priv_dm",
+    "priv_kernel_guard",
     "priv_read",
     "priv_reboot",
     "priv_reboot_graceful",
@@ -109,7 +115,33 @@ SYSRQ_TARGETS = {
 }
 
 # Subcommands handled here rather than by :mod:`harness.reboot.__main__`.
-SERVER_ACTIONS = ("read", "write", "remove", "sysrq", "reboot", "reboot-graceful", "cleanup-unit")
+SERVER_ACTIONS = (
+    "read", "write", "remove", "sysrq", "reboot", "reboot-graceful",
+    "cleanup-unit", "dm", "kernel-guard", "linger",
+)
+
+#: Display-manager service units, in the order the harness tries them.
+DM_UNITS = ("gdm3", "gdm", "cosmic-greeter", "lightdm", "sddm")
+
+#: Safety net for a driver Oops during a run.  An Oops on the GPU path leaves
+#: the machine alive but frozen with interrupts disabled - nothing resumes, the
+#: console is dead, and the run sits there until someone presses the power
+#: button (seen on Pop!_OS 22.04, nvidia-open 595).  Panicking instead turns it
+#: into a reboot the resume unit picks up in seconds.
+#: Only armed while a run is live; :func:`cmd_kernel_guard` restores whatever
+#: was in effect beforehand, and the boot-time recovery unit disarms it if the
+#: run died without cleaning up.
+KERNEL_GUARD_SYSCTLS = {
+    "kernel.panic": "30",
+    "kernel.panic_on_oops": "1",
+    "kernel.softlockup_panic": "1",
+}
+
+#: Saved pre-run sysctl values, so ``kernel-guard off`` puts them back.
+KERNEL_GUARD_STATE = STATE_DIR / "kernel-guard.json"
+
+#: Saved pre-run linger state per user, so ``linger off`` puts it back.
+LINGER_STATE = STATE_DIR / "linger.json"
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +255,238 @@ def cmd_sysrq(value: str) -> tuple[int, str]:
         return 1, f"sysrq write to {target} failed: {exc}\n"
 
 
+def _systemctl(args: Sequence[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["systemctl", *args], capture_output=True, text=True, timeout=timeout, check=False,
+    )
+
+
+def _running_dm_unit() -> str | None:
+    """Name of the display-manager service that is running, or ``None``."""
+    try:
+        result = _systemctl(
+            ["list-units", "--type=service", "--state=running", "--plain", "--no-legend"],
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    known = set(DM_UNITS)
+    for line in result.stdout.splitlines():
+        unit = (line.split(None, 1) or [""])[0].strip()
+        stem = unit[: -len(".service")] if unit.endswith(".service") else unit
+        if stem in known:
+            return unit
+    return None
+
+
+def _installed_dm_unit() -> str | None:
+    """First display-manager unit installed on this system, running or not."""
+    for candidate in DM_UNITS:
+        try:
+            result = _systemctl(["list-unit-files", f"{candidate}.service", "--plain", "--no-legend"])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode == 0 and candidate in result.stdout:
+            return f"{candidate}.service"
+    return None
+
+
+def cmd_dm(action: str) -> tuple[int, str]:
+    """Stop or start the display manager.
+
+    This exists for one reason: powering the discrete GPU off while the display
+    server still holds it oopses the driver and freezes the machine with
+    interrupts disabled (nvidia-open 595 on Pop!_OS 22.04: ``nv_drm_dev_unload``
+    -> ``RevokeSubOwnership`` NULL deref, "Xorg exited with irqs disabled").  A
+    graphics-power test has to take the session down first, and bring it back
+    afterwards.  The unit is detected, never supplied by the caller.
+    """
+    if action not in ("stop", "start", "restart"):
+        return 2, "dm expects stop|start|restart\n"
+    unit = _running_dm_unit()
+    if unit is None:
+        if action == "stop":
+            return 0, "no display manager running\n"
+        unit = _installed_dm_unit()
+    if unit is None:
+        return 1, "no known display manager unit on this system\n"
+    try:
+        result = _systemctl([action, unit], timeout=120.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, f"systemctl {action} {unit} failed: {exc}\n"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return 1, f"systemctl {action} {unit}: {detail}\n"
+    return 0, f"display manager {unit} {action}ed\n"
+
+
+def _sysctl_path(name: str) -> Path:
+    return Path("/proc/sys") / Path(*name.split("."))
+
+
+def _lingerable_user(candidate: str | None) -> str | None:
+    """Validate *candidate* as a local non-root account we may enable linger for.
+
+    ``loginctl enable-linger`` is only ever wanted for the desktop user that owns
+    the run, so anything else (root, a name that is not in the passwd database, a
+    system account) is rejected here rather than passed on to loginctl.
+    """
+    if not candidate:
+        return None
+    try:
+        entry = pwd.getpwnam(candidate)
+    except (KeyError, ValueError):
+        return None
+    if entry.pw_uid < 1000:
+        return None
+    return entry.pw_name
+
+
+def _loginctl(verb: str, user: str, *, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["loginctl", verb, user], capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A synthetic result keeps callers free of exception handling.
+        return subprocess.CompletedProcess(["loginctl", verb, user], 1, "", str(exc))
+
+
+def _linger_enabled(user: str) -> bool:
+    """Whether loginctl reports linger on for *user*."""
+    result = _loginctl("show-linger", user)
+    return f"{user}: yes" in (result.stdout or "")
+
+
+def _read_linger_state() -> dict[str, bool]:
+    """Per-user record of whether linger was already on before the run."""
+    try:
+        data = json.loads(LINGER_STATE.read_text(encoding="utf-8"))
+        return {str(k): bool(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_linger_state(state: dict[str, bool]) -> None:
+    try:
+        LINGER_STATE.parent.mkdir(parents=True, exist_ok=True)
+        LINGER_STATE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cmd_linger(action: str, username: str | None = None) -> tuple[int, str]:
+    """Keep ``user@<uid>.service`` alive with or without a graphical session.
+
+    A reboot-aware run lives in the test user's systemd *user* manager, which
+    logind stops when that user's last session ends.  Stopping the display
+    manager - which a discrete-GPU power toggle requires - would therefore kill
+    the run along with it.  Linger keeps the user manager up for the duration of
+    the run; ``off`` puts linger back the way it was rather than simply clearing
+    it, so a machine that already had linger is left alone.
+    """
+    if action not in ("on", "off", "status"):
+        return 2, "linger expects on|off|status\n"
+    user = _lingerable_user(username)
+    if user is None:
+        return 2, "linger needs --user naming a local (uid >= 1000) account\n"
+
+    if action == "status":
+        result = _loginctl("show-linger", user)
+        detail = (result.stdout or result.stderr or "").strip()
+        return (0 if result.returncode == 0 else 1), detail + "\n"
+
+    state = _read_linger_state()
+    if action == "on":
+        if user not in state:
+            state[user] = _linger_enabled(user)
+            _write_linger_state(state)
+        result = _loginctl("enable-linger", user)
+    else:
+        was_on = state.pop(user, False)
+        _write_linger_state(state)
+        # Only undo what the run itself turned on.
+        result = _loginctl("show-linger", user) if was_on else _loginctl("disable-linger", user)
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return 1, f"linger {action} for {user} failed: {detail}\n"
+    return 0, f"linger {action} for {user}\n"
+
+
+def cmd_kernel_guard(action: str) -> tuple[int, str]:
+    """Arm or disarm :data:`KERNEL_GUARD_SYSCTLS` for the duration of a run.
+
+    Previous values are kept in :data:`KERNEL_GUARD_STATE` so disarming puts
+    the machine back exactly as it was.  Idempotent in both directions: arming
+    twice does not overwrite the saved snapshot, and disarming an unarmed
+    machine succeeds.
+    """
+    if action not in ("on", "off", "status"):
+        return 2, "kernel-guard expects on|off|status\n"
+
+    def current() -> dict[str, str]:
+        values: dict[str, str] = {}
+        for name in KERNEL_GUARD_SYSCTLS:
+            try:
+                values[name] = _sysctl_path(name).read_text(encoding="utf-8").strip()
+            except OSError:
+                values[name] = "unreadable"
+        return values
+
+    if action == "status":
+        armed = KERNEL_GUARD_STATE.is_file()
+        lines = [f"armed: {armed}"]
+        lines += [f"  {name} = {value}" for name, value in current().items()]
+        return 0, "\n".join(lines) + "\n"
+
+    if action == "on":
+        if KERNEL_GUARD_STATE.is_file():
+            return 0, "kernel guard already armed\n"
+        saved: dict[str, str] = {}
+        for name, value in KERNEL_GUARD_SYSCTLS.items():
+            path = _sysctl_path(name)
+            try:
+                saved[name] = path.read_text(encoding="utf-8").strip()
+                path.write_text(value, encoding="utf-8")
+            except OSError as exc:
+                # Put back what we already changed; a partial arm is worse than none.
+                for done_name, done_value in saved.items():
+                    try:
+                        _sysctl_path(done_name).write_text(done_value, encoding="utf-8")
+                    except OSError:
+                        pass
+                return 1, f"could not arm {name}: {exc}\n"
+        try:
+            KERNEL_GUARD_STATE.parent.mkdir(parents=True, exist_ok=True)
+            KERNEL_GUARD_STATE.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            return 1, f"armed but could not save the previous values: {exc}\n"
+        return 0, "kernel guard armed (an Oops now reboots into the resume path)\n"
+
+    # action == "off"
+    if not KERNEL_GUARD_STATE.is_file():
+        return 0, "kernel guard not armed\n"
+    try:
+        saved = json.loads(KERNEL_GUARD_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return 1, f"state file unreadable, sysctls left as they are: {exc}\n"
+    problems: list[str] = []
+    for name, value in saved.items():
+        if value == "unreadable":
+            continue
+        try:
+            _sysctl_path(name).write_text(value, encoding="utf-8")
+        except OSError as exc:
+            problems.append(f"{name}: {exc}")
+    if not problems:
+        try:
+            KERNEL_GUARD_STATE.unlink()
+        except OSError:
+            pass
+        return 0, "kernel guard disarmed\n"
+    return 1, "kernel guard partially restored: " + "; ".join(problems) + "\n"
+
+
 def cmd_reboot() -> tuple[int, str]:
     """Force a reboot through the kernel reboot(2) syscall."""
     os.sync()
@@ -264,6 +528,14 @@ def dispatch(action: str, args: Sequence[str], *, stdin_text: str | None = None)
         return cmd_cleanup_unit(args[0])
     if action == "sysrq":
         return cmd_sysrq(args[0])
+    if action == "dm":
+        return cmd_dm(args[0]) if args else (2, "dm expects stop|start|restart\n")
+    if action == "kernel-guard":
+        return cmd_kernel_guard(args[0] if args else "status")
+    if action == "linger":
+        if not args:
+            return 2, "linger expects on|off|status [user]\n"
+        return cmd_linger(args[0], args[1] if len(args) > 1 else None)
     if action == "reboot":
         return cmd_reboot()
     if action == "reboot-graceful":
@@ -334,6 +606,25 @@ def priv_cleanup_unit(path: Path | str, *, timeout: float = 20.0) -> bool:
 
 def priv_sysrq(value: str, *, timeout: float = 10.0) -> bool:
     return _invoke(["sysrq", value], timeout=timeout, password=False) is not None
+
+
+def priv_dm(action: str, *, timeout: float = 120.0) -> bool:
+    """Stop/start/restart the display manager through the helper."""
+    return _invoke(["dm", action], timeout=timeout, password=False) is not None
+
+
+def priv_kernel_guard(action: str, *, timeout: float = 30.0) -> bool:
+    """Arm (``on``) or disarm (``off``) the panic-on-Oops safety net."""
+    return _invoke(["kernel-guard", action], timeout=timeout, password=False) is not None
+
+
+def priv_linger(action: str, user: str, *, timeout: float = 30.0) -> bool:
+    """Arm (``on``) or disarm (``off``) linger for the desktop user.
+
+    Needed because stopping the display manager would otherwise take the test
+    user's systemd manager - and with it the running pytest - down with it.
+    """
+    return _invoke(["linger", action, user], timeout=timeout, password=False) is not None
 
 
 def priv_reboot(*, timeout: float = 60.0) -> bool:

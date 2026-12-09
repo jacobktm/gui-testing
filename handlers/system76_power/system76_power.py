@@ -6,7 +6,113 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__all__ = ["System76Power", "GraphicsSwitchingUnsupported", "probe_switchable"]
+__all__ = [
+    "System76Power",
+    "GraphicsSwitchingUnsupported",
+    "device_holders",
+    "discrete_device_nodes",
+    "discrete_pci_addresses",
+    "probe_switchable",
+]
+
+
+#: PCI vendor ids, used to tell the discrete GPU from the iGPU in sysfs.
+NVIDIA_VENDOR = "0x10de"
+INTEL_VENDOR = "0x8086"
+
+
+def discrete_pci_addresses() -> list[str]:
+    """PCI addresses of the discrete display device(s), read from sysfs.
+
+    A display class of ``0x0302`` (3D controller) is always discrete; a ``0x0300``
+    (VGA) device that is not the Intel iGPU is treated as discrete as well, which
+    is what a muxed or nvidia-only install looks like.  Returns an empty list on
+    machines sysfs will not describe.
+    """
+    out: list[str] = []
+    base = Path("/sys/bus/pci/devices")
+    try:
+        devices = sorted(base.iterdir())
+    except OSError:
+        return out
+    for device in devices:
+        try:
+            vendor = (device / "vendor").read_text(encoding="utf-8").strip().lower()
+            klass = (device / "class").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if not klass.startswith("0x03"):
+            continue
+        if klass.startswith("0x0302") or vendor != INTEL_VENDOR:
+            out.append(device.name)
+    return out
+
+
+def discrete_device_nodes(addresses: list[str] | None = None) -> set[str]:
+    """``/dev`` nodes belonging to the discrete GPU: its DRM cards plus nvidia's
+    own character devices.
+
+    Used to decide whether anything still holds the dGPU open, which is what
+    makes powering it off dangerous.
+    """
+    nodes: set[str] = set()
+    for address in discrete_pci_addresses() if addresses is None else addresses:
+        drm = Path("/sys/bus/pci/devices") / address / "drm"
+        try:
+            for entry in drm.iterdir():
+                name = entry.name.split("!")[0]  # e.g. card1-HDMI-A-1
+                if name.startswith(("card", "renderD")):
+                    nodes.add(f"/dev/dri/{name}")
+        except OSError:
+            pass
+    for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
+        if Path(f"/dev/{name}").exists():
+            nodes.add(f"/dev/{name}")
+    for index in range(8):
+        path = Path(f"/dev/nvidia{index}")
+        if path.exists():
+            nodes.add(str(path))
+    return nodes
+
+
+def device_holders(nodes: set[str] | None = None) -> list[tuple[int, str]]:
+    """Processes holding any of *nodes*, as ``(pid, comm)``.
+
+    Unprivileged ``/proc`` scanning only sees processes this user may read, so
+    the result is a floor, not a census - which is exactly how it is used: as a
+    gate that refuses to unbind the driver while a display server still has it
+    open.  Doing that anyway oopses nvidia-modeset and takes the machine down
+    with interrupts disabled.
+    """
+    targets = discrete_device_nodes() if nodes is None else nodes
+    if not targets:
+        return []
+    me = os.getpid()
+    holders: list[tuple[int, str]] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me:
+            continue
+        try:
+            comm = Path(f"/proc/{entry}/comm").read_text(encoding="utf-8").strip()
+            fds = os.listdir(f"/proc/{entry}/fd")
+        except OSError:
+            continue  # unreadable (another user) or already exited
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{entry}/fd/{fd}")
+            except OSError:
+                continue
+            if target in targets:
+                holders.append((pid, comm or entry))
+                break
+    return holders
 
 
 class GraphicsSwitchingUnsupported(RuntimeError):
@@ -278,7 +384,7 @@ class System76Power:
 
     def get_graphics_power(self):
         try:
-            result = self._run(['system76-power', 'graphics', 'power'], check=False, timeout=300.0)
+            result = self._run(['system76-power', 'graphics', 'power'], check=False, timeout=60.0)
             if result.get('returncode') == 0 and result.get('stdout', '').strip():
                 try:
                     return result['stdout'].strip().lower()
@@ -296,39 +402,55 @@ class System76Power:
             self._log({'type': 'graphics_power_get_error', 'error': str(e)})
         return None
 
+    def _restart_power_daemon(self):
+        """Restart PowerDaemon through the whitelisted sudoers rule.
+
+        Deliberately does NOT ``pkill -f system76-power``.  A full-command-line
+        match hits this process too: the run that started the tests is
+        ``pytest ... tests/system76-power``, so the old pkill SIGKILLed the
+        harness itself (resume unit exit status 137, observed 2026-12-09) while
+        trying to clean up after this very call.  A hung *client* is already
+        handled by :meth:`_run`, which SIGKILLs the child's own process group on
+        timeout.
+        """
+        try:
+            subprocess.run(
+                ['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+        except Exception:
+            pass
+
     def set_graphics_power(self, state=None):
         if state not in ('on', 'off'):
             return
         try:
             from harness.cleanup import register_cleanup
             if not getattr(self, '_graphics_power_cleanup_registered', False):
-                def _cleanup_gp():
-                    try:
-                        subprocess.run(['pkill', '-9', '-f', 'system76-power'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                    except Exception:
-                        pass
-                register_cleanup(_cleanup_gp)
                 self._graphics_power_cleanup_registered = True
+                register_cleanup(self._restart_power_daemon)
         except Exception:
             pass
         try:
-            result = self._run(['system76-power', 'graphics', 'power', state], check=False, timeout=300.0)
+            # One attempt, short timeout: if the daemon does not answer a
+            # power toggle quickly it is wedged (its device removal can hang in
+            # the driver), and re-issuing the same D-Bus call only burns the
+            # whole timeout budget - 300s x 3 retries once cost 15 minutes of a
+            # run against a daemon that was already dead.
+            result = self._run(
+                ['system76-power', 'graphics', 'power', state],
+                check=False, timeout=45.0, retries=0,
+            )
             if result.get('returncode') == 0:
                 self._log({'type': 'graphics_power_set', 'state': state})
             else:
                 self._log({'type': 'graphics_power_set_failed', 'state': state, 'stderr': result.get('stderr')})
         except subprocess.TimeoutExpired:
             self._log({'type': 'graphics_power_set_timeout', 'state': state})
-            # Try to recover
-            try:
-                subprocess.run(['pkill', '-9', '-f', 'system76-power'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            except Exception:
-                pass
+            self._restart_power_daemon()
             raise
         except Exception as e:
-            self._log({'type': 'graphics_power_set_error', 'state': state, 'error': str(e)})
+            self._log({'type': 'graphics_power_set_error', 'state': str(state), 'error': str(e)})
             raise
 
     def restart_daemon(self) -> bool:

@@ -33,6 +33,7 @@ from pathlib import Path
 
 __all__ = [
     "DEFAULT_MAX_RUN_AGE_MIN",
+    "DEFAULT_RESUME_GRACE_SEC",
     "KEEP_SETUP_FLAG",
     "RECOVER_SCRIPT_PATH",
     "RECOVER_UNIT_NAME",
@@ -42,14 +43,23 @@ __all__ = [
     "build_recover_script",
     "build_recover_unit",
     "clear_run_active",
+    "current_boot_id",
     "mark_run_active",
     "run_active_age_seconds",
     "state_dir",
 ]
 
-#: How long a run marker stays believable.  A multi-boot run refreshes it on
-#: every boot, so this only needs to outlast one deliberate pause.
-DEFAULT_MAX_RUN_AGE_MIN = 720  # 12 hours
+#: How long a run marker stays believable on elapsed time alone.  The marker is
+#: refreshed on every boot of a multi-boot run, so this only needs to outlast a
+#: deliberate pause; the boot-id check below is what decides quickly whether the
+#: run is still alive *on this boot*.
+DEFAULT_MAX_RUN_AGE_MIN = 90
+
+#: How long recovery waits after boot before deciding that a marker left by an
+#: earlier boot belongs to a run that is gone.  Autologin plus the resume unit
+#: normally restamps the marker within seconds of the session starting; the
+#: grace window only has to cover a slow desktop.
+DEFAULT_RESUME_GRACE_SEC = 360
 
 RUN_ACTIVE_NAME = "run-active"
 RESUME_GAVE_UP_NAME = "GAVE_UP"
@@ -70,6 +80,19 @@ def state_dir() -> Path:
 
 def run_active_path() -> Path:
     return state_dir() / RUN_ACTIVE_NAME
+
+
+def current_boot_id() -> str | None:
+    """The kernel boot id for *this* boot, or ``None`` if it cannot be read.
+
+    Recovery uses it to tell a run that is still alive on this boot from a
+    marker that a dead run left behind: only a live process running now can
+    stamp the current id, and a hard freeze or power cut leaves the old one.
+    """
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
 
 
 def _durable_write(path: Path, text: str) -> None:
@@ -102,6 +125,7 @@ def mark_run_active(run_dir: Path | str, *, note: str | None = None) -> bool:
         "run_dir": str(run_dir),
         "updated_epoch": int(time.time()),
         "pid": os.getpid(),
+        "boot_id": current_boot_id(),
     }
     if note:
         payload["note"] = note
@@ -132,7 +156,11 @@ def run_active_age_seconds() -> float | None:
         return None
 
 
-def build_recover_script(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> str:
+def build_recover_script(
+    *,
+    max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN,
+    resume_grace_sec: int = DEFAULT_RESUME_GRACE_SEC,
+) -> str:
     """POSIX shell body for the boot-time recovery unit."""
     return f"""#!/bin/sh
 # Installed by pytest.sh - do not edit, regenerated on every run.
@@ -143,26 +171,71 @@ def build_recover_script(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> str:
 set -u
 
 MAX_AGE_MIN="${{GUI_TESTING_RECOVER_MAX_AGE_MIN:-{max_age_min}}}"
+GRACE_SEC="${{GUI_TESTING_RECOVER_GRACE_SEC:-{resume_grace_sec}}}"
 SUDOERS=/etc/sudoers.d/gui-testing
 HELPER=/usr/local/libexec/gui-testing-privileged
 KEEP_SETUP={KEEP_SETUP_FLAG}
+RECHECK="${{GUI_TESTING_RECOVER_RECHECK:-0}}"
 
 if [ -e "$KEEP_SETUP" ]; then
     echo "gui-testing-recover: $KEEP_SETUP present; leaving setup in place"
     exit 0
 fi
 
-# A fresh marker means a run is mid-flight (it was just rebooted and is about to
-# resume).  Untangle nothing until it goes stale.
+# Is a run actually alive *right now*?  Every boot of a multi-boot run restamps
+# the marker with the kernel boot id, so a marker carrying this boot's id can
+# only have come from a live process.  A marker from an earlier boot is
+# ambiguous in exactly one way: the run may have been rebooted and not resumed
+# yet, or it may have died (freeze, power cut, killed resume unit).  Elapsed
+# time alone cannot tell those apart, so re-run this check once after a grace
+# window: if nothing stamped this boot by then, the run is gone.
+BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "")"
+SEEN=0
+LIVE=0
+GONE=0
+REARMED=0
 for marker in /home/*/.local/share/gui-testing/{RUN_ACTIVE_NAME} /root/.local/share/gui-testing/{RUN_ACTIVE_NAME}; do
     [ -f "$marker" ] || continue
-    if [ -n "$(find "$marker" -mmin "-$MAX_AGE_MIN" 2>/dev/null)" ]; then
-        echo "gui-testing-recover: run marker is fresh ($marker); leaving setup in place"
-        exit 0
+    SEEN=1
+    marker_boot="$(sed -n 's/.*"boot_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$marker" 2>/dev/null | head -1)"
+    if [ -n "$BOOT_ID" ] && [ -n "$marker_boot" ] && [ "$marker_boot" = "$BOOT_ID" ]; then
+        LIVE=1
+        echo "gui-testing-recover: run is live on this boot ($marker); leaving setup in place"
+        break
+    fi
+    if [ -z "$(find "$marker" -mmin "-$MAX_AGE_MIN" 2>/dev/null)" ]; then
+        GONE=1
+        echo "gui-testing-recover: marker older than $MAX_AGE_MIN min ($marker); run is gone"
+        break
+    fi
+    if [ "$RECHECK" = "1" ]; then
+        GONE=1
+        echo "gui-testing-recover: marker from an earlier boot never refreshed on this boot ($marker); run is gone"
+        break
+    fi
+    if [ "$REARMED" = "0" ] && command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --quiet --collect --property=Type=oneshot \\
+            --description="gui-testing recovery recheck" \\
+            --setenv=GUI_TESTING_RECOVER_RECHECK=1 \\
+            --on-active="$GRACE_SEC" "$0" >/dev/null 2>&1 && REARMED=1
     fi
 done
 
-echo "gui-testing-recover: no active run marker; restoring machine state"
+if [ "$LIVE" = "1" ]; then
+    exit 0
+fi
+if [ "$SEEN" = "0" ]; then
+    echo "gui-testing-recover: no run marker at all; nothing to protect"
+elif [ "$GONE" = "0" ]; then
+    if [ "$REARMED" = "1" ]; then
+        echo "gui-testing-recover: run may still resume; rechecking in $GRACE_SEC s"
+    else
+        echo "gui-testing-recover: could not schedule a recheck; leaving setup in place this boot"
+    fi
+    exit 0
+fi
+
+echo "gui-testing-recover: no live run on this boot; restoring machine state"
 
 # Revoke passwordless root first, so nothing can use a stale grant.
 if [ -e "$SUDOERS" ]; then
@@ -171,9 +244,13 @@ if [ -e "$SUDOERS" ]; then
 fi
 
 # Preferred path: the root-owned helper knows how to restore each desktop's
-# autologin configuration and clear its own state.
+# autologin configuration, disarm the run's kernel guard and linger flags, and
+# clear its own state.
 if [ -x "$HELPER" ]; then
     "$HELPER" recover || echo "gui-testing-recover: helper recover reported a problem" >&2
+else
+    echo "gui-testing-recover: helper missing; if a run armed the panic-on-Oops" \\
+         "guard it may still be set (see /var/lib/gui-testing/kernel-guard.json)" >&2
 fi
 
 # Fallback for when the helper (or its snapshot) is gone: delete what the
@@ -202,7 +279,11 @@ exit 0
 """
 
 
-def build_recover_unit(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> str:
+def build_recover_unit(
+    *,
+    max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN,
+    resume_grace_sec: int = DEFAULT_RESUME_GRACE_SEC,
+) -> str:
     """systemd unit that runs :func:`build_recover_script` at every boot."""
     return f"""[Unit]
 Description=Undo GUI test harness leftovers when no run is active
@@ -211,6 +292,7 @@ After=multi-user.target
 [Service]
 Type=oneshot
 Environment="GUI_TESTING_RECOVER_MAX_AGE_MIN={max_age_min}"
+Environment="GUI_TESTING_RECOVER_GRACE_SEC={resume_grace_sec}"
 ExecStart={RECOVER_SCRIPT_PATH}
 
 [Install]

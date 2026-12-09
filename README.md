@@ -111,6 +111,10 @@ cp config.example.json config.json
 # Clean old artifacts and run
 ./pytest.sh --clean
 
+# Undo machine state left by an aborted run (passwordless sudo rule, autologin,
+# resume units, idle/lock policy, run marker) and exit
+./pytest.sh --cleanup
+
 # Skip destructive/reboot tests
 RUN_DESTRUCTIVE_TESTS=0 ./pytest.sh
 ```

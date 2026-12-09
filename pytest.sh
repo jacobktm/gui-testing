@@ -9,6 +9,7 @@
 #   ./pytest.sh -k "reboot"                        # pass any pytest args
 #   ./pytest.sh --clean                            # remove old artifact runs, then run
 #   ./pytest.sh --clean-only                        # remove old artifact runs and exit
+#   ./pytest.sh --cleanup                           # undo machine state left by an aborted run, then exit
 #
 # Environment variables:
 #   RUN_DESTRUCTIVE_TESTS=1   enable destructive/reboot tests
@@ -18,6 +19,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+
+# Root-owned helper and the sudoers rule that whitelists it.  Defined here
+# because --cleanup needs both before the privileged-setup section runs (a
+# crashed run is exactly the case where the rule is still installed).
+SUDOERS_FILE="/etc/sudoers.d/gui-testing"
+PRIV_BIN="/usr/local/libexec/gui-testing-privileged"
+PRIV_SNAPSHOT="/usr/local/libexec/gui-testing"
 
 # Run destructive/reboot tests by default (this harness is for system testing)
 export RUN_DESTRUCTIVE_TESTS="${RUN_DESTRUCTIVE_TESTS:-1}"
@@ -32,6 +40,7 @@ fi
 # --- Parse flags ---
 CLEAN=false
 CLEAN_ONLY=false
+MACHINE_CLEANUP=false
 PYTEST_ARGS=()
 
 for arg in "$@"; do
@@ -42,6 +51,9 @@ for arg in "$@"; do
         --clean-only)
             CLEAN=true
             CLEAN_ONLY=true
+            ;;
+        --cleanup)
+            MACHINE_CLEANUP=true
             ;;
         *)
             # Resolve shorthand: if arg doesn't exist as a path but
@@ -70,6 +82,46 @@ if $CLEAN; then
             echo "No old artifact runs to clean (found ${#RUNS[@]})."
         fi
     fi
+fi
+
+# --- Undo machine state left behind by an aborted run ---
+# A reboot kills pytest on purpose, and a hard freeze or power cut can kill the
+# resume path with it.  What survives is state a run leaves invisibly and that
+# --clean does not touch: the passwordless sudoers rule, autologin in the
+# display-manager config, resume units, this user's idle/screen-lock policy, and
+# the run marker.  --cleanup reverses all of it and never runs tests.
+if $MACHINE_CLEANUP; then
+    echo "Undoing machine state left by a test run..."
+
+    # Root side: sudoers rule, resume units, autologin config.  The helper is
+    # the whitelisted command while the rule is still installed (which is the
+    # case being cleaned up); if the rule is already gone, fall back to
+    # interactive sudo, and if the helper is missing, restore from this
+    # checkout as root.
+    if [[ -x "$PRIV_BIN" ]]; then
+        sudo -n "$PRIV_BIN" recover 2>/dev/null || sudo "$PRIV_BIN" recover \
+            || echo "Warning: helper recover failed; autologin/sudoers may need manual repair." >&2
+    else
+        echo "  no helper installed at $PRIV_BIN; restoring from this checkout"
+        sudo python3 -B -s -m harness.reboot recover \
+            || echo "Warning: could not restore autologin/sudoers; they may need manual repair." >&2
+    fi
+
+    # User side, which root cannot reach: idle/screen-lock policy is per-user
+    # desktop state, and so is the run marker that keeps recovery quiet.
+    if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+        echo "  note: no desktop session bus in this environment; GNOME/COSMIC"
+        echo "        idle/lock policy may not be reachable from here"
+    fi
+    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot.idle import restore_idle; from harness.reboot.recovery import clear_run_active; print("idle/lock policy restored:", restore_idle()); print("run marker removed:", clear_run_active())' "$SCRIPT_DIR" \
+        || echo "Warning: idle/lock restore failed; run ./pytest.sh --cleanup from the desktop session." >&2
+
+    # Say what is left, so a half-cleaned machine cannot pass for a clean one.
+    if [[ -x "$PRIV_BIN" ]]; then
+        sudo -n "$PRIV_BIN" status 2>/dev/null || python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot import recovery; print("recovery unit:", recovery.RECOVER_UNIT_NAME)' "$SCRIPT_DIR"
+    fi
+    echo "Machine cleanup complete. Artifacts were left alone (see --clean-only)."
+    exit 0
 fi
 
 if $CLEAN_ONLY; then
@@ -119,9 +171,6 @@ fi
 # directory and python puts it on sys.path, so any local process could run
 # arbitrary code as root from a hostile CWD.  The rule below grants a single
 # fixed, root-owned script instead, and that script decides what may happen.
-SUDOERS_FILE="/etc/sudoers.d/gui-testing"
-PRIV_BIN="/usr/local/libexec/gui-testing-privileged"
-PRIV_SNAPSHOT="/usr/local/libexec/gui-testing"
 CREATED_SUDOERS=false
 export GUI_TESTING_PRIVILEGED_HELPER="$PRIV_BIN"
 export GUI_TESTING_PRIVILEGED_SNAPSHOT="$PRIV_SNAPSHOT"
@@ -232,10 +281,37 @@ SUDOERS
         rm -f "$recover_script" "$recover_unit"
     fi
 
+    # --- Safety net for the duration of the run ---
+    # A GPU driver Oops does not just fail a test: with interrupts disabled the
+    # machine stops responding entirely, so resume never runs and the run waits
+    # for someone to press the power button (observed on Pop!_OS 22.04 with
+    # nvidia-open 595 unbinding the dGPU under Xorg).  Panicking on an Oops
+    # turns that into a reboot the resume unit picks up in seconds.  Linger
+    # keeps the test user's systemd manager - and with it the run - alive when
+    # the display server goes away, which a discrete-GPU power toggle requires.
+    # Both are recorded by the helper and undone by the cleanup below, or by the
+    # boot-time recovery unit if this run dies without cleaning up.
+    if [[ -x "$PRIV_BIN" ]]; then
+        if sudo -n "$PRIV_BIN" kernel-guard on >/dev/null 2>&1; then
+            echo "Armed panic-on-Oops for this run: a driver oops reboots into resume."
+        else
+            echo "Note: could not arm the kernel guard; a driver oops may freeze the machine." >&2
+        fi
+        if sudo -n "$PRIV_BIN" linger on "$(id -un)" >/dev/null 2>&1; then
+            echo "Enabled linger for $(id -un): the run survives a display-server restart."
+        else
+            echo "Note: could not enable linger; stopping the display server would end the run." >&2
+        fi
+    fi
+
     # Cleanup function: restore autologin + remove the sudoers rule.
     cleanup() {
         echo ""
         echo "Cleaning up reboot test setup..."
+        # Undo the safety net first: both grants need the sudoers rule that the
+        # next two commands remove.
+        sudo -n "$PRIV_BIN" kernel-guard off >/dev/null 2>&1 || true
+        sudo -n "$PRIV_BIN" linger off "$(id -un)" >/dev/null 2>&1 || true
         sudo -n "$PRIV_BIN" restore 2>/dev/null || true
         sudo -n "$PRIV_BIN" cleanup 2>/dev/null || true
         # Restore idle/lock settings

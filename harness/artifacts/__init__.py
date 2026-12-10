@@ -29,6 +29,7 @@ from .store import (
     ArtifactError,
     RunArtifacts,
     SavedArtifact,
+    preserve_capture,
 )
 
 __all__ = [
@@ -58,4 +59,5 @@ __all__ = [
     "STATUS_SKIPPED",
     "RunArtifacts",
     "SavedArtifact",
+    "preserve_capture",
 ]

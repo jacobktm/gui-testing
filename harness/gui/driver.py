@@ -7,6 +7,8 @@ from typing import Any
 from ..detection import parse_detection, to_dotool_normalized
 from .set_of_mark import generate_set_of_mark
 from .set_of_mark import detect_element_coords
+from .set_of_mark import describe_elements
+from ..artifacts import preserve_capture
 from ..dotool import click, mouseto
 from ..llm_client import get_llm_client, retry_options
 from ..screenshots import capture, crop_active_display
@@ -73,23 +75,36 @@ class GuiDriver:
 
             _t.sleep(5)  # Wait for screenshot notification.
 
+            # Preserve the attempt's desktop frame whether or not the crop and
+            # annotation ever happened: a failed capture or crop is how a bare
+            # or locked screen shows up in a finished run.  The crop and the
+            # annotated sheet are preserved by the detection itself, at the
+            # point where they stop being needed as working files.
+            preserve_capture(
+                self.artifacts, item_id, phase, f"{step}_a{attempt}",
+                full=shot_path,
+            )
+
             if crop is not None:
                 coords = detect_element_coords(
                     str(crop.path),
                     target_description,
                     llm=self.llm,
                     options=retry_options(attempt, self.llm),
+                    artifacts=self.artifacts,
+                    item_id=item_id,
+                    phase=phase,
+                    step=f"{step}_a{attempt}",
                 )
                 if coords is not None:
-                    if self.artifacts is not None and item_id:
-                        try:
-                            self.artifacts.save_text(
-                                item_id, phase,
-                                f"target={target_description} coords={coords}\nattempt={attempt}\n",
-                                step=step,
-                            )
-                        except Exception:
-                            pass
+                    preserve_capture(
+                        self.artifacts, item_id, phase, f"{step}_result_a{attempt}",
+                        detection={
+                            "attempt": attempt,
+                            "target_element": target_description,
+                            "coords_normalized": [coords[0], coords[1]],
+                        },
+                    )
                     print(f"[detect_coords_som] attempt={attempt} {target_description} -> {coords}", file=sys.stderr, flush=True)
                     return coords
             print(f"[detect_coords_som] attempt={attempt} no coords, retrying...", file=sys.stderr, flush=True)
@@ -147,11 +162,23 @@ class GuiDriver:
                     print(f"[detect_power_profile_som] attempt {attempt} crop FAILED: {e}", file=sys.stderr, flush=True)
 
             _t.sleep(5)  # Wait for notification
+            # Preserve this attempt's desktop frame even if the crop, the
+            # annotation or the model never produced anything: a failed capture
+            # or crop is how a bare or locked screen shows up in a finished run.
+            preserve_capture(
+                self.artifacts, item_id, phase, f"{step}_a{attempt}",
+                full=shot_path,
+            )
             if crop is None:
                 continue
 
             som_path, element_map = generate_set_of_mark(str(crop.path))
             if not element_map:
+                # Nothing was annotated on this crop, so it is preserved as is.
+                preserve_capture(
+                    self.artifacts, item_id, phase, f"{step}_a{attempt}",
+                    active=crop.path,
+                )
                 print(f"[detect_power_profile_som] attempt={attempt} no UI elements detected, retrying...", file=sys.stderr, flush=True)
                 continue
 
@@ -159,13 +186,31 @@ class GuiDriver:
             prompt = "This screenshot has green numbered boxes around UI elements. One power profile option is currently selected or highlighted (it may have a checkmark, different color, or bold text). Which number is next to the selected profile? Also tell me the label of that element. Format: number,label (e.g., 5,Balanced). Return ONLY that."
 
             response = None
+            llm_error = None
             try:
                 if self.llm.client and self.llm.model:
                     response = self.llm.send_message(
                         prompt, [som_path], retry_options(attempt, self.llm)
                     )
-            except Exception:
-                response = None
+            except Exception as exc:
+                llm_error = f"llm failed: {exc}"
+            # Everything this attempt put in front of the model - the sheet it
+            # was shown, the crop that sheet was annotated from, the candidates
+            # Set-of-Mark offered - plus the answer, whether or not it was any
+            # good.  Both are wrong-verdict evidence, and the answer is the more
+            # useful half when it is the model that got it wrong.
+            preserve_capture(
+                self.artifacts, item_id, phase, f"{step}_a{attempt}",
+                active=crop.path, annotated=som_path,
+                detection={
+                    "attempt": attempt,
+                    "target": target,
+                    "prompt": prompt,
+                    "response": response,
+                    "error": llm_error,
+                    "candidates": describe_elements(element_map),
+                },
+            )
 
             if response is None:
                 print(f"[detect_power_profile_som] attempt={attempt} LLM unavailable, retrying...", file=sys.stderr, flush=True)
@@ -206,15 +251,20 @@ class GuiDriver:
                 label = "battery"
             elif "balanced" in label:
                 label = "balanced"
-            if self.artifacts is not None and item_id:
-                try:
-                    self.artifacts.save_text(
-                        item_id, phase,
-                        f"som_id={elem_id} label={label} raw={response}\ncoords={element_map.get(elem_id)}\n",
-                        step=step,
-                    )
-                except Exception:
-                    pass
+            candidate = (
+                describe_elements({elem_id: element_map[elem_id]})[0]
+                if elem_id in element_map else None
+            )
+            preserve_capture(
+                self.artifacts, item_id, phase, f"{step}_a{attempt}_pick",
+                detection={
+                    "attempt": attempt,
+                    "som_id": elem_id,
+                    "label": label,
+                    "raw_response": response,
+                    "candidate": candidate,
+                },
+            )
             import sys
             print(f"[detect_power_profile_som] id={elem_id} label={label}", file=sys.stderr, flush=True)
             return label
@@ -223,6 +273,24 @@ class GuiDriver:
         match = re.search(r"\d+", response)
         if match:
             elem_id = int(match.group(0))
+            candidate = (
+                describe_elements({elem_id: element_map[elem_id]})[0]
+                if elem_id in element_map else None
+            )
+            # Worth keeping: a reply that names an ID without a label tells a
+            # later pass the model saw the right box and the prompt failed to
+            # make it describe it.
+            preserve_capture(
+                self.artifacts, item_id, phase, f"{step}_a{attempt}_pick",
+                detection={
+                    "attempt": attempt,
+                    "som_id": elem_id,
+                    "label": None,
+                    "raw_response": response,
+                    "candidate": candidate,
+                    "error": "response named an ID but no label",
+                },
+            )
             if elem_id in element_map:
                 # Can't determine label from ID alone.
                 import sys
@@ -350,35 +418,19 @@ class GuiDriver:
                 pass
             _t.sleep(5)
 
-            if self.artifacts is not None and item_id:
-                try:
-                    art = self.artifacts.save_screenshot(
-                        item_id, phase, screenshot.path, step=f"{step}_full"
-                    )
-                    print(f"[capture_and_detect] saved full screenshot: {art.path}", file=sys.stderr, flush=True)
-                except Exception as e:
-                    print(f"[capture_and_detect] save_screenshot full FAILED: {e}", file=sys.stderr, flush=True)
-                try:
-                    art = self.artifacts.save_screenshot(
-                        item_id, phase, crop.path, step=f"{step}_active"
-                    )
-                    print(f"[capture_and_detect] saved active screenshot: {art.path}", file=sys.stderr, flush=True)
-                except Exception as e:
-                    print(f"[capture_and_detect] save_screenshot active FAILED: {e}", file=sys.stderr, flush=True)
-                try:
-                    self.artifacts.save_detection(
-                        item_id,
-                        phase,
-                        {
-                            "value": result.value,
-                            "normalized": result.normalized,
-                            "prompt": prompt,
-                            "response": response,
-                        },
-                        step=step,
-                    )
-                except Exception as e:
-                    print(f"[capture_and_detect] save_detection failed: {e}", file=sys.stderr, flush=True)
+            # The artifact bundle is the only place these frames survive: they
+            # are written to a scratch directory which reboots wipe, and this
+            # is the last step that uses them as working files, so they move.
+            preserve_capture(
+                self.artifacts, item_id, phase, step,
+                full=screenshot.path, active=crop.path,
+                detection={
+                    "value": result.value,
+                    "normalized": result.normalized,
+                    "prompt": prompt,
+                    "response": response,
+                },
+            )
 
             return result.value, result
 

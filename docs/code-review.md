@@ -596,8 +596,31 @@ resume unit still rides on the next real run: check for
   The test also passes `item_id` to the handler so the raw rc/stdout/stderr
   lands in artifacts for exactly this kind of diagnosis. Dead
   `cli.py:query_switchable` deleted in the same pass.)*
-- [ ] **low** `/tmp/opencode/gui` as the scratch dir (`ui_workflow.py:147-150`,
+- [x] **low** `/tmp/opencode/gui` as the scratch dir (`ui_workflow.py:147-150`,
   `test_gui_profile.py:28`) is unrelated to the project and outside artifacts.
+  *(The scratch dir itself is harmless; the defect was that the model's input
+  lived **only** there. `detect_from_ui` and both Set-of-Mark paths captured,
+  cropped, annotated and prompted the vision model entirely in scratch, so a
+  run with reboot tests - which wipes `/tmp` 25 times - finished with no trace
+  of what produced a visual verdict. Fixed 2026-12-10: `preserve_capture`
+  (harness/artifacts/store.py) is now the one way evidence is written, and every
+  detection attempt preserves the full screenshot, the active-display crop, the
+  annotated sheet when there is one, and a detection record with prompt,
+  expected answer set, raw reply and any error. SoM detection also records the
+  candidate elements it offered (id, box, OCR label) and the pick it made, so
+  accumulated runs become a corpus for tuning the detection stage instead of
+  just its verdicts. `capture_and_detect` was folded onto the same helper.
+  Still open: the scratch dir is hardcoded and unrelated to the project.)*
+- [ ] **medium** Nothing checks free space at the artifacts root, and preserving
+  every detection attempt's frames makes a run's bundle materially bigger: up to
+  three PNGs per attempt, several attempts per detection, across a 25-boot run.
+  Retention (`harness/artifacts/retention.py`) prunes *between* runs, so it does
+  not help a single run that outgrows the disk partway through its reboot loop -
+  the worst possible time to fail, because the machine is mid-transition and the
+  resume state lives on the same filesystem. A cheap preflight (`shutil
+  .disk_usage` against the artifacts root, with a configured floor) plus a size
+  cap per run would turn that into a clear setup error instead of a corrupted
+  run.
 
 ---
 

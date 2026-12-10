@@ -142,6 +142,52 @@ coords = detect_element_coords(
 )
 ```
 
+### Evidence: every model input is an artifact
+
+A visual verdict is only as checkable as the image behind it, so every
+detection attempt preserves its evidence in the run bundle — including attempts
+that failed and runs that end in a disagreement:
+
+```text
+items/<item_id>/detect/001-attempt0_full.png      desktop frame as captured
+items/<item_id>/detect/002-attempt0_active.png    the crop actually sent
+items/<item_id>/detect/003-attempt0.json          prompt, expected set, raw reply,
+                                                  parsed value/normalized, error
+```
+
+Set-of-Mark paths add `..._som.png` — the numbered sheet the model was shown —
+and the detection record also carries `candidates`, every element the detection
+stage offered: its ID, bounding box, center and OCR label. When a selection is
+made, a `..._pick` record pairs the chosen candidate with the coordinate or
+label it produced.
+
+That candidate list is what makes the bundle useful for more than one run. It
+separates "the element the test needed was never a candidate" (a contour or
+grouping problem in `set_of_mark.py`) from "the model picked the wrong
+candidate" (a prompt or vision problem), and across runs it is the corpus for
+tuning detection — box sizes, the dilation that groups a checkmark with its
+text, the labels drawn on the sheet.
+
+This matters more than it looks: captures are written to a scratch directory,
+and a run with reboot tests walks that directory across boots which wipe it.
+Before this was fixed, a run could finish with a failed visual check and *no*
+record of what the model had been shown, which made the verdict impossible to
+review. Scratch is working space, never evidence.
+
+Rules for new code:
+
+- Pass `artifacts=` and `item_id=` to the detection helpers; they preserve
+  automatically. Without `item_id` there is nothing to preserve, so a bare
+  helper call is fine only for throwaway probing.
+- For a custom vision path, call `harness.artifacts.preserve_capture(artifacts,
+  item_id, phase, step, full=..., active=..., annotated=..., detection={...})`
+  rather than writing your own saves — one mechanism, one artifact shape.
+- `preserve_capture` **moves** the images out of scratch, so call it when a
+  frame stops being needed as a working file; mid-loop call sites that only
+  preserve the desktop frame must not hand it the crop that comes next.
+- Preservation never raises. A failed artifact write is logged and the test
+  continues, because losing evidence must not change a verdict.
+
 ## Configuration
 
 ### LLM provider

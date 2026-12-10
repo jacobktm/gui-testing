@@ -72,6 +72,7 @@ __all__ = [
     "RunArtifacts",
     "SavedArtifact",
     "STATUS_SKIPPED",
+    "preserve_capture",
 ]
 
 
@@ -499,3 +500,74 @@ class RunArtifacts:
 
     def _save(self) -> None:
         write_manifest(self.run_dir, self.manifest)
+
+
+def preserve_capture(
+    artifacts: "RunArtifacts | None",
+    item_id: str | None,
+    phase: str,
+    step: str,
+    *,
+    full: Path | str | None = None,
+    active: Path | str | None = None,
+    annotated: Path | str | None = None,
+    detection: dict[str, Any] | None = None,
+) -> None:
+    """Move everything a vision model was shown into the run's artifact bundle.
+
+    Every capture handed to a model is evidence - including the attempts that
+    produced no usable answer, which are exactly the ones a later reader needs in
+    order to attribute a wrong verdict.  A scratch directory does not qualify as
+    preserved: these runs reboot the machine twenty-plus times and ``/tmp`` does
+    not survive them, so an image that only lives there is gone before anyone can
+    look at it.
+
+    Saves the raw screenshot, the active-display crop that was actually sent to
+    the model, the Set-of-Mark annotation if one was made, and a detection
+    document holding the prompt, the reply and the outcome.  Files are moved, not
+    copied, so scratch stays small and each image exists in exactly one place.
+
+    Never raises: losing an artifact must not change a verdict.  It does report
+    every loss, and says so loudly when there is no artifact store at all, since
+    that is the one case where evidence is being silently thrown away.
+    """
+    import sys
+
+    images = (
+        ("screenshot", f"{step}_full", full),
+        ("active crop", f"{step}_active", active),
+        ("SoM annotation", f"{step}_som", annotated),
+    )
+
+    if artifacts is None or not item_id:
+        thrown = [str(path) for _, _, path in images if path]
+        if thrown or detection is not None:
+            print(
+                f"[artifacts] NO ARTIFACT STORE for {item_id!r}/{phase}: vision "
+                f"input is NOT being preserved: "
+                f"{', '.join(thrown) if thrown else 'detection payload'}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return
+
+    for label, step_name, path in images:
+        if not path:
+            continue
+        source = Path(path)
+        if not source.is_file():
+            print(f"[artifacts] {label} missing, nothing to preserve: {source}",
+                  file=sys.stderr, flush=True)
+            continue
+        try:
+            artifacts.save_screenshot(item_id, phase, source, step=step_name)
+        except Exception as exc:
+            print(f"[artifacts] FAILED to preserve {label} {source}: {exc}",
+                  file=sys.stderr, flush=True)
+
+    if detection is not None:
+        try:
+            artifacts.save_detection(item_id, phase, detection, step=step)
+        except Exception as exc:
+            print(f"[artifacts] FAILED to preserve detection payload for "
+                  f"{item_id}/{phase}/{step}: {exc}", file=sys.stderr, flush=True)

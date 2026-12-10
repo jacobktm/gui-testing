@@ -11,6 +11,7 @@ __all__ = [
     "GraphicsSwitchingUnsupported",
     "device_holders",
     "discrete_device_nodes",
+    "discrete_gpu_state",
     "discrete_pci_addresses",
     "probe_switchable",
 ]
@@ -113,6 +114,80 @@ def device_holders(nodes: set[str] | None = None) -> list[tuple[int, str]]:
                 holders.append((pid, comm or entry))
                 break
     return holders
+
+
+#: sysfs attributes worth capturing when a dGPU power toggle misbehaves.  The
+#: bind state and runtime-PM state together say whether "power off" means
+#: "unbound", "in D3cold" or "nothing happened", which is the question a
+#: upstream report has to answer.
+_GPU_SYSFS_ATTRS = ("vendor", "device", "class", "power_state", "d3cold_allowed")
+
+#: NVIDIA driver modules whose refcount says whether the driver can be torn
+#: down at all.
+_NVIDIA_MODULES = ("nvidia", "nvidia_modeset", "nvidia_drm", "nvidia_uvm")
+
+
+def discrete_gpu_state() -> dict:
+    """What sysfs says about the discrete GPU right now, JSON-friendly.
+
+    A graphics-power failure is a kernel-side question, and the harness sees
+    only the CLI's silence: ``system76-power graphics power off`` unbinds the
+    PCI function and removes the device, so a hung or silently ineffective
+    toggle leaves nothing in the client's output to explain itself. This is the
+    part that can be recorded unprivileged, taken before and after the attempt
+    so the difference is visible: whether the function is still bound to a
+    driver, what runtime PM thinks, and how many references the NVIDIA modules
+    are holding.
+    """
+    devices: list[dict] = []
+    for address in discrete_pci_addresses():
+        base = Path("/sys/bus/pci/devices") / address
+        entry: dict = {"address": address}
+        for attr in _GPU_SYSFS_ATTRS:
+            try:
+                entry[attr] = (base / attr).read_text(encoding="utf-8").strip()
+            except OSError:
+                entry[attr] = None
+        try:
+            entry["power_control"] = (base / "power" / "control").read_text(encoding="utf-8").strip()
+        except OSError:
+            entry["power_control"] = None
+        try:
+            entry["driver"] = Path(os.readlink(base / "driver")).name
+        except OSError:
+            entry["driver"] = None
+        devices.append(entry)
+
+    modules: dict = {}
+    for module in _NVIDIA_MODULES:
+        try:
+            modules[module] = int(
+                Path(f"/sys/module/{module}/refcnt").read_text(encoding="utf-8").strip()
+            )
+        except (OSError, ValueError):
+            modules[module] = None
+
+    config: dict = {}
+    for path in ("/etc/prime-discrete", "/etc/modprobe.d/system76-power.conf"):
+        try:
+            config[path] = Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            config[path] = None
+
+    try:
+        nvidia_options = [
+            token for token in Path("/proc/cmdline").read_text(encoding="utf-8").split()
+            if "nvidia" in token
+        ]
+    except OSError:
+        nvidia_options = []
+
+    return {
+        "devices": devices,
+        "modules": modules,
+        "config": config,
+        "kernel_cmdline_nvidia": nvidia_options,
+    }
 
 
 class GraphicsSwitchingUnsupported(RuntimeError):

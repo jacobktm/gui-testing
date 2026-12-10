@@ -239,6 +239,44 @@ harness itself, and killed the run). The power toggle gets one 45 s attempt
 instead of three 300 s ones, because a daemon that misses the first has already
 wedged.
 
+### Why the toggle is suspected broken rather than merely unsafe
+
+Evidence from the Pop!_OS 22.04 test box (System76 oryp11, coreboot firmware,
+nvidia-open 595.104.02, `system76-power` 1.2.8 == upstream `master`):
+
+- `system76-power graphics power` answers in ~2 ms with `on (discrete)`;
+  `graphics power off` produced **four consecutive 300 s timeouts** with no
+  stdout and no stderr in run `20261209T172526Z-2396bd`, then
+  `graphics_power_set_timeout state=off`.
+- The query's answer is not a power reading: `get_power()` returns whether the
+  PCI device node *exists*, so "on" only means "not removed from the bus". The
+  device was sitting in `D3cold` with `power/control=auto` the whole time.
+- `set_power(false)` is an unconditional **PCI unbind followed by a remove**, and
+  upstream carries the guard it does not have as a comment in that function:
+  `// TODO: Don't allow turning off power if nvidia_drm modeset is enabled`.
+  Pop!_OS boots with `nvidia-drm.modeset=1`, and its Xorg `OutputClass "nvidia"`
+  binds the dGPU (`card1`) even in `hybrid`/`on-demand` mode — `fuser` shows
+  Xorg holding `/dev/nvidia0`, `/dev/nvidiactl` and `/dev/nvidia-modeset`, with
+  `nvidia` refcount 34. That is the same teardown that previously oopsed in
+  `nv_drm_dev_unload → RevokeSubOwnership`.
+- `set_power(true)` on this machine takes the `bios_vendor == coreboot` branch,
+  which exists because of a firmware bug upstream labels a HACK
+  (`system76/coreboot#274`, "drop after firmware with DGPU_PWRGD fix is
+  released"): PM cannot be enabled too early after the dGPU is turned on or the
+  system "will eventually lock up".
+- Across every boot in the current journal, the daemon logs `Enabling graphics
+  power` (its boot-time `auto_power`) and **never** `Disabling graphics power`,
+  i.e. the off path has not completed on this machine in that window.
+
+So the most likely reading is not a `system76-power` regression but an
+interaction: the off path is a raw PCI unbind of a device the display server is
+using, against a driver branch whose teardown blocks or faults instead of
+refusing. The harness cannot fix that, and must not hide it — it refuses while
+anything holds the device, stops the display manager first when it may do so
+safely, and records the sysfs state on both sides of the attempt
+(`discrete_gpu_state`, item phase `diagnose`, step `power_<state>`) so a hang or
+a no-op arrives upstream as data rather than as a red row.
+
 Useful controls:
 
 ```bash

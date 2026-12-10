@@ -713,6 +713,9 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
             phase="action",
             artifacts=self.artifacts,
         )
+        from handlers.system76_power.system76_power import device_holders, discrete_gpu_state
+
+        before = discrete_gpu_state()
         try:
             handler.set_graphics_power(state)
             time.sleep(10)
@@ -722,6 +725,7 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                     self.artifacts.save_text(item_id, "action", f"set:{state} error:{e}\n", step="set")
                 except Exception:
                     pass
+            self._record_gpu_diagnosis(item_id, state, before, device_holders(), str(e))
             raise
         p = handler.get_graphics_power()
         if self.artifacts is not None and item_id:
@@ -729,13 +733,54 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                 self.artifacts.save_text(item_id, "action", f"set:{state} got:{p}\n", step="set")
             except Exception:
                 pass
+        matches = self._power_state_matches(p, state)
+        if not matches:
+            # The command answered, and nothing changed: the same kind of
+            # failure as a hang, and equally unexplained by the client.
+            self._record_gpu_diagnosis(
+                item_id, state, before, device_holders(),
+                f"requested {state}, CLI reports {p!r}",
+            )
         if state == "on":
             # The dGPU is back; only now is it safe to bring the session up.
             self._restore_display()
         return WorkflowResult(
-            success=self._power_state_matches(p, state),
+            success=matches,
             item_id=item_id,
             summary=f"{state}->{p}",
             data={"power": p},
         )
+
+    def _record_gpu_diagnosis(
+        self, item_id: str, state: str, before: dict,
+        holders: list[tuple[int, str]], problem: str,
+    ) -> None:
+        """Record what sysfs said before and after a dGPU power toggle.
+
+        The CLI's own account of a failed toggle is empty. ``system76-power
+        graphics power off`` unbinds the PCI function and removes the device,
+        so when the driver refuses or blocks the client says nothing: a past run
+        recorded four 300 s timeouts with no stdout and no stderr, and the
+        machine only explains itself in sysfs. Before-and-after bind state,
+        runtime-PM state, module refcounts and the holding processes are what
+        turn a red row into something reportable upstream.
+        """
+        if self.artifacts is None or not item_id:
+            return
+        try:
+            from handlers.system76_power.system76_power import discrete_gpu_state
+
+            self.artifacts.save_detection(
+                item_id, "diagnose",
+                {
+                    "requested": state,
+                    "problem": problem,
+                    "holders": [{"pid": pid, "name": name} for pid, name in holders],
+                    "before": before,
+                    "after": discrete_gpu_state(),
+                },
+                step=f"power_{state}",
+            )
+        except Exception:
+            pass
 

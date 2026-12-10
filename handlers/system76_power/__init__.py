@@ -15,6 +15,7 @@ from .system76_power import (
     System76Power,
     device_holders,
     discrete_device_nodes,
+    discrete_gpu_state,
     discrete_pci_addresses,
     probe_switchable,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "GraphicsSwitchingUnsupported",
     "device_holders",
     "discrete_device_nodes",
+    "discrete_gpu_state",
     "discrete_pci_addresses",
     "probe_switchable",
     "power_state",

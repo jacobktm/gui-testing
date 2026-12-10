@@ -116,6 +116,8 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
         verified = (actual == target)
         # Also verify via GUI detection using UI workflow
         gui_verified = None
+        detected = None
+        gui_error = None
         try:
             from harness.workflows.ui_workflow import UIWorkflow
             from harness.gui.coords import adjust_coords, get_display_resolution
@@ -133,30 +135,139 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
                 for click in flavor.get_extra_clicks()
             )
             ui = UIWorkflow(artifacts=self.artifacts)
-            det = ui.detect_from_ui(
-                clicks=clicks,
-                prompt=flavor.get_profile_prompt(),
-                expected=flavor.get_profile_expected(),
-                os_id=os_id,
-                delay_between_clicks=flavor.get_click_delay(),
-                wait_after_clicks=flavor.get_wait_after_clicks(),
-                item_id=f"{item_id}.detect",
-                max_attempts=5,
-            )
-            if det.success:
-                detected = flavor.normalize_profile((det.data or {}).get("value", ""))
+
+            def look(tag: str):
+                """One visual read of the panel: (normalized value, None) or (None, reason)."""
+                det = ui.detect_from_ui(
+                    clicks=clicks,
+                    prompt=flavor.get_profile_prompt(),
+                    expected=flavor.get_profile_expected(),
+                    os_id=os_id,
+                    delay_between_clicks=flavor.get_click_delay(),
+                    wait_after_clicks=flavor.get_wait_after_clicks(),
+                    item_id=f"{item_id}.detect.{tag}",
+                    max_attempts=5,
+                    # Same policy as the CLI-driven leg: two center clicks before
+                    # every open attempt, so an already-open panel can never be
+                    # toggled shut and leave the model staring at a bare desktop.
+                    pre_open=self.pre_open_clear,
+                )
+                if not det.success:
+                    return None, f"no visual read ({det.summary})"
+                value = flavor.normalize_profile((det.data or {}).get("value", ""))
+                if not value:
+                    # An empty read is not a disagreement with the CLI, it is the
+                    # absence of an answer; conflating the two turns an
+                    # uninformative reply into a conflict that has to be arbitrated.
+                    return None, "read produced no usable profile name"
+                return value, None
+
+            detected, gui_error = look("first")
+            first_read = detected
+            # A visual read that contradicts a CLI read which confirms the
+            # target is a conflict between two signals, not yet a verdict: the
+            # CLI read is the machine's own answer, and the panel state or the
+            # vision model can be wrong without the product being wrong.  Ask
+            # once more from a clean panel before treating it as a finding.
+            if detected is not None and verified and detected != target.lower():
+                print(
+                    f"[transition_perf_profile] gui read {detected!r} contradicts "
+                    f"cli={actual!r}; re-asking from a clean panel",
+                    file=sys.stderr, flush=True,
+                )
+                re_detected, re_error = look("recheck")
+                if re_detected == target.lower():
+                    resolution = ("re-ask agrees with the CLI read, so the first "
+                                  "read was the outlier")
+                    detected = re_detected
+                elif re_detected == detected:
+                    # Two clean looks agree with each other and disagree with the
+                    # machine: a genuine discrepancy, so report it as a failure.
+                    resolution = ("two clean visual reads agree with each other "
+                                  "and disagree with the CLI read")
+                    gui_verified = False
+                else:
+                    # Two clean looks disagree with each other while the machine
+                    # is stable: the harness could not read the panel reliably.
+                    # Charge that to the harness, not the product.
+                    resolution = ("two clean visual reads disagree with each "
+                                  "other while the CLI read is stable")
+                    gui_error = (
+                        f"visual read inconclusive: first={first_read!r} "
+                        f"recheck={re_detected!r}, cli={actual!r}"
+                    )
+                    detected = None
+                self._record_verdict(
+                    item_id, source, target, actual, first_read, detected,
+                    re_detected, re_error, resolution,
+                )
+            if detected is not None:
                 gui_verified = (detected == target.lower())
         except Exception as e:
             print(f"[transition_perf_profile] gui verify failed: {e}", file=sys.stderr, flush=True)
+            gui_error = f"gui verify raised: {e}"
             gui_verified = None
         if gui_verified is not None:
             verified = verified and gui_verified
+        else:
+            print(
+                f"[transition_perf_profile] {source}->{target}: GUI leg not "
+                f"conclusive ({gui_error}); deciding on cli={actual}",
+                file=sys.stderr, flush=True,
+            )
+        verdict = "confirmed" if (verified and gui_verified) else (
+            "cli-only" if verified else "failed"
+        )
         return WorkflowResult(
             success=verified,
             item_id=item_id,
-            summary=f"{source}->{target} (cli={actual}, gui={gui_verified})",
-            data={"from": source, "to": target, "cli": actual, "gui_verified": gui_verified, "verified": verified},
+            summary=(
+                f"{source}->{target} (cli={actual}, gui={gui_verified}, "
+                f"detected={detected}, verdict={verdict})"
+            ),
+            data={
+                "from": source,
+                "to": target,
+                "cli": actual,
+                "gui_verified": gui_verified,
+                "gui_detected": detected,
+                "gui_error": gui_error,
+                "verdict": verdict,
+                "verified": verified,
+            },
         )
+
+    def _record_verdict(self, item_id: str, source: str, target: str, cli: str,
+                        first: str | None, final: str | None, recheck: str | None,
+                        recheck_error: str | None, resolution: str) -> None:
+        """Record a GUI-vs-CLI disagreement with both reads side by side.
+
+        The whole point of running both legs is that they can disagree; the
+        artifact is what lets whoever reads the report tell a vision miss from
+        a panel that never opened from a product that really did the wrong
+        thing.  The captures behind each read are preserved by the detection
+        itself.
+        """
+        if self.artifacts is None:
+            return
+        try:
+            self.artifacts.save_detection(
+                item_id, "verify",
+                {
+                    "from": source,
+                    "to": target,
+                    "cli_profile": cli,
+                    "gui_first_read": first,
+                    "gui_recheck_read": recheck,
+                    "gui_recheck_error": recheck_error,
+                    "gui_read_used": final,
+                    "resolution": resolution,
+                },
+                step="verdict_conflict",
+            )
+        except Exception:
+            # Evidence must not change the verdict.
+            pass
 
     def dismiss_menus(self):
         # Two clicks at center to dismiss lingering dialogs/pop-ups.

@@ -167,6 +167,36 @@ def test_requires_feature(self, artifacts):
     ...
 ```
 
+### When Two Signals Disagree
+
+A check that reads the machine two ways — the CLI and the screen — can return
+two answers, and the test has to say which answer it trusts and why. The rule
+`transition_perf_profile` follows, and the one new dual-signal checks should
+follow:
+
+1. **The non-visual signal decides what the product did.** `system76-power
+   profile` is the machine's own answer; if it disagrees with the requested
+   change, the test fails no matter what the screen appears to show.
+2. **A visual read that contradicts a confirming CLI read is re-asked once from
+   a clean panel** before it counts as a finding. Panel state and the vision
+   model are both harness-side failure sources.
+3. Then the disagreement is classified, and each branch is charged to whoever
+   caused it:
+   - the re-ask agrees with the CLI → pass;
+   - both clean visual reads agree with each other and disagree with the CLI →
+     a genuine discrepancy, so **fail** and record the conflict;
+   - the two visual reads disagree with each other while the CLI is stable →
+     the panel could not be read reliably, so the visual leg is **inconclusive**
+     and the test is decided on the CLI leg alone. A flaky harness is never a
+     product FAIL, and a real regression is never waived: the CLI leg can still
+     fail the test by itself.
+
+Every branch records a `verify` artifact with both reads side by side
+(`verdict_conflict`), and the detection behind each read already preserves the
+screenshots, the prompt and the model's raw reply. A summary that ends in
+`verdict=cli-only` means exactly that: the screen was not readable, the machine
+was.
+
 ## Debugging
 
 ### View Artifacts

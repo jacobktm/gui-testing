@@ -163,13 +163,15 @@ def ask_vlm_for_element(
     annotated_image_path: str,
     target_description: str,
     llm=None,
+    options: dict | None = None,
 ) -> int | None:
     """Ask the configured VLM which numbered ID corresponds to the target element.
 
     ``llm`` is any object with ``model``/``client`` attrs and a
     ``send_message(content, images)`` method (see harness.llm_client); it
     knows nothing about which provider is behind it. Defaults to the
-    provider selected in config.json.
+    provider selected in config.json. ``options`` is the per-request passthrough
+    from the caller's retry loop (see ``llm_client.retry_options``).
     """
     if llm is None:
         from ..llm_client import get_llm_client
@@ -177,7 +179,7 @@ def ask_vlm_for_element(
     prompt = f"Scan this annotated screenshot. Each green box has an ID number. Find the UI element that is currently selected or highlighted (it may have a checkmark, different color, or bold text next to it). What is the green ID number of that element? State only the number."
     try:
         if llm.client and llm.model:
-            raw = llm.send_message(prompt, [annotated_image_path])
+            raw = llm.send_message(prompt, [annotated_image_path], options)
             if raw:
                 match = re.search(r"\d+", raw)
                 if match:
@@ -193,11 +195,13 @@ def detect_element_coords(
     *,
     llm=None,
     min_size: int = 10,
+    options: dict | None = None,
 ) -> tuple[float, float] | None:
     """Full pipeline: detect elements, annotate, ask VLM, return normalized coords.
 
     ``llm`` is a configured LLM client (see harness.llm_client); when
-    omitted, the provider selected in config.json is used.
+    omitted, the provider selected in config.json is used. ``options`` carries
+    the caller's per-request patience (see ``llm_client.retry_options``).
 
     Returns (x, y) in 0-1 range, or None if detection fails.
     """
@@ -211,7 +215,7 @@ def detect_element_coords(
         return None
 
     selected_id = ask_vlm_for_element(
-        som_path, target_description, llm=llm,
+        som_path, target_description, llm=llm, options=options,
     )
     if selected_id is None or selected_id not in element_map:
         return None

@@ -19,7 +19,7 @@ The harness provides reusable primitives for GUI/CLI automation.
 |--------|---------|
 | `screenshots/` | Capture screenshots using desktop-appropriate tools (cosmic-screenshot, gnome-dotool) |
 | `gui/` | GuiDriver for input simulation, Set-of-Mark detection, coordinate transformation |
-| `llm_client/` | LLM provider clients (Ollama native API, Strata OpenAI-compatible API), factory selected by config |
+| `llm_client/` | LLM provider clients (Ollama native API, Strata OpenAI-compatible API), factory selected by config; request policy (reply budget, pacing, retry patience) is shared in the base class, providers implement only the wire format |
 | `dotool/` | Low-level input injection via dotool (mouse/keyboard) |
 | `detection/` | Parse LLM responses into structured data |
 | `imageutils/` | Image processing utilities (cropping, etc.) |

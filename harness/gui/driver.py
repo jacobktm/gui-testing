@@ -8,7 +8,7 @@ from ..detection import parse_detection, to_dotool_normalized
 from .set_of_mark import generate_set_of_mark
 from .set_of_mark import detect_element_coords
 from ..dotool import click, mouseto
-from ..llm_client import get_llm_client
+from ..llm_client import get_llm_client, retry_options
 from ..screenshots import capture, crop_active_display
 
 
@@ -78,6 +78,7 @@ class GuiDriver:
                     str(crop.path),
                     target_description,
                     llm=self.llm,
+                    options=retry_options(attempt, self.llm),
                 )
                 if coords is not None:
                     if self.artifacts is not None and item_id:
@@ -160,7 +161,9 @@ class GuiDriver:
             response = None
             try:
                 if self.llm.client and self.llm.model:
-                    response = self.llm.send_message(prompt, [som_path])
+                    response = self.llm.send_message(
+                        prompt, [som_path], retry_options(attempt, self.llm)
+                    )
             except Exception:
                 response = None
 
@@ -289,7 +292,15 @@ class GuiDriver:
                 print(f"[capture_and_detect] calling LLM with model={self.llm.model} (reprompt={rep}, shot_attempt={shot_attempt})", file=sys.stderr, flush=True)
                 try:
                     if self.llm.client and self.llm.model:
-                        response = self.llm.send_message(prompt, [str(crop.path)])
+                        # Patience grows with every request made for this
+                        # detection (reprompt or fresh screenshot), so a vision
+                        # server that is simply slow gets a longer budget each
+                        # time instead of failing the same way repeatedly.
+                        response = self.llm.send_message(
+                            prompt,
+                            [str(crop.path)],
+                            retry_options(rep + shot_attempt, self.llm),
+                        )
                         print(f"[capture_and_detect] LLM response: {response}", file=sys.stderr, flush=True)
                     else:
                         print(f"[capture_and_detect] LLM not connected: client={self.llm.client} model={self.llm.model}", file=sys.stderr, flush=True)

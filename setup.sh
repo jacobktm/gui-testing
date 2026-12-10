@@ -237,6 +237,39 @@ case "$llm_provider" in
         ;;
 esac
 
+# The reply budget belongs to the LLM layer, not to a provider: one run has one
+# budget no matter which server answers. It is worth asking about because
+# guessing it low is not merely slow - a timed-out request is an empty detection
+# response, and when a detection's retries run out the run records a wrong
+# verdict instead of a skipped check.
+DEFAULT_LLM_TIMEOUT=300
+cur_timeout=$(echo "$CONFIG_JSON" | jq -r '.llm.timeout // empty')
+
+if [ "$UPDATE_MODE" == true ]; then
+    read -p "Enter per-request LLM reply budget in seconds [${cur_timeout:-$DEFAULT_LLM_TIMEOUT}]: " llm_timeout
+    llm_timeout="${llm_timeout:-${cur_timeout:-$DEFAULT_LLM_TIMEOUT}}"
+else
+    if is_populated ".llm.timeout"; then
+        llm_timeout="$cur_timeout"
+        echo "-> LLM reply budget already populated: ${llm_timeout}s"
+    else
+        read -p "Enter per-request LLM reply budget in seconds [default: ${DEFAULT_LLM_TIMEOUT}]: " llm_timeout
+        llm_timeout="${llm_timeout:-$DEFAULT_LLM_TIMEOUT}"
+    fi
+fi
+
+case "$llm_timeout" in
+    ''|*[!0-9]*)
+        echo "-> LLM reply budget must be a whole number of seconds; using $DEFAULT_LLM_TIMEOUT."
+        llm_timeout="$DEFAULT_LLM_TIMEOUT"
+        ;;
+esac
+if [ "$llm_timeout" -lt 10 ]; then
+    echo "-> ${llm_timeout}s is too short to wait for a vision reply; using $DEFAULT_LLM_TIMEOUT."
+    llm_timeout="$DEFAULT_LLM_TIMEOUT"
+fi
+echo "-> LLM reply budget: ${llm_timeout}s per request (retries wait longer; see docs/configuration.md)."
+
 # Only the selected provider's settings are prompted for and stored.
 ollama_ip="" ; ollama_port="" ; ollama_model=""
 strata_host="" ; strata_port="" ; strata_model="" ; strata_api_key=""
@@ -331,12 +364,14 @@ fi
 if [ "$llm_provider" == "ollama" ]; then
     PROVIDER_JSON=$(jq -n \
       --arg provider "$llm_provider" \
+      --argjson llm_timeout "$llm_timeout" \
       --arg ip "$ollama_ip" \
       --arg port "$ollama_port" \
       --arg model "$ollama_model" \
       '{
         llm: {
           provider: $provider,
+          timeout: $llm_timeout,
           ollama: {
             REMOTE_OLLAMA_IP: $ip,
             REMOTE_OLLAMA_PORT: $port,
@@ -347,6 +382,7 @@ if [ "$llm_provider" == "ollama" ]; then
 else
     PROVIDER_JSON=$(jq -n \
       --arg provider "$llm_provider" \
+      --argjson llm_timeout "$llm_timeout" \
       --arg host "$strata_host" \
       --arg port "$strata_port" \
       --arg model "$strata_model" \
@@ -354,6 +390,7 @@ else
       '{
         llm: {
           provider: $provider,
+          timeout: $llm_timeout,
           strata: (({ host: $host, port: $port, model: $model }
                    + (if $api_key == "" then {} else { api_key: $api_key } end))
                   )

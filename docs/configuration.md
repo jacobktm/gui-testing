@@ -14,6 +14,7 @@ cp config.example.json config.json
 {
   "llm": {
     "provider": "ollama",
+    "timeout": 300,
     "ollama": {
       "REMOTE_OLLAMA_IP": "192.168.1.100",
       "REMOTE_OLLAMA_PORT": "11434",
@@ -39,16 +40,28 @@ mmproj loaded server-side).
 | Key | Description | Default |
 |-----|-------------|---------|
 | `llm.provider` | LLM backend: `ollama` or `strata` | `ollama` |
+| `llm.timeout` | Reply budget for one LLM request (seconds) | `300` |
 | `llm.ollama.REMOTE_OLLAMA_IP` | Ollama server IP | none — required for `ollama` |
 | `llm.ollama.REMOTE_OLLAMA_PORT` | Ollama server port | none — required (convention `11434`) |
 | `llm.ollama.model` | Ollama multimodal model | none — required for `ollama` |
-| `llm.ollama.timeout` | Per-request timeout (seconds) | `120` |
 | `llm.strata.host` | Strata server host | none — required for `strata` |
 | `llm.strata.port` | Strata server port | none — required (llama.cpp convention `8080`) |
 | `llm.strata.model` | Model name served by Strata | none — required for `strata` |
 | `llm.strata.api_key` | Optional `Bearer` token | none |
-| `llm.strata.timeout` | Per-request timeout (seconds) | `120` |
 | `screenshot_tool` | Screenshot backend | Auto-detected |
+
+`llm.timeout` sits outside the provider sections on purpose: one run has one
+reply budget no matter which server answers. A `timeout` key inside the
+selected provider's section is still read, for configs written before it was
+hoisted, but it cannot give a provider its own default.
+
+The budget is deliberately generous: requests are queued globally, so a
+full-desktop screenshot can sit behind other machines' requests and still be
+healthy. A too-small budget is not a harmless choice — a timed-out request
+returns no answer, detection retries on it, and once the retries run out the
+run records a *wrong* verdict instead of a skipped check. On a slower vision
+server raise the key (e.g. `600`); each retry after the first already doubles
+the budget, capped at 900 s.
 
 ### Loading
 

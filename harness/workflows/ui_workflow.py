@@ -84,6 +84,8 @@ class UIWorkflow(Workflow):
         import time
         import os
 
+        from ..llm_client import retry_options
+
         out_dir = Path("/tmp/opencode/gui")
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -113,9 +115,14 @@ class UIWorkflow(Workflow):
                 time.sleep(3)
                 continue
 
-            # Query LLM
+            # Query LLM.  Later attempts wait longer for a reply: a timed-out
+            # request comes back as None, so re-asking with the same patience
+            # the request already failed under just burns the whole attempt
+            # budget on a busy vision server.
             try:
-                resp = self.driver.llm.send_message(prompt, [str(crop.path)])
+                resp = self.driver.llm.send_message(
+                    prompt, [str(crop.path)], retry_options(attempt, self.driver.llm)
+                )
                 if not resp or not resp.strip():
                     print(f"[detect_from_ui] attempt {attempt} empty response")
                     try:

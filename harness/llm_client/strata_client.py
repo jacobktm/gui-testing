@@ -8,8 +8,12 @@ server-side.
 
 Unlike the ollama SDK, no library handles images here: this client
 base64-encodes image file paths into OpenAI ``image_url`` content parts.
-llama.cpp context size is set at server startup, so there is no per-request
-equivalent of Ollama's ``num_ctx``; the ``options`` passthrough is ignored.
+llama.cpp sets its context size at server startup, so there is no per-request
+equivalent of Ollama's ``num_ctx``.
+
+Only the wire format lives in this file. The reply budget, the pacing queue,
+the retry escalation and the wording of a failed request are shared policy in
+``.base``, so this provider cannot behave differently from any other.
 """
 
 from __future__ import annotations
@@ -17,15 +21,12 @@ from __future__ import annotations
 import base64
 import json
 import os
-import urllib.error
 import urllib.request
 
 from ..config import strata_config
-from .base import LlmClient, request_slot
+from .base import LlmClient
 
 __all__ = ["StrataClient"]
-
-_DEFAULT_TIMEOUT = 120.0
 
 _MIME_TYPES = {
     ".png": "image/png",
@@ -38,6 +39,8 @@ _MIME_TYPES = {
 
 
 class StrataClient(LlmClient):
+    provider_name = "Strata"
+
     def __init__(self):
         super().__init__()
         conf = strata_config()
@@ -45,7 +48,6 @@ class StrataClient(LlmClient):
         self.port = conf.get("port", None)
         self.api_key = conf.get("api_key", None)
         self.model = conf.get("model", None)
-        self.timeout = float(conf.get("timeout", _DEFAULT_TIMEOUT))
 
     def connect(self):
         if self.client:
@@ -64,17 +66,18 @@ class StrataClient(LlmClient):
             data = base64.b64encode(f.read()).decode("ascii")
         return f"data:{mime};base64,{data}"
 
-    def send_message(self, content: str, images: list | None = None,
-                     options: dict | None = None):
-        if not self.model:
-            print("ERROR: No model.", flush=True)
-            return None
-        if not self.client:
-            print("ERROR: Not connected!!", flush=True)
-            return None
+    def _request(self, content: str, images: list, timeout: float,
+                 options: dict) -> str | None:
+        """POST one chat completion and read the reply out of the choices list.
+
+        ``timeout`` is the budget ``send_message`` resolved; ``options`` is
+        empty because llama.cpp takes no per-request sampling options.
+        """
+        if options:
+            print(f"Strata: ignoring unsupported options: {sorted(options)}", flush=True)
 
         parts = [{"type": "text", "text": content}]
-        for image in images or []:
+        for image in images:
             try:
                 parts.append({
                     "type": "image_url",
@@ -96,14 +99,9 @@ class StrataClient(LlmClient):
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
 
-        try:
-            with request_slot():
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-            content_out = body["choices"][0]["message"]["content"]
-            if content_out is None:
-                return None
-            return str(content_out)
-        except Exception as e:
-            print(f"ERROR: Strata request failed: {e}", flush=True)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        content_out = body["choices"][0]["message"]["content"]
+        if content_out is None:
             return None
+        return str(content_out)

@@ -400,7 +400,14 @@ resume unit still rides on the next real run: check for
   Ollama hangs the suite indefinitely.~~ *(fixed 2026-11-06: provider refactor —
   `harness/llm_client/` clients take a `timeout` config key (default 120 s);
   the ollama SDK gets it via `Client(timeout=...)`, Strata via
-  `urlopen(timeout=...)`; SoM no longer talks to a provider directly.)*
+  `urlopen(timeout=...)`; SoM no longer talks to a provider directly. That fix
+  left the budget as a per-provider detail, and the two defaults drifted
+  (300 s vs 120 s) — a 22.04 run on the shorter one logged `Strata request
+  failed: timed out` → empty detection response → false `FAILED`. Hoisted
+  2026-12-10: one shared `llm.timeout` resolved in `LlmClient.__init__`
+  (default 300 s), `send_message` owns pacing/escalation/diagnostics, and a
+  provider implements only `_request`; retries after the first double the
+  budget, capped at 900 s.)*
 - [ ] **medium** `harness/dotool/dotool.py:37-55,134-144` — `GuiDriver(dtproc=None)`
   spawns a fresh dotool process and uinput device per click; `proc.wait()` has no
   timeout (can hang the suite); `key(x, press=False)` only ever presses.
@@ -754,8 +761,11 @@ These need a real-machine check before being "fixed" or dismissed:
 **P2 — reliability and cost**
 
 9. [ ] Constrain VLM decoding instead of regex-scraping; ~~add timeouts to both
-   Ollama paths.~~ *(timeouts done 2026-11-06 via `harness/llm_client/` — both
-   providers honor a `timeout` config key; decoding constraint still open.)*
+   Ollama paths.~~ *(timeouts done 2026-11-06 via `harness/llm_client/`, and
+   hoisted to one shared `llm.timeout` budget in the base class on 2026-12-10 —
+   `retry_options` gives every retry after the first a doubled reply budget, so
+   a slow vision server costs patience rather than a wrong verdict; decoding
+   constraint still open.)*
 10. [ ] Fix the SoM prompt to use `target_description`; run OCR once per sheet
     rather than per contour.
 11. [ ] Coordinates: use `DisplayCrop.origin` when mapping to dotool; clamp

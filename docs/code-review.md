@@ -228,6 +228,31 @@ crash kills.
 - [x] **low** `harness/artifacts/store.py:74-75` — `__all__` lists methods, not names.
   Fixed: removed the nonexistent `load_state`/`save_state` entries (state I/O
   lives on `RunArtifacts`); `__all__` now matches what `__init__` re-exports.
+- [x] **high** `workflows/system76_power/cli.py:543` and
+  `harness/reboot/helper.py:354` probed linger with `loginctl show-linger`, a verb
+  that does not exist on Pop!_OS 22.04 (systemd 249 answers "Unknown command
+  verb" and exits 1). Consequences: `_display_can_stop_safely` always reported
+  "linger is off", so `test_graphics_power_query_set` skipped on every run even
+  though `pytest.sh` had armed linger; and `linger off` for a user who already
+  had linger re-queried with the same missing verb, so undoing a run reported a
+  failure instead of a no-op. Fixed 2026-12-10: one portable probe
+  (`harness.reboot.helper.linger_enabled`/`linger_status`) using
+  `loginctl show-user <user> -p Linger` with logind's own
+  `/var/lib/systemd/linger/<user>` marker as fallback, used by both call sites
+  and by `linger status`.
+- [x] **high** The discrete-GPU power toggle could kill the run it was testing.
+  Stopping the display manager asks logind to end the graphical session, and a
+  pytest started from a desktop terminal lives in that session's
+  `session-<n>.scope`; linger keeps `user@<uid>.service` alive, not the session
+  scope, so the guard that looked sufficient was the wrong one. Also: `_restore_display`
+  slept a fixed 20 s, which a *greeter* satisfies while leaving every later GUI
+  test clicking at a login screen; and a skipped toggle recorded no reason.
+  Fixed 2026-12-10: `_run_survives_session_death` resolves this process's
+  session scope from `/proc/self/cgroup` to its logind session and refuses the
+  stop when that session is `x11`/`wayland` (SSH and resume-unit runs proceed);
+  `harness.reboot.session.graphical_session_up` gates the restart on a real user
+  session (`Class=user`, type `x11`/`wayland`) instead of a sleep; and the skip
+  reason plus holding processes are preserved as a `detect` artifact.
 
 **Cross-cutting fix that defuses most of the above — implemented 2026-11-05**
 (`harness/reboot/recovery.py`, installed by `pytest.sh`): a system-level oneshot
@@ -309,6 +334,20 @@ layers):
   `False` **and** missing count as failures. The test `pytest.skip`s honestly.
 - Note: the GUI-side twin (`workflows/system76_power/gui.py:705-745`) gets this
   right (`gui_verified=False → verified=False`); the CLI side was the outlier.
+- [x] **high** The GUI-side twin had the opposite defect in the other direction:
+  one visual read was trusted as a verdict on its own. On run
+  `20261210T185045Z-b00610`, `test_gui_perf_profile_transition[balanced_to_battery]`
+  failed on all three boots it ran on while the CLI leg in the same run confirmed
+  `battery` — the verify leg called `detect_from_ui` without `pre_open`, so an
+  already-open panel was toggled shut and the model was shown a bare desktop
+  (fixed in the same pass). A single contradicting read is a conflict between two
+  signals, not a verdict.
+  Fixed 2026-12-10: `transition_perf_profile` re-asks once from a clean panel and
+  classifies — re-ask agrees with the CLI → pass; two clean reads agree with each
+  other against the CLI → **fail**; the two reads disagree with each other while
+  the CLI is stable → visual leg inconclusive, decided on the CLI leg
+  (`verdict=cli-only`). Policy and rationale are in `docs/testing.md` ("When Two
+  Signals Disagree"); each branch records a `verdict_conflict` artifact.
 
 **Fix:** for flavors where `supports_graphics_switching()` is true, make
 `gui_verified` required and treat `None` as failure.

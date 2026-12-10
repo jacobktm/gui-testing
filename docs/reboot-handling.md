@@ -190,7 +190,11 @@ machine gets back exactly what it had before.
 - **Linger** for the desktop user. logind stops `user@<uid>.service` when the
   user's last session ends, and a resumed run is a unit inside that manager —
   so stopping the display server (which a discrete-GPU power toggle needs)
-  would otherwise end the run with it.
+  would otherwise end the run with it. Linger is read with
+  `loginctl show-user <user> -p Linger`, falling back to logind's own marker in
+  `/var/lib/systemd/linger/`, because `loginctl show-linger` is a newer verb:
+  Pop!_OS 22.04 (systemd 249) answers "Unknown command verb", and a probe that
+  trusted it reported linger off on a machine where the run had just armed it.
 
 ```bash
 # Undo an aborted run's leftovers without running anything:
@@ -211,12 +215,23 @@ The workflow therefore:
 
 1. reads the discrete GPU's device nodes from sysfs and lists processes holding
    them (`handlers/system76_power.system76_power.device_holders`);
-2. if anything holds it, stops the display manager through the privileged
-   helper (`$PRIV_BIN dm stop`) and waits for the holders to go;
-3. **skips** the test — with the holding processes and the reason in the
-   artifact — if the display server cannot be stopped, linger is off, or the
-   holders do not go away. It never attempts the toggle unsafely;
-4. restarts the display manager once the dGPU is powered back on.
+2. if anything holds it, checks that stopping the display manager cannot kill
+   the run — linger is on for the user, **and** this pytest process is not
+   itself inside the graphical session it is about to end (its cgroup's
+   `session-<n>.scope` is resolved to a logind session, and a session of type
+   `x11`/`wayland` means the display manager owns the process; a run over SSH
+   or one started by the resume unit is fine);
+3. stops the display manager through the privileged helper
+   (`$PRIV_BIN dm stop`) and waits for the holders to go;
+4. **skips** the test — with the holding processes and the reason preserved as a
+   `detect` artifact under the item's `skip` phase — if the display server
+   cannot be stopped, linger is off, the run would be killed by stopping it, or
+   the holders do not go away. It never attempts the toggle unsafely;
+5. restarts the display manager once the dGPU is powered back on, then waits for
+   a **user session**, not merely a running unit: a stopped display manager can
+   come back as a login screen, which counts as "running" while leaving every
+   later GUI test clicking at a greeter. The outcome (`dm start`, session up or
+   not, for which user) is recorded as an artifact.
 
 A hung `system76-power` client is handled by killing its own process group (the
 old `pkill -f system76-power` matched `pytest … tests/system76-power`, i.e. the

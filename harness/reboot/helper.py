@@ -51,6 +51,7 @@ __all__ = [
     "KERNEL_GUARD_STATE",
     "KERNEL_GUARD_SYSCTLS",
     "LIGHTDM_CONFIG",
+    "LINGER_MARKER_DIR",
     "SDDM_CONFIG",
     "SERVER_ACTIONS",
     "SNAPSHOT_DIR",
@@ -59,6 +60,8 @@ __all__ = [
     "UNIT_FILE_NAME",
     "dispatch",
     "helper_available",
+    "linger_enabled",
+    "linger_status",
     "priv_cleanup_sudoers",
     "priv_cleanup_unit",
     "priv_dm",
@@ -341,20 +344,64 @@ def _lingerable_user(candidate: str | None) -> str | None:
     return entry.pw_name
 
 
-def _loginctl(verb: str, user: str, *, timeout: float = 30.0) -> subprocess.CompletedProcess:
+def _loginctl(verb: str, user: str, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    command = ["loginctl", verb, user, *args]
     try:
         return subprocess.run(
-            ["loginctl", verb, user], capture_output=True, text=True, timeout=timeout, check=False,
+            command, capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         # A synthetic result keeps callers free of exception handling.
-        return subprocess.CompletedProcess(["loginctl", verb, user], 1, "", str(exc))
+        return subprocess.CompletedProcess(command, 1, "", str(exc))
+
+
+#: Where logind records linger, one empty file per user.  This is what logind
+#: itself reads, so it is the fallback probe when the query verbs disagree.
+LINGER_MARKER_DIR = Path("/var/lib/systemd/linger")
+
+
+def _linger_marker(user: str) -> bool | None:
+    """Linger from logind's own marker file, or None if it cannot be read."""
+    if not user or "/" in user or user in (".", ".."):
+        return None
+    try:
+        return (LINGER_MARKER_DIR / user).exists()
+    except OSError:
+        return None
+
+
+def linger_enabled(user: str) -> bool:
+    """Whether loginctl keeps *user*'s manager alive with no session.
+
+    ``loginctl show-linger`` is not available everywhere: it is a newer verb,
+    and Pop!_OS 22.04 (systemd 249) answers "Unknown command verb" with no
+    output.  A probe that trusts it therefore reports linger off on a machine
+    where the run armed it, which made a dGPU power toggle refuse to stop the
+    display manager it needed to stop.  ``show-user -p Linger`` answers on old
+    and new systemd alike; the marker file is the fallback, since it is the
+    thing logind acts on.
+    """
+    enabled, _ = linger_status(user)
+    return enabled
+
+
+def linger_status(user: str) -> tuple[bool, str]:
+    """Linger for *user* plus how it was determined, for the ``status`` action."""
+    result = _loginctl("show-user", user, "-p", "Linger")
+    detail = (result.stdout or "").strip()
+    if result.returncode == 0 and "=" in detail:
+        value = detail.split("=", 1)[1].strip()
+        return value == "yes", f"{detail} (loginctl show-user)"
+    marker = _linger_marker(user)
+    if marker is not None:
+        return marker, f"{LINGER_MARKER_DIR / user}: {'present' if marker else 'absent'}"
+    problem = (result.stderr or result.stdout or "").strip() or "no way to query linger"
+    return False, problem
 
 
 def _linger_enabled(user: str) -> bool:
-    """Whether loginctl reports linger on for *user*."""
-    result = _loginctl("show-linger", user)
-    return f"{user}: yes" in (result.stdout or "")
+    """Back-compatible alias for :func:`linger_enabled`."""
+    return linger_enabled(user)
 
 
 def _read_linger_state() -> dict[str, bool]:
@@ -391,9 +438,8 @@ def cmd_linger(action: str, username: str | None = None) -> tuple[int, str]:
         return 2, "linger needs --user naming a local (uid >= 1000) account\n"
 
     if action == "status":
-        result = _loginctl("show-linger", user)
-        detail = (result.stdout or result.stderr or "").strip()
-        return (0 if result.returncode == 0 else 1), detail + "\n"
+        enabled, detail = linger_status(user)
+        return (0 if enabled else 1), detail + "\n"
 
     state = _read_linger_state()
     if action == "on":
@@ -404,8 +450,13 @@ def cmd_linger(action: str, username: str | None = None) -> tuple[int, str]:
     else:
         was_on = state.pop(user, False)
         _write_linger_state(state)
-        # Only undo what the run itself turned on.
-        result = _loginctl("show-linger", user) if was_on else _loginctl("disable-linger", user)
+        if was_on:
+            # Linger predates the run: leave it alone and report what is there.
+            # (This used to re-query with show-linger, a verb old systemd does
+            # not have, so undoing a run reported a failure instead of a no-op.)
+            enabled, detail = linger_status(user)
+            return (0 if enabled else 1), f"linger left on for {user}: {detail}\n"
+        result = _loginctl("disable-linger", user)
 
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()

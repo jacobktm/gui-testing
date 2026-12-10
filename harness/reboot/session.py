@@ -55,6 +55,7 @@ __all__ = [
     "detect_display_manager",
     "detect_gui_user",
     "detect_session",
+    "graphical_session_up",
     "render_cosmic_autologin",
     "render_gdm_autologin",
     "render_lightdm_autologin",
@@ -313,6 +314,26 @@ def detect_session(username: str | None = None, *, environ: Mapping[str, str] | 
         username=username or detect_gui_user(environ=environ),
         session_command=_session_command() if desktop == "cosmic" else None,
     )
+
+
+def graphical_session_up(username: str | None = None) -> bool:
+    """Whether a graphical session for a real user is currently logged in.
+
+    Distinguishes a user's desktop from a greeter: logind marks the login
+    screen ``Class=greeter``, which owns the GPU too but has nothing for the
+    harness to drive.  Restarting the display manager therefore succeeds long
+    before a usable session exists, and a fixed sleep cannot tell the two
+    apart - on a machine without autologin the greeter comes back and stays.
+    """
+    for session in _logind_sessions():
+        if (session.get("Class") or "").lower() != "user":
+            continue
+        if (session.get("Type") or "").lower() not in ("x11", "wayland"):
+            continue
+        if username and (session.get("Name") or session.get("User")) != username:
+            continue
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,13 @@ _GPU_IDLE_WAIT_SEC = 30
 #: returns, so a later GUI test is not handed a session that is still starting.
 _DISPLAY_SETTLE_SEC = 20
 
+#: Extra time afterwards for a real user session to appear rather than a login
+#: screen: autologin has to log the user back in, start the compositor, and give
+#: dotool something to drive.  A greeter that never becomes a session leaves
+#: every later GUI test clicking at a login screen, so this wait is what makes
+#: that visible as a cause instead of a mystery.
+_SESSION_WAIT_SEC = 180
+
 
 def _reboot_and_wait(handler, graceful: bool = False) -> bool:
     """Reboot and wait (kept as a module-level name for test patchability)."""
@@ -506,6 +513,7 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                 item_id, holders, "no privileged helper available to stop the display server"
             )
         self._display_stopped = True
+        self._display_stop_item = item_id
         try:
             from harness.cleanup import register_cleanup
 
@@ -529,29 +537,90 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
     def _display_can_stop_safely() -> tuple[bool, str]:
         """Whether stopping the display server would take this run with it.
 
-        logind stops the user's systemd manager when their last session ends,
-        and a resumed run lives inside that manager, so this needs linger -
-        which ``pytest.sh`` arms for the run and the recovery unit puts back.
+        Two independent things have to hold.  logind stops the user's systemd
+        manager when their last session ends, and a resumed run lives inside
+        that manager, so it needs linger - which ``pytest.sh`` arms for the run
+        and the recovery unit puts back.  And the run must not itself be a child
+        of the graphical session it is about to kill: see
+        :meth:`_run_survives_session_death`.
         """
         import os
         import pwd
-        import subprocess
+
+        from harness.reboot.helper import linger_enabled, linger_status
 
         user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        if not linger_enabled(user):
+            return False, (
+                f"linger is off for {user}; stopping the display server would end "
+                f"this run ({linger_status(user)[1]})"
+            )
+        survives, why = System76PowerCLIWorkflow._run_survives_session_death()
+        if not survives:
+            return False, why
+        return True, user
+
+    @staticmethod
+    def _run_survives_session_death() -> tuple[bool, str]:
+        """Whether this process outlives the graphical session.
+
+        A resumed run is started by the user-side resume unit, so it lives in a
+        cgroup under ``user@<uid>.service`` and a display-manager restart cannot
+        reach it.  A run started from a terminal on the desktop instead lives in
+        that session's ``session-<n>.scope``, and stopping the display manager
+        asks logind to end precisely that scope: the run would be killed halfway
+        through a graphics-mode change, which is the worst possible moment to
+        lose it.  A run over SSH is in a session scope too, but a *different*
+        one, so the scope name is resolved to its logind session and the session
+        type decides - never an environment variable, which a re-parented
+        process keeps inheriting long after it stopped being true.
+        """
+        import re
+        import subprocess
+        from pathlib import Path
+
+        try:
+            cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        except OSError as exc:
+            return False, f"could not read /proc/self/cgroup: {exc}"
+        match = re.search(r"session-([A-Za-z0-9_-]+)\.scope", cgroup)
+        if not match:
+            return True, "run is not inside a logind session scope"
+        session_id = match.group(1)
         try:
             result = subprocess.run(
-                ["loginctl", "show-linger", user],
+                ["loginctl", "show-session", session_id, "-p", "Type"],
                 capture_output=True, text=True, timeout=10, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"could not check linger for {user}: {exc}"
-        if f"{user}: yes" in (result.stdout or ""):
-            return True, user
-        return False, f"linger is off for {user}; stopping the display server would end this run"
+            # Unresolvable: assume the worst, because the failure mode is a run
+            # killed in the middle of a graphics-mode change.
+            return False, f"could not classify session {session_id}: {exc}"
+        session_type = (result.stdout or "").partition("=")[2].strip().lower()
+        if session_type in ("x11", "wayland"):
+            return False, (
+                f"this run belongs to graphical session {session_id} ({session_type}); "
+                "stopping the display server would kill it. Start the run over SSH, "
+                "or let the resume unit start it after a reboot."
+            )
+        return True, f"run belongs to non-graphical session {session_id} ({session_type or 'unknown type'})"
 
-    @staticmethod
-    def _gpu_busy_result(item_id: str, holders: list[tuple[int, str]], reason: str) -> WorkflowResult:
+    def _gpu_busy_result(self, item_id: str, holders: list[tuple[int, str]], reason: str) -> WorkflowResult:
         names = ", ".join(sorted({name for _, name in holders})) or "unknown process"
+        skipped = {
+            "reason": reason,
+            "holders": [{"pid": pid, "name": name} for pid, name in holders],
+            "display_stopped": getattr(self, "_display_stopped", False),
+        }
+        # A skip has to be reviewable too: the report line says only that the
+        # dGPU was busy, and the reason plus who was holding it is the whole
+        # difference between "this machine cannot run the test" and "the harness
+        # forgot to arm something".
+        if self.artifacts is not None and item_id:
+            try:
+                self.artifacts.save_detection(item_id, "skip", skipped, step="gpu_busy")
+            except Exception:
+                pass
         return WorkflowResult(
             success=False,
             item_id=item_id,
@@ -564,18 +633,64 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
         )
 
     def _restore_display(self) -> None:
-        """Start the display server again if this workflow stopped it."""
+        """Start the display server again if this workflow stopped it.
+
+        Waiting for the *session*, not just the unit, is the point: a stopped
+        display manager that comes back as a login screen is a running service
+        with nothing to drive, and every GUI test after this one would then
+        fail against a greeter with no hint of why.
+        """
         if not getattr(self, "_display_stopped", False):
             return
         self._display_stopped = False
+        item_id = getattr(self, "_display_stop_item", None)
+        started = False
         try:
             from harness.reboot.helper import priv_dm
 
-            priv_dm("start")
+            started = priv_dm("start")
         except Exception:
-            pass
-        # The session has to be back before any later GUI test can trust it.
+            started = False
+
         time.sleep(_DISPLAY_SETTLE_SEC)
+        import os
+        import pwd
+
+        user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        session = False
+        deadline = time.monotonic() + _SESSION_WAIT_SEC
+        while time.monotonic() < deadline:
+            try:
+                from harness.reboot.session import graphical_session_up
+
+                session = graphical_session_up(user)
+            except Exception:
+                session = False
+            if session:
+                break
+            time.sleep(5)
+        print(
+            f"[restore_display] dm start={started} graphical session for {user}={session}",
+            flush=True,
+        )
+        if self.artifacts is not None and item_id:
+            try:
+                self.artifacts.save_detection(
+                    item_id, "restore",
+                    {
+                        "display_manager_started": started,
+                        "graphical_session_up": session,
+                        "user": user,
+                        "waited_seconds": _DISPLAY_SETTLE_SEC + _SESSION_WAIT_SEC,
+                        "note": (
+                            "a greeter counts as a running display manager but has "
+                            "no session to drive, so later GUI tests need this to be true"
+                        ),
+                    },
+                    step="display_session",
+                )
+            except Exception:
+                pass
 
     @staticmethod
     def _power_state_matches(observed: object, expected: str) -> bool:

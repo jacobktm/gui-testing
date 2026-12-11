@@ -38,7 +38,13 @@ class Pop24Flavor(PlatformFlavor):
         return {"performance", "balanced", "battery", "battery saver", "batterysaver"}
 
     def supports_graphics_switching(self) -> bool:
-        return False  # COSMIC handles differently
+        """No graphics-mode switcher in the COSMIC quick-session applet.
+
+        Only the 12 GUI transitions and the visual half of CLI verification
+        depend on this; the CLI transitions are gated by hardware switchability
+        and do run on a switchable 24.04 machine.
+        """
+        return False
 
     def get_click_delay(self) -> float:
         return 2.0

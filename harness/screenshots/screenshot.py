@@ -58,7 +58,10 @@ __all__ = [
 
 SCREENSHOT_TOOLS = {
     "cosmic-screenshot": {
-        "cmd": ["cosmic-screenshot", "--interactive=false"],
+        # --notify=false: the default notification ("saved to ~/Pictures/...")
+        # lands in the corner of the desktop and would be in the next frame the
+        # vision model is asked to read.
+        "cmd": ["cosmic-screenshot", "--interactive=false", "--notify=false"],
         "mode": "landing",
         "landing": "~/Pictures",
         "crop_scale": False,

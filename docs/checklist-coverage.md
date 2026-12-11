@@ -66,24 +66,43 @@ run, whichever mode the machine starts in.
 The GUI transition tests drive the same phase machine as the CLI ones - the mode
 is changed by clicking the panel instead of by `system76-power graphics <mode>`,
 and both then verify visually - so the two sets cannot drift in what they claim
-to have proven. On a non-switchable machine all 24 of them `skip` rather than
-fail, which is what "not applicable" means in a run report.
+to have proven. Both skip rather than fail when they do not apply, which is what
+"not applicable" means in a run report.
+
+Two different gates apply to two different halves, and conflating them would
+either drop applicable checks or keep inapplicable ones:
+
+- **Hardware switchability** - `probe_switchable()`, asked through
+  `system76-power graphics` - gates the transition machinery itself
+  (`_transition_skip_result`, called by both chains). A machine that does not
+  switch skips all 24 transitions: the 12 CLI ones directly, the 12 GUI ones
+  because a mode cannot be clicked into existence.
+- **The flavor's graphics UI** - `PlatformFlavor.supports_graphics_switching()`,
+  asked by `_supports_graphics_ui()` - gates the 12 GUI transitions only
+  (`pytest.skip("no graphics-switching UI on this flavor")`). Pop!_OS 24.04 -
+  COSMIC - returns `False` there while its hardware *is* switchable, so a
+  24.04 run skips 12 items and still runs the 12 CLI transitions; only
+  `test_detect_graphics_mode` runs without requiring the visual read.
+
+That split is deliberate: "the desktop has no panel that shows the mode" says
+nothing about whether the mode can be changed, and treating it as if it did would
+drop 12 checklist items on a machine where every one of them applies. It is also
+why adding a release never means editing these tests - the flavor declares the
+capability, the hardware declares the switchability.
 
 How a skip should look in the bundle, and how to tell it from a check that
 quietly verified nothing:
 
 - `test_report.txt` has a `Skipped:` section naming the test and the reason
-  (`not switchable graphics`, `no graphics-switching UI on this flavor`, ...);
+  (`not switchable`, `no graphics-switching UI on this flavor`, ...);
 - the item's entry is `[SKIPPED]`, not `[UNKNOWN]`;
 - an item that is neither passed, failed, nor skipped is listed under
   `Evidence with no passing verdict behind it`, and that list - not the pass
   count - is what says whether a run proved the checklist or merely ran tests.
 
-The capability gate is the flavor, not the hardware:
-`PlatformFlavor.supports_graphics_switching()` is what these tests ask
-(`tests/system76-power/test_gui_profile.py::_supports_graphics_ui`), so a flavor
-whose desktop has no graphics-switching panel skips the same 24 items on
-switchable hardware, and adding a release never means editing these tests.
+A capability skip is a normal outcome, not a soft failure: on Pop!_OS 24.04 the
+12 GUI transitions skip on purpose, and a run that reported them as unresolved
+would look like it had verified nothing.
 
 ## Tests that exist to make the others trustworthy
 

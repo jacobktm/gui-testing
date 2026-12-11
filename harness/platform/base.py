@@ -125,7 +125,15 @@ class PlatformFlavor:
         return {"integrated", "hybrid", "compute", "nvidia"}
     
     def supports_graphics_switching(self) -> bool:
-        """Whether this platform supports graphics mode switching."""
+        """Whether this flavor's desktop shows a graphics-mode switcher.
+
+        This is a *visual* capability: it decides whether the GUI transition
+        tests and the visual half of CLI verification can run at all.  It is not
+        a statement about the hardware - a COSMIC laptop can be perfectly
+        switchable and still have no panel that shows the mode.  Whether
+        switching is possible is asked of the machine instead
+        (``probe_switchable``, in ``workflows/system76_power``).
+        """
         return False
     
     # UI behavior

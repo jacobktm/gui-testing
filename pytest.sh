@@ -483,6 +483,33 @@ if restore_original_graphics_mode(h):
     trap cleanup EXIT
 fi
 
+# --- Space preflight ---
+# Evidence is written continuously across every boot - screenshots, Set-of-Mark
+# sheets, command records - and a run cannot stop to complain when the disk
+# fills: the artifact write fails inside whatever test was interesting, and that
+# is the evidence you lose.  Measured on the test box, a full switchable-graphics
+# run is 146-223 MB uncompressed (47-50 MB compressed), so this asks for room for
+# several runs and refuses rather than starting one that goes blind partway.
+# GUI_TESTING_MIN_FREE_MB=0 turns the check off for a short exploratory run.
+ARTIFACTS_ROOT="${GUI_TESTING_ARTIFACTS:-$SCRIPT_DIR/artifacts}"
+MIN_FREE_MB="${GUI_TESTING_MIN_FREE_MB:-1000}"
+if [[ "$MIN_FREE_MB" != "0" ]]; then
+    probe="$ARTIFACTS_ROOT"
+    while [[ ! -d "$probe" && "$probe" != "/" ]]; do probe="$(dirname "$probe")"; done
+    avail_mb="$(df -Pk "$probe" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')"
+    if [[ -n "$avail_mb" && "$avail_mb" -lt "$MIN_FREE_MB" ]]; then
+        {
+            echo "Refusing to start: $avail_mb MB free on the filesystem holding $probe,"
+            echo "below the $MIN_FREE_MB MB a run needs for its evidence."
+            echo "  Free space, point GUI_TESTING_ARTIFACTS at a larger filesystem, or"
+            echo "  set GUI_TESTING_MIN_FREE_MB=0 to start anyway (a full disk loses the"
+            echo "  artifacts of whichever test was running when it filled)."
+        } >&2
+        exit 1
+    fi
+    echo "Space preflight: $avail_mb MB free on the artifacts filesystem (needs $MIN_FREE_MB MB)."
+fi
+
 # --- Activate venv and run pytest ---
 # shellcheck source=/dev/null
 source "$VENV_DIR/bin/activate"

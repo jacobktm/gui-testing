@@ -337,6 +337,46 @@ unit being installed but never started, plus a run marker whose boot id is not
 the current one, is the signature; `gui-testing-recover.service` has usually
 already cleaned up by the time anyone looks.
 
+### Arming once, then starting runs from anywhere
+
+`./pytest.sh --setup-only` does the privileged half of a run setup and stops:
+the helper and its root-owned snapshot, the sudoers grant, autologin, the
+recovery unit, the panic-on-Oops guard and linger. Nothing is undone on exit -
+the cleanup trap is deliberately not installed in that mode - so the run can
+afterwards be started from a context that could never answer a password prompt:
+
+```bash
+cd ~/gui-testing && ./pytest.sh --setup-only          # one sudo prompt, at a terminal
+systemd-run --user --unit=gui-testing-kickoff --collect \
+  --setenv=DISPLAY=:0 --setenv=XAUTHORITY=/run/user/1000/gdm/Xauthority \
+  --setenv=XDG_RUNTIME_DIR=/run/user/1000 \
+  --setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+  --setenv=XDG_SESSION_TYPE=x11 --setenv=XDG_CURRENT_DESKTOP=pop:GNOME \
+  --working-directory=/home/system76/gui-testing \
+  ./pytest.sh system76-power                          # survives the ssh disconnect
+```
+
+The second command is a *user* unit, not the login session's scope, so stopping
+the display server cannot stop the run - which is the trap from the section
+above. It finds the grant already armed and says so (`note: could not refresh
+the helper, but the grant from an earlier run works; using it.`); it installs
+nothing as root, and instead checks that the recovery unit is enabled, since
+that unit is the backstop for a run that dies without cleaning up after itself.
+`./pytest.sh --cleanup` still undoes the whole thing.
+
+Why the grant is sudo and not polkit: pkexec does work on this hardware, and it
+does accept the test user's password (`==== AUTHENTICATING FOR
+org.freedesktop.policykit.exec ==== Authenticating as: System76 (system76)`),
+but it reads the passphrase from the terminal rather than from stdin, so it
+cannot be driven from a script, and it authenticates per invocation - a run that
+needs the helper on every one of twenty-five boots would need someone answering
+each time. A polkit rule making the helper passwordless would be the same
+standing grant as the sudoers file, in a syntax the harness does not speak.
+Related surprise from the same incident: with an active local session for the
+test user, polkit authorises `systemctl reboot` for that user with no
+authentication at all - that is how an unprivileged run managed to reboot the
+machine it had just failed to configure.
+
 old `pkill -f system76-power` matched `pytest … tests/system76-power`, i.e. the
 harness itself, and killed the run). The power toggle gets one 45 s attempt
 instead of three 300 s ones, because a daemon that misses the first has already

@@ -19,7 +19,6 @@ Reboot strategy — no long command chains::
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import time
@@ -159,7 +158,7 @@ def mark_reboot_pending(run_dir: Path | None = None) -> dict:
 
 
 def autologin_armed() -> tuple[bool, str]:
-    """Whether the display manager is set to log the GUI user in on next boot.
+    """Whether the display manager is configured to log the GUI user in on boot.
 
     :func:`reboot` asks this before rebooting anything.  The resume unit is
     ``WantedBy=graphical-session.target``, so a reboot with no autologin puts the
@@ -169,22 +168,18 @@ def autologin_armed() -> tuple[bool, str]:
     run still believes it holds.  One reboot under those conditions cost a
     machine its whole run on 2026-12-11.
 
-    The autologin state manifest is the harness's own record of what it armed:
-    :meth:`AutologinManager.enable` writes it and ``restore()`` deletes it, so it
-    is present exactly while autologin is armed.  It is root-owned but readable,
-    so no grant is needed to consult it.
+    The answer comes from the display manager's own configuration, read through
+    the privileged helper - see :meth:`AutologinManager.armed` for why the
+    harness's state manifest is not trusted for this.  A run that has no helper
+    cannot answer the question and therefore does not reboot: in practice
+    :file:`pytest.sh` has already refused to start such a run.
     """
     try:
-        from .session import AUTOLOGIN_STATE
+        from .session import AutologinManager
 
-        if not AUTOLOGIN_STATE.exists():
-            return False, f"no autologin state at {AUTOLOGIN_STATE}: the display manager will show a greeter"
-        entries = json.loads(AUTOLOGIN_STATE.read_text()).get("entries") or []
-        if not entries:
-            return False, f"{AUTOLOGIN_STATE} records nothing armed: the display manager will show a greeter"
-        return True, ", ".join(str(entry.get("path")) for entry in entries)
-    except (OSError, ValueError) as exc:
-        return False, f"could not read the autologin state: {exc}"
+        return AutologinManager().armed()
+    except Exception as exc:
+        return False, f"could not determine the autologin state: {exc}"
 
 
 def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_session: bool = True) -> bool:

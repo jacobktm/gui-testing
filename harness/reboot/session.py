@@ -549,6 +549,35 @@ class AutologinManager:
             )
         return AutologinResult(True, session.desktop, session.display_manager, user, path)
 
+    def armed(self, username: str | None = None) -> tuple[bool, str]:
+        """Whether the display manager config right now grants this user autologin.
+
+        Read from the display manager's own file rather than from the harness's
+        state manifest: the manifest is only a record of what the harness armed,
+        and a recovery path that restored the configuration but kept the
+        snapshot leaves it claiming autologin is on when it is off.  That is not
+        hypothetical - the test box carries an ``autologin.json`` from Dec 9
+        beside a ``custom.conf`` that says ``AutomaticLoginEnable=false``.
+
+        The comparison is byte-exact against what :meth:`enable` would write,
+        which is what a run in progress has: ``pytest.sh`` arms autologin through
+        this same manager at setup.  A hand-armed config worded differently reads
+        as not armed, which is the safe direction to get it wrong - the caller
+        refuses to reboot rather than stranding a session it never had.
+        """
+        session = self.session
+        user = username or self.session.username
+        target = self._target(user)
+        if target is None:
+            return False, "no supported display manager detected"
+        path, wanted = target
+        current = _read_privileged(path)
+        if current is None:
+            return False, f"cannot read {path} (no privileged helper?)"
+        if current == wanted:
+            return True, str(path)
+        return False, f"{path} does not grant autologin for {user}"
+
     def restore(self) -> bool:
         """Restore every autologin file touched by :meth:`enable`."""
         state = _state_manifest(self.state_path)

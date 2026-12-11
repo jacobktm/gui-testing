@@ -10,6 +10,7 @@
 #   ./pytest.sh --clean                            # remove old artifact runs, then run
 #   ./pytest.sh --clean-only                        # remove old artifact runs and exit
 #   ./pytest.sh --cleanup                           # undo machine state left by an aborted run, then exit
+#   ./pytest.sh --setup-only                        # arm sudo/autologin/linger, then exit (no tests)
 #
 # Environment variables:
 #   RUN_DESTRUCTIVE_TESTS=1   enable destructive/reboot tests
@@ -41,6 +42,7 @@ fi
 CLEAN=false
 CLEAN_ONLY=false
 MACHINE_CLEANUP=false
+SETUP_ONLY=false
 PYTEST_ARGS=()
 
 for arg in "$@"; do
@@ -54,6 +56,9 @@ for arg in "$@"; do
             ;;
         --cleanup)
             MACHINE_CLEANUP=true
+            ;;
+        --setup-only)
+            SETUP_ONLY=true
             ;;
         *)
             # Resolve shorthand: if arg doesn't exist as a path but
@@ -159,9 +164,10 @@ fi
 
 # --- Determine if reboot test setup is needed ---
 NEEDS_REBOOT_SETUP=false
-if [[ "${RUN_DESTRUCTIVE_TESTS:-}" == "1" ]]; then
+if [[ "${RUN_DESTRUCTIVE_TESTS:-}" == "1" ]] || $SETUP_ONLY; then
     # Reboot setup is needed for brightness reboot test and any graphics
-    # transition tests. Enable whenever destructive tests run.
+    # transition tests. Enable whenever destructive tests run - and always for
+    # --setup-only, which exists precisely to do this half on its own.
     NEEDS_REBOOT_SETUP=true
 fi
 
@@ -175,16 +181,59 @@ CREATED_SUDOERS=false
 export GUI_TESTING_PRIVILEGED_HELPER="$PRIV_BIN"
 export GUI_TESTING_PRIVILEGED_SNAPSHOT="$PRIV_SNAPSHOT"
 
+run_as_root() {
+    # Root, prompt if it has to.  A first run started from a terminal is the
+    # normal case and sudo asks there.  A run that is only *reusing* a grant
+    # somebody else armed (started over ssh, from a timer) has no terminal to
+    # ask on, so prefer the already-valid credential when there is one: without
+    # this, sudo stops with "a terminal is required to read the password" and
+    # the caller cannot tell that apart from a denial.
+    if sudo -n true 2>/dev/null; then
+        sudo -n "$@"
+    else
+        sudo "$@"
+    fi
+}
+
 install_privileged_helper() {
     # Copy the code that will run as root into a root-owned location outside the
     # repository, then install the wrapper that executes it.  Refreshed every
     # run, so it always matches the checkout that asked for it.
-    sudo install -d -m 0755 -o root -g root "$PRIV_SNAPSHOT" || return 1
-    sudo rm -rf "$PRIV_SNAPSHOT/harness"
-    sudo cp -a "$SCRIPT_DIR/harness" "$PRIV_SNAPSHOT/harness" || return 1
-    sudo find "$PRIV_SNAPSHOT" -name '__pycache__' -type d -exec rm -rf '{}' + 2>/dev/null
-    sudo chown -R root:root "$PRIV_SNAPSHOT" || return 1
-    sudo chmod -R u=rwX,go=rX "$PRIV_SNAPSHOT" || return 1
+    #
+    # Staged, never overwritten in place: the installed wrapper runs *this*
+    # directory, so a refresh that fails halfway used to leave the machine with
+    # no helper at all - the old order deleted $PRIV_SNAPSHOT/harness before
+    # copying the new one, and a denied or failed copy after that deletion took
+    # out reboots, autologin and recovery for every later run.  Now the new code
+    # is assembled beside the old, swapped in by rename, and renamed back if the
+    # swap fails.
+    run_as_root install -d -m 0755 -o root -g root "$PRIV_SNAPSHOT" || return 1
+    local stage="${PRIV_SNAPSHOT}.staging"
+    local previous="${PRIV_SNAPSHOT}/harness.previous"
+    run_as_root rm -rf "$stage"
+    if ! run_as_root cp -a "$SCRIPT_DIR/harness" "$stage"; then
+        run_as_root rm -rf "$stage"
+        return 1
+    fi
+    run_as_root find "$stage" -name '__pycache__' -type d -exec rm -rf '{}' + 2>/dev/null
+    run_as_root chown -R root:root "$stage" || { run_as_root rm -rf "$stage"; return 1; }
+    run_as_root chmod -R u=rwX,go=rX "$stage" || { run_as_root rm -rf "$stage"; return 1; }
+
+    run_as_root rm -rf "$previous"
+    if [ -d "$PRIV_SNAPSHOT/harness" ]; then
+        if ! run_as_root mv "$PRIV_SNAPSHOT/harness" "$previous"; then
+            # Could not move the installed code aside.  Leave it exactly as it
+            # is: an old helper still works, a half-replaced one does not.
+            run_as_root rm -rf "$stage"
+            return 1
+        fi
+    fi
+    if ! run_as_root mv "$stage" "$PRIV_SNAPSHOT/harness"; then
+        run_as_root mv "$previous" "$PRIV_SNAPSHOT/harness" 2>/dev/null
+        run_as_root rm -rf "$stage"
+        return 1
+    fi
+    run_as_root rm -rf "$previous"
 
     local wrapper
     wrapper="$(mktemp)"
@@ -202,7 +251,7 @@ else
 fi
 exec "\$PY" -B -s -m harness.reboot "\$@"
 WRAPPER
-    sudo install -m 0755 -o root -g root "$wrapper" "$PRIV_BIN" || { rm -f "$wrapper"; return 1; }
+    run_as_root install -m 0755 -o root -g root "$wrapper" "$PRIV_BIN" || { rm -f "$wrapper"; return 1; }
     rm -f "$wrapper"
 }
 
@@ -230,14 +279,14 @@ $USER ALL=(root) NOPASSWD: $PRIV_BIN
 $USER ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
 $USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart com.system76.PowerDaemon.service
 SUDOERS
-        if sudo visudo -cf "$sudoers_tmp" >/dev/null 2>&1; then
-            sudo install -m 0440 -o root -g root "$sudoers_tmp" "$SUDOERS_FILE"
+        if run_as_root visudo -cf "$sudoers_tmp" >/dev/null 2>&1; then
+            run_as_root install -m 0440 -o root -g root "$sudoers_tmp" "$SUDOERS_FILE"
             CREATED_SUDOERS=true
             export GUI_TESTING_SETUP_DONE=1
         else
             echo "Warning: the sudoers rule failed visudo validation; not installed." >&2
             echo "Reboot tests will not be able to reboot unattended." >&2
-            if sudo test -e "$SUDOERS_FILE"; then
+            if run_as_root test -e "$SUDOERS_FILE"; then
                 echo "Stale rule still present: sudo rm -f $SUDOERS_FILE" >&2
             fi
         fi
@@ -282,8 +331,8 @@ SUDOERS
 
     if $CREATED_SUDOERS; then
         # State directory for the display-manager configuration snapshot.
-        sudo mkdir -p /var/lib/gui-testing
-        sudo chmod 755 /var/lib/gui-testing
+        run_as_root mkdir -p /var/lib/gui-testing
+        run_as_root chmod 755 /var/lib/gui-testing
 
         # Verify the grant actually works before relying on it.
         if ! sudo -n "$PRIV_BIN" status > /dev/null 2>&1; then
@@ -311,12 +360,12 @@ SUDOERS
         recover_script="$(mktemp)"
         recover_unit="$(mktemp)"
         if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot.recovery import build_recover_script, build_recover_unit; open(sys.argv[2], "w").write(build_recover_script()); open(sys.argv[3], "w").write(build_recover_unit())' "$SCRIPT_DIR" "$recover_script" "$recover_unit"; then
-            sudo install -m 0755 -o root -g root "$recover_script" /usr/local/libexec/gui-testing-recover \
+            run_as_root install -m 0755 -o root -g root "$recover_script" /usr/local/libexec/gui-testing-recover \
                 || echo "Warning: could not install the recovery script." >&2
-            sudo install -m 0644 -o root -g root "$recover_unit" /etc/systemd/system/gui-testing-recover.service \
+            run_as_root install -m 0644 -o root -g root "$recover_unit" /etc/systemd/system/gui-testing-recover.service \
                 || echo "Warning: could not install the recovery unit." >&2
-            sudo systemctl daemon-reload
-            sudo systemctl enable gui-testing-recover.service \
+            run_as_root systemctl daemon-reload
+            run_as_root systemctl enable gui-testing-recover.service \
                 || echo "Warning: could not enable gui-testing-recover.service." >&2
         else
             echo "Warning: could not generate the recovery script; boot-time recovery unavailable." >&2
@@ -345,6 +394,25 @@ SUDOERS
         else
             echo "Note: could not enable linger; stopping the display server would end the run." >&2
         fi
+    fi
+
+    # --- Arm-only mode: everything above, no tests, nothing undone ---
+    # The privileged half of a run setup is the only part that needs a
+    # password.  Doing it here, once, from a terminal where sudo can ask, is
+    # what lets the run itself be started afterwards from somewhere that cannot
+    # answer a prompt at all (ssh, a timer unit) - see the refusal above.  The
+    # cleanup trap below is deliberately not installed in this mode: leaving the
+    # grant, autologin, linger and the kernel guard armed is the whole point.
+    # The boot-time recovery unit is still the backstop: it revokes all of it on
+    # the next boot when no run marker is present, so an armed machine that
+    # nobody uses is not armed forever.
+    if $SETUP_ONLY; then
+        echo ""
+        echo "Setup only: helper, sudoers grant, autologin, linger and the kernel guard"
+        echo "are armed and left that way.  Start the run with"
+        echo "  cd $SCRIPT_DIR && ./pytest.sh ${PYTEST_ARGS[*]:-}"
+        echo "Undo this with: ./pytest.sh --cleanup"
+        exit 0
     fi
 
     # Cleanup function: restore autologin + remove the sudoers rule.

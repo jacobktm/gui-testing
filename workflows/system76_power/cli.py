@@ -840,7 +840,7 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
         recorded four 300 s timeouts with no stdout and no stderr, and the
         machine only explains itself in sysfs. Before-and-after bind state,
         runtime-PM state, module refcounts and the holding processes are what
-        turn a red row into something reportable upstream.
+        turn a red row into a readable result.
         """
         if self.artifacts is None or not item_id:
             return

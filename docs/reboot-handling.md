@@ -382,7 +382,7 @@ harness itself, and killed the run). The power toggle gets one 45 s attempt
 instead of three 300 s ones, because a daemon that misses the first has already
 wedged.
 
-### Why the toggle is suspected broken rather than merely unsafe
+### Why the toggle is guarded rather than simply attempted
 
 Evidence from the Pop!_OS 22.04 test box (System76 oryp11, coreboot firmware,
 nvidia-open 595.104.02, `system76-power` 1.2.8 == upstream `master`):
@@ -418,7 +418,7 @@ refusing. The harness cannot fix that, and must not hide it — it refuses while
 anything holds the device, stops the display manager first when it may do so
 safely, and records the sysfs state on both sides of the attempt
 (`discrete_gpu_state`, item phase `diagnose`, step `power_<state>`) so a hang or
-a no-op arrives upstream as data rather than as a red row.
+a no-op is recorded as machine state rather than as a bare red row.
 
 Useful controls:
 

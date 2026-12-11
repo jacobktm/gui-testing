@@ -172,9 +172,9 @@ See [docs/adding-applications.md](docs/adding-applications.md) for detailed inst
 - [Workflows](docs/workflows.md) - Workflow patterns and API
 - [GUI Automation](docs/gui-automation.md) - Vision detection, Set-of-Mark, coordinates
 - [Reboot Handling](docs/reboot-handling.md) - Reboot/resume mechanism
-- [Discrete GPU Power Off](docs/graphics-power-off.md) - A product defect found
-  while testing: what `graphics power off` does and does not do, and how to
-  reproduce it
+- [Testing Discrete GPU Power](docs/graphics-power-off.md) - The most hazardous
+  checklist item: what the toggle really does, the guards it needs, and what the
+  bundle keeps when it goes wrong
 - [Configuration](docs/configuration.md) - Config options and environment variables
 - [Testing Guide](docs/testing.md) - Writing and running tests
 - [Checklist Coverage](docs/checklist-coverage.md) - Every upstream checklist item

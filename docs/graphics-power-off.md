@@ -1,19 +1,23 @@
-# `system76-power graphics power off` reports success and does not always do it
+# Testing discrete GPU power off/on
 
-`TESTING.md` has the item "discrete GPU power off/on". On the test laptop - a
-switchable System76 machine running Pop!_OS 22.04 with `nvidia-open` 595.104.02 -
-the command works when nothing is using the GPU, and does nothing when something
-is, and it says "changed to off" either way. That second case is the defect.
+The checklist item is "discrete graphics power state can be queried and set", and
+one test covers it: `test_graphics_power_query_set` (item id
+`cli.graphics_power`, see [Checklist Coverage](checklist-coverage.md)). This page
+records what that item does in practice on the test hardware, because the harness
+has to be written around those facts rather than around what the CLI's output
+suggests, and because it is the most hazardous item in the suite.
 
-## It works when the device is idle
+Measured on a switchable System76 laptop (oryp-class), Pop!_OS 22.04,
+`nvidia-open` 595.104.02, Intel iGPU plus NVIDIA dGPU at `0000:01:00.0`.
 
-From the run of 2026-12-11, item `cli.graphics_power`, one second apart from the
-harness's own pre-check, with the display session stopped first (the harness
-stops it because unbinding the driver under a live session oopses the machine):
+## The toggle works, but only when nothing holds the device
+
+Run of 2026-12-11, item `cli.graphics_power`, with the display session stopped
+first - which the harness does deliberately, see the hazard below:
 
 ```console
 $ system76-power graphics power
-on (discrete)                       # 19:52:24Z, before the change
+on (discrete)                       # 19:52:24Z, the pre-check
 $ system76-power graphics power off
                                     # 19:52:26Z, exit status 0
 $ system76-power graphics power
@@ -24,12 +28,21 @@ $ system76-power graphics power
 on (discrete)                       # 19:52:49Z
 ```
 
-So the toggle itself is real, and the checklist item passes.
+Two things the test has to accommodate, both visible above:
 
-## It does nothing when a session holds the GPU - and still says it worked
+- The state change is not instant. `off` returns and the new state is readable a
+  few seconds later, so `set_graphics_power` waits (`time.sleep(10)`) before
+  re-querying instead of racing the daemon.
+- The answer is `on (discrete)` / `off (discrete)` on a switchable machine, never
+  a bare `on`, which is why the comparison is
+  [`_power_state_matches()`](../workflows/system76_power/cli.py) - first token,
+  case-folded - rather than an equality check.
 
-From an earlier run the same day, with the desktop session up on the dGPU in
-hybrid mode, the same command leaves the state exactly where it was:
+## What the CLI says is not the result
+
+The item is verified by re-querying, never by the text the setter prints. Asked
+once with the desktop session holding the dGPU in hybrid mode, the same command
+printed success and changed nothing:
 
 ```console
 $ system76-power graphics power off
@@ -38,49 +51,99 @@ $ system76-power graphics power
 on (discrete)
 ```
 
-That is not a delay artifact: the query after the `off` answers in 2.5-9 ms, and
-the same answer comes back after a reboot with the setting persisted (run
-`20261210T213215Z-f2458f`, item `cli.graphics_power`, verify records at 16:03:15,
-16:06:34 and 16:12:50 - three separate boots). Meanwhile the device was never
-off in the sense anyone would mean it. Read on the same machine with the daemon
-active:
+Not a timing artifact: the query after the `off` answered in 2.5-9 ms, and the
+same answer came back on each of three separate boots (run
+`20261210T213215Z-f2458f`, `verify` records at 16:03:15, 16:06:34 and 16:12:50),
+with the device still bound to its driver:
 
 ```console
 $ readlink /sys/bus/pci/devices/0000:01:00.0/driver
-../../../../bus/pci/drivers/nvidia        # still bound to the driver
+../../../../bus/pci/drivers/nvidia
 $ cat /sys/bus/pci/devices/0000:01:00.0/power_state
 D3cold
 ```
 
-`D3cold` is runtime power management doing its own thing; it is not what
-`graphics power off` is supposed to produce, and it is why the report cannot be
-answered by pointing at it.
+`D3cold` there is runtime power management doing its own thing; treating it as
+"off" would have made a broken run look healthy. So the rule for this item is:
+the CLI's exit status and wording are evidence about the *command*, and the
+re-query plus `discrete_gpu_state()` are evidence about the *machine*. A check
+that conflates them produces a red row that is really about the harness.
 
-The defect is therefore the unconditional success message. The CLI prints
-"Graphics power changed to off" in both cases; in one of them nothing changed,
-and the caller has no way to know except by asking again.
+## The hazard: doing this under a live session can die the machine
 
-## Two things the command has to do, and which one is missing
+Unbinding or powering off the dGPU while a process still has it open is not a
+recoverable failure on this driver. The only kernel-level failure seen in this
+work happened at that moment; from the journal of that boot:
 
-For "GPU power off" to mean anything on a switchable machine, two separate
-things have to happen:
+```text
+nvidia: module verification failed: signature and/or required key missing - tainting kernel
+dgpu-drm: unregistered and no longer serving interrupts
+[drm:ExitControlsGfpState [nvidia]] *ERROR*  ExitControlGfpState: Failed to exit GFP state on device 0000:01:00.0 status 0x0
+nvidia-gsp:  FWVersion(01.00.84.00.12), ...
+INFO: task gnome-shell:3048 blocked for more than 245 seconds.
+INFO: task systemd-udevd:1440 blocked for more than 245 seconds.
+```
 
-1. the *profile* changes, so the session manager and the app-indicator stop
-   offering the dGPU, and a fresh process started with `__NV_PRIME_RENDER_OFFLOAD`
-   does not get it; and
-2. the *driver releases the device* - unbind `nvidia` from
-   `0000:01:00.0`, or remove the module - so nothing can bring it back without a
-   reload, and so a reboot applies the state the command promised.
+followed by an unrequested reboot. `gnome-shell` and `systemd-udevd` were both
+stuck for minutes in `nvidia`/`nvidia-gsp` code. It is one observation, and the
+kernel that crashed (`6.12.0-100-generic #100-Ubuntu`) is not the one the machine
+boots now (`7.2.15-76070215-generic`), so it is recorded as a hazard and a design
+reason, not as a diagnosis. The run of 2026-12-11, which stops the session
+before the toggle, took the same toggle with no oops at all.
 
-The evidence says neither happened: the query still answers `on (discrete)`
-immediately after the `off` and again after a reboot, and the device is still
-bound to `nvidia`. A first step for whoever looks at it: run `system76-power
-graphics power off`, then check `system76-power graphics power`, where the mode
-is persisted (there is no `/var/lib/system76-power/` here), and
-`readlink /sys/bus/pci/devices/0000:01:00.0/driver`.
+So the workflow does not issue the command until the device is idle, and if it
+cannot make it idle, it *skips the check with the reason recorded* rather than
+attempting it - see `_make_dgpu_idle()` and `_display_can_stop_safely()` in
+[`workflows/system76_power/cli.py`](../workflows/system76_power/cli.py). The
+conditions, each of which was learned the expensive way:
 
-The kernel command line matters for reproducing this. The boot that produced the
-evidence above ran:
+- **linger must be on for the test user**, or stopping the display server takes
+  the user's systemd manager, and the run inside it, down with it.
+- **the run's own unit must not be a dependent of the graphical session** - the
+  resume unit used to declare `PartOf=graphical-session.target`, and stopping the
+  display server stopped the run that was testing it
+  ([Reboot Handling](reboot-handling.md)).
+- **the display manager must actually be armed to log the user back in** before
+  anything reboots: a run that cannot get its session back does not start, and a
+  run that has lost its session does not reboot again.
+- **an Oops must reboot rather than freeze** (`panic_on_oops=1` for the duration
+  of a run), because a freeze here looks from the network exactly like a machine
+  nobody is attending, and the difference between "suspended, will resume" and
+  "sat frozen for two hours" is the difference between a long run and a run whose
+  evidence was never written.
+
+## After the toggle, the session comes back on the next reboot, not on `dm start`
+
+Worth knowing for anyone testing this by hand, and the reason `_restore_display`
+waits, retries, and then says what it found. With the session stopped for the
+toggle, starting the display manager again does not bring a session back:
+
+```json
+{"display_manager_started": true, "graphical_session_up": false, "waited_seconds": 200}
+```
+
+It returned only after a reboot - the "Reboot to take effect" in the CLI's own
+message, applying to the display rather than to the profile. A run that has more
+GUI work after this item must therefore expect a reboot between the toggle and
+that work; the suite orders `cli.graphics_power` last for the same reason
+(`conftest.py`, the `_sort_key` in `pytest_collection_modifyitems`).
+
+## What the bundle keeps for this item
+
+`items/cli.graphics_power/`:
+
+- `action/` - every `system76-power graphics power [off|on]` invocation with its
+  exit status, and the re-query that decided the verdict;
+- `verify/` - the pre-check query;
+- `restore/` - `display_session.json`: display manager started/restarted, whether
+  a graphical session was actually up, `needs_reboot`, and how long it waited;
+- `diagnose/` - written when the toggle goes wrong: `discrete-gpu-state.json` with
+  driver binding, `power_state`, the driver's device lists, whether a display is
+  driven, and whether the session came back, alongside the CLI output. This is
+  the file that turns "the run failed here" into "here is the machine state at
+  that moment".
+
+## The machine this was measured on
 
 ```console
 $ uname -r
@@ -92,88 +155,9 @@ rootflags=subvol=@overlay-testing
 ```
 
 - no `system76_wmi_acpi.video_detect=` parameter is set, and that module is not
-  even loaded here - the loaded System76 modules are `system76_acpi` and
-  `system76_io`; and
-- the root filesystem is a subvolume named `@overlay-testing`, so whoever
-  reproduces this should check they are not writing to a snapshot.
-
-System76's power daemon does the mux/EGPIOD work on oryp-class hardware. If that
-half is not running, the CLI still printing "changed to off" is the bug: it
-claims an effect it did not produce.
-
-## What it has to do with the crash
-
-The only kernel-level failure seen in this work happened while this item was
-running: shortly after `graphics power off` was issued, the journal from that
-boot shows
-
-```text
-nvidia: module verification failed: signature and/or required key missing - tainting kernel
-dgpu-drm: unregistered and no longer serving interrupts
-[drm:ExitControlsGfpState [nvidia]] *ERROR*  ExitControlGfpState: Failed to exit GFP state on device 0000:01:00.0 status 0x0
-nvidia-gsp:  FWVersion(01.00.84.00.12), ...
-Call Trace: <TASK> ...
-INFO: task gnome-shell:3048 blocked for more than 245 seconds.
-INFO: task systemd-udevd:1440 blocked for more than 245 seconds.
-systemd-logind: New seat seat0
-```
-
-followed by a reboot nobody asked for. `gnome-shell` and `systemd-udevd` were
-both stuck for minutes, and the stack frames named are inside `nvidia` and
-`nvidia-gsp`, so whatever they were waiting on, it was the driver talking to the
-GPU's system processor.
-
-Two cautions before this is over-read. It is one observation, from a run that
-was mid-item, and the kernel that crashed was `6.12.0-100-generic #100-Ubuntu`
-while the machine now boots `7.2.15-76070215-generic` - so confirm which kernel a
-reproduction is on. What is worth reporting unchanged: the only crash in this
-work happened at the moment the GPU-power-off path ran *with the display session
-still holding the device* - the same condition in which the command reports
-success and changes nothing. The full run of 2026-12-11, which stops the session
-before the toggle, took the same toggle with no oops and no crash.
-
-## How the harness behaves around this
-
-The harness treats a failed `graphics power off` as a product failure and keeps
-going, and to keep "keep going" honest it now checks four things, all of them
-written for this bug:
-
-- **the dGPU must still be bound to a driver, and the display must still be
-  driven by something** after the command. If the command *did* unbind the
-  driver, the harness restores it before resuming the run, and says so:
-  `WARNING: ... unbound the dGPU driver; rebinding ... so the session can be
-  restored`. If the device is left bound to `nvidia` but the display is dead,
-  it names the product finding rather than blaming the next failure:
-  `the discrete GPU is still bound to its driver, so the session cannot be
-  restored: the "graphics power off" under test did not turn it off`.
-- **the run's own unit must not depend on the graphical session** before the
-  display server is stopped, or stopping it would kill the run that is testing
-  it (see `docs/reboot-handling.md`).
-- **a reboot is only attempted if the display manager is actually armed to log
-  the user back in.** A run that cannot get its session back does not start, and
-  a run that has already lost its session does not reboot again.
-- **an Oops reboots instead of freezing** (`panic_on_oops=1` for the duration of
-  a run), because a freeze in this area looks from outside like a machine that
-  stopped answering its network, and the difference between "the run is
-  suspended, come back later" and "nobody pressed the power button for two
-  hours" is the difference between a lab run and a lab run with a bug report
-  that has no evidence in it.
-
-The `off` attempt preserves `diagnose/discrete-gpu-state.json` - driver binding,
-`power_state`, the driver's device lists, whether a display is driven, and
-whether the session came back - plus the CLI output and the post-reboot profile.
-That file is the thing to attach to an upstream report.
-
-One consequence of the toggle that the harness has to live with, and that is worth
-passing to anyone testing this by hand: after `off` and `on` with the display
-session stopped, starting the display manager again does **not** bring a session
-back. The run recorded it:
-
-```json
-{"display_manager_started": true, "graphical_session_up": false, "waited_seconds": 200}
-```
-
-The session returned only after a reboot - which is what the CLI's own "Reboot to
-take effect" is telling you, applied to the display rather than to the profile.
-Anyone testing this interactively should expect to reboot after a power toggle
-rather than expecting the greeter to come back.
+  loaded here - the loaded System76 modules are `system76_acpi` and `system76_io`;
+- the root filesystem is a subvolume named `@overlay-testing`, so a result
+  written to it may not be what the next boot reads back;
+- there is no `/var/lib/system76-power/`, so where a mode or power state is meant
+  to persist is itself machine-specific - check it before trusting a "did not
+  persist" result.

@@ -118,8 +118,8 @@ def device_holders(nodes: set[str] | None = None) -> list[tuple[int, str]]:
 
 #: sysfs attributes worth capturing when a dGPU power toggle misbehaves.  The
 #: bind state and runtime-PM state together say whether "power off" means
-#: "unbound", "in D3cold" or "nothing happened", which is the question a
-#: upstream report has to answer.
+#: "unbound", "in D3cold" or "nothing happened", which is the question a failed
+#: toggle has to answer before anything can be concluded from the red row.
 _GPU_SYSFS_ATTRS = ("vendor", "device", "class", "power_state", "d3cold_allowed")
 
 #: NVIDIA driver modules whose refcount says whether the driver can be torn

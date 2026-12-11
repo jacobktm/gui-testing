@@ -16,7 +16,7 @@ Collection count: **53 items** for `./pytest.sh system76-power`
 |---|---|---|
 | Power profiles can be queried and set | `test_cli_full.py::test_power_profiles_can_be_queried_and_set` | `cli.power_profiles_can_be_queried_and_set` |
 | Switchable graphics can be queried (`switchable` / `not switchable`) | `test_cli_full.py::test_laptop_switchable_graphics_can_be_queried` | `cli.laptop_switchable_graphics_can_be_queried` |
-| Discrete graphics power state can be queried and set | `test_cli_full.py::test_graphics_power_query_set` | `cli.graphics_power` (see [Discrete GPU power off](graphics-power-off.md)) |
+| Discrete graphics power state can be queried and set | `test_cli_full.py::test_graphics_power_query_set` | `cli.graphics_power` (guarded item - see [Testing Discrete GPU Power](graphics-power-off.md)) |
 | Integrated → NVIDIA | `test_graphics_transition[integrated_to_nvidia]` | `cli.graphics_transition.integrated_to_nvidia` |
 | Integrated → Hybrid | `test_graphics_transition[integrated_to_hybrid]` | `cli.graphics_transition.integrated_to_hybrid` |
 | Integrated → Compute | `test_graphics_transition[integrated_to_compute]` | `cli.graphics_transition.integrated_to_compute` |

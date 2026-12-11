@@ -330,9 +330,21 @@ SUDOERS
     fi
 
     if $CREATED_SUDOERS; then
-        # State directory for the display-manager configuration snapshot.
-        run_as_root mkdir -p /var/lib/gui-testing
-        run_as_root chmod 755 /var/lib/gui-testing
+        # Two different kinds of root here.  The narrow grant lets the run use
+        # the helper; general root lets it *install* root-owned files.  A run
+        # started where sudo cannot prompt has the first and not the second,
+        # which is fine exactly when --setup-only (or an earlier run) already put
+        # those files in place.  So: install what we can, and check for what we
+        # cannot instead of assuming it is there.
+        if sudo -n true 2>/dev/null; then
+            run_as_root mkdir -p /var/lib/gui-testing
+            run_as_root chmod 755 /var/lib/gui-testing
+        elif [[ ! -d /var/lib/gui-testing ]]; then
+            echo "Refusing to start: /var/lib/gui-testing does not exist and this" >&2
+            echo "environment cannot create it.  Run ./pytest.sh --setup-only from a" >&2
+            echo "terminal where sudo can prompt." >&2
+            exit 1
+        fi
 
         # Verify the grant actually works before relying on it.
         if ! sudo -n "$PRIV_BIN" status > /dev/null 2>&1; then
@@ -361,16 +373,27 @@ SUDOERS
         recover_unit="$(mktemp)"
         if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot.recovery import build_recover_script, build_recover_unit; open(sys.argv[2], "w").write(build_recover_script()); open(sys.argv[3], "w").write(build_recover_unit())' "$SCRIPT_DIR" "$recover_script" "$recover_unit"; then
             run_as_root install -m 0755 -o root -g root "$recover_script" /usr/local/libexec/gui-testing-recover \
-                || echo "Warning: could not install the recovery script." >&2
+                || echo "note: could not refresh the recovery script." >&2
             run_as_root install -m 0644 -o root -g root "$recover_unit" /etc/systemd/system/gui-testing-recover.service \
-                || echo "Warning: could not install the recovery unit." >&2
-            run_as_root systemctl daemon-reload
+                || echo "note: could not refresh the recovery unit." >&2
+            run_as_root systemctl daemon-reload || true
             run_as_root systemctl enable gui-testing-recover.service \
-                || echo "Warning: could not enable gui-testing-recover.service." >&2
+                || echo "note: could not (re)enable gui-testing-recover.service." >&2
         else
             echo "Warning: could not generate the recovery script; boot-time recovery unavailable." >&2
         fi
         rm -f "$recover_script" "$recover_unit"
+
+        # Whether it was just installed or left over from --setup-only, the
+        # backstop has to actually be in effect: it is the only thing that
+        # cleans up after a run that dies without cleaning up after itself.
+        if ! systemctl is-enabled gui-testing-recover.service >/dev/null 2>&1; then
+            echo "Refusing to start: gui-testing-recover.service is not enabled, and this" >&2
+            echo "environment cannot install it (no general root).  Without it, a run that" >&2
+            echo "dies leaves the sudoers grant and autologin armed on the machine." >&2
+            echo "Run ./pytest.sh --setup-only from a terminal where sudo can prompt." >&2
+            exit 1
+        fi
     fi
 
     # --- Safety net for the duration of the run ---

@@ -100,6 +100,37 @@ On the 24.04 machine that is 1920x1200 logical against a 3840x2400 panel, and a
 declared 16:9 source there mis-scaled every click - see
 [Testing on COSMIC](cosmic-platform.md).
 
+## Locating the session before asking it anything
+
+A run is usually started over ssh, from a timer, or by a systemd resume unit, and
+none of those have a desktop session environment: `WAYLAND_DISPLAY`, `DISPLAY` and
+`XAUTHORITY` are unset even though a compositor is running and taking input. GDK,
+`cosmic-randr`, `cosmic-screenshot` and `xrandr` all resolve the session from that
+environment, so before anything asks the display server a question, the harness finds
+the session. Both resolvers set variables only when they find something, so on either
+desktop one of them is a no-op, and both return `(value, note)` where the note says
+how it decided - that note goes into the run manifest.
+
+- **Wayland** (`harness.display.wayland`): takes `WAYLAND_DISPLAY` when that socket
+  exists, otherwise the lowest real `wayland-<n>` in `$XDG_RUNTIME_DIR`. The
+  conventional name is not always the real one - on the 24.04 machine the socket is
+  `wayland-1` - and `wayland-<n>.lock` is a lock file, which fails with the same
+  unhelpful `NoCompositor` error as naming nothing. Also parses the compositor's
+  scale factor for the coordinate source.
+- **X11** (`harness.display.x11`): takes `DISPLAY` when a matching socket exists in
+  `/tmp/.X11-unix`, otherwise the lowest one found. It claims a display only when it
+  can also find an authority file - `/run/user/<uid>/gdm/Xauthority` before
+  `~/.Xauthority`, plus the mutter Xwayland files - because a Wayland machine has an
+  X socket too (Xwayland's, inside the compositor), and a socket is not a session:
+  with no authority to connect with it returns `(None, reason)` and says the socket
+  may be Xwayland's.
+
+If neither finds a session, `get_display_resolution()` raises
+`DisplayGeometryError` naming the probes that failed. There is no fallback panel
+size, and `scripts/gui_preflight.py` refuses to start a suite in that state: clicks
+scaled for a display nobody measured produce failures that look like the desktop's
+fault.
+
 ## Set-of-Mark Flow
 
 ### 1. Element Detection

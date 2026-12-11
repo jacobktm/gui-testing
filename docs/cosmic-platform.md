@@ -178,6 +178,13 @@ reviewer cannot judge a GUI verdict without knowing both:
 }
 ```
 
+The same block also records what the X11 resolver answered (`x11_display`,
+`x11_note`, `x11_sockets`).  On this machine it declines to claim the X socket it
+finds: the box runs Xwayland inside the compositor, so that socket is not an X
+session, and pointing a geometry query at it would describe the wrong display.  The
+gdm machine, where it does claim one, is covered in
+[Locating the session](gui-automation.md#locating-the-session-before-asking-it-anything).
+
 ## What has been exercised on that machine, and what has not
 
 Exercised: `pytest.sh --setup-only` (helper, sudoers grant, greetd autologin, linger,

@@ -197,6 +197,41 @@ screenshots, the prompt and the model's raw reply. A summary that ends in
 `verdict=cli-only` means exactly that: the screen was not readable, the machine
 was.
 
+One caveat on the second bullet, learned the hard way on 2026-12-11: two clean
+visual reads that agree with each other are **not** two independent
+measurements. They are the same question asked twice, so if the question is
+wrong the agreement is worthless. The run that produced the policy then failed
+`cli.profile_reflected.balanced_to_battery` and
+`gui.power_profile_transition.balanced_to_battery` with the CLI on `battery`
+and two reads saying `balanced` - a textbook "genuine discrepancy". The
+screenshots say otherwise:
+
+```text
+• Battery Life
+  Balanced
+  High Performance
+```
+
+That is the whole profile section of the Pop!_OS 22.04 system menu. The panel
+was on battery, exactly as the CLI said. The prompt asked "which power profile
+is currently selected or highlighted? answer with 'performance', 'battery', or
+'balanced'" - this menu has nothing highlighted, has no row called 'battery'
+(it is 'Battery Life'), and marks its choice with a small bullet on the row's
+left edge. The model picked a word that was on the screen and in the answer
+list. So before a conflict of that shape is treated as a product finding, open
+the preserved `detect/*_active.png` and read the panel yourself; if the labels
+or the marker in the picture are not the ones the prompt described, the defect
+is the prompt. The Pop 22.04 flavor now asks in the panel's own vocabulary
+(`MARKER_SELECTION`) for both the profile and graphics menus, and
+`harness/platform/popos/pop22.py` carries that reasoning next to the prompts.
+
+The marker is a dot about 7 px across in a 1920x1200 screenshot, which is small
+once a vision model downsamples its input. If reads of these menus stay
+unreliable with the corrected prompt, the next step is to crop the menu region
+before sending it, so the marker survives - the harness currently hands the
+model the whole screen for these checks because a GNOME menu has no window to
+crop to.
+
 ## Debugging
 
 ### View Artifacts

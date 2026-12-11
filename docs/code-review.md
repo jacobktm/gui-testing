@@ -270,6 +270,27 @@ crash kills.
   manager 15 min later if nothing else has — so a run that dies with the session
   down cannot leave the machine without a session.
 
+- [x] **high** The Pop!_OS 22.04 profile/graphics prompts asked questions about a
+  panel they did not describe, which turned a working product into a FAIL.
+  `get_profile_prompt` (`harness/platform/popos/pop22.py`) asked "which power
+  profile is currently selected or **highlighted**?" with answers
+  `'performance', 'battery', 'balanced'`. The actual menu has nothing
+  highlighted, marks the chosen row with a `•` to its left, and spells the
+  choices "Battery Life / Balanced / High Performance" — so on
+  `balanced_to_battery` the model had no correct word to say and answered
+  'balanced', a label that is always on screen. Two reads, same wrong question,
+  same wrong answer: the "two clean reads agree against the CLI" rule then
+  failed `cli.profile_reflected.balanced_to_battery` and
+  `gui.power_profile_transition.balanced_to_battery` on a machine that was
+  behaving correctly (`verdict_conflict` read `cli_profile=battery`,
+  `gui_first_read=balanced`, `gui_recheck_read=balanced`). Fixed by asking in the
+  panel's vocabulary and naming the bullet marker (`MARKER_SELECTION`), for the
+  graphics menu too — its rows are 'Integrated Graphics', 'NVIDIA Graphics',
+  'Hybrid Graphics', 'Compute Graphics', also marked with a bullet. Related open
+  item: the marker is ~7 px in a 1920x1200 frame, so if reads stay unreliable
+  the menu needs cropping before it is sent (GNOME menus have no window to crop
+  to, which is why these checks send the whole screen).
+
 **Cross-cutting fix that defuses most of the above — implemented 2026-11-05**
 (`harness/reboot/recovery.py`, installed by `pytest.sh`): a system-level oneshot
 **boot unit** (`gui-testing-recover.service`) that — unless

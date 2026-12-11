@@ -36,23 +36,41 @@ class Pop22Flavor(PlatformFlavor):
         from harness.gui import Coords
         return Coords.POP22_GRAPHICS.get(mode)
 
+    # Prompts for the two menus this flavor reads (power profile, graphics mode)
+    # are written in the panel's own vocabulary, and name the bullet marker as
+    # the only cue.  That is not a style choice.  In the artifacts of run
+    # 20261210T213215Z-f2458f, the item cli.profile_reflected.balanced_to_battery
+    # and gui.power_profile_transition.balanced_to_battery both failed with the
+    # CLI on 'battery' and two visual reads saying 'balanced'.  The preserved
+    # screenshots settle it: the panel reads "Battery Life / Balanced / High
+    # Performance" and puts a bullet to the left of the chosen row - the CLI was
+    # right, and the old prompt ("Which power profile is currently selected or
+    # highlighted? ... 'performance', 'battery', or 'balanced'") offered a cue
+    # that does not exist in this menu and a word, 'battery', that does not
+    # appear in it.  The two reads agreed with each other because they were the
+    # same misread question twice, and the verdict policy then called it a
+    # product failure.  See docs/testing.md, "When Two Signals Disagree".
     def get_profile_prompt(self):
-        from harness.llm.prompts import SIMPLE_SELECTION
-        return SIMPLE_SELECTION.render(
+        from harness.llm.prompts import MARKER_SELECTION
+        return MARKER_SELECTION.render(
+            context="Pop!_OS 22.04 system menu (the panel under the battery icon)",
             item="power profile",
-            choices="'performance', 'battery', or 'balanced'",
-            extra_instructions="Power Saver is the same as 'battery'.",
+            labels="'Battery Life', 'Balanced', 'High Performance'",
+            choices="'battery' for 'Battery Life', 'balanced' for 'Balanced', "
+                    "or 'performance' for 'High Performance'",
         )
 
     def get_profile_expected(self) -> set[str]:
         return {"performance", "balanced", "battery", "battery saver", "batterysaver"}
 
     def get_graphics_prompt(self):
-        from harness.llm.prompts import SINGLE_WORD_CHOICE
-        return SINGLE_WORD_CHOICE.render(
-            context="Pop!_OS 22.04 graphics settings",
+        from harness.llm.prompts import MARKER_SELECTION
+        return MARKER_SELECTION.render(
+            context="Pop!_OS 22.04 system menu (the panel under the battery icon)",
             item="graphics mode",
-            choices="'integrated', 'hybrid', 'compute', or 'nvidia'",
+            labels="'Integrated Graphics', 'NVIDIA Graphics', 'Hybrid Graphics', "
+                   "'Compute Graphics'",
+            choices="'integrated', 'nvidia', 'hybrid' or 'compute'",
         )
 
     def supports_graphics_switching(self) -> bool:

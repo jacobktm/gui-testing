@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.artifacts import KeepFailures, KeepLast, RetentionPlan, RunArtifacts
+from harness.artifacts import KeepFailures, KeepLast, RetentionPlan, RunArtifacts, STATUS_SKIPPED
 from harness.reboot import (
     ATTEMPT_OVERHEAD,
     NO_PROGRESS_LIMIT,
@@ -141,10 +141,24 @@ def _resolve_item_statuses(run, results: dict[str, str]) -> list[str]:
         if entry.get("status", "unknown") != "unknown":
             continue
         verdicts = [results.get(nodeid) for nodeid in (entry.get("tests") or [])]
-        if any(verdict in ("failed", "error") for verdict in verdicts):
+        known = [verdict for verdict in verdicts if verdict]
+        if any(verdict in ("failed", "error") for verdict in known):
             entry["status"] = "failed"
-        elif verdicts and all(verdict == "passed" for verdict in verdicts):
+        elif known and all(verdict == "passed" for verdict in known):
             entry["status"] = "passed"
+        elif known and any(verdict == "passed" for verdict in known):
+            # Written by more than one test and at least one of them verified it:
+            # the evidence stands, and a co-writing test that capability-skipped
+            # (a shared item id like ``gui.graphics_transitions`` on a flavor with
+            # no graphics UI) does not retroactively unprove it.
+            entry["status"] = "passed"
+        elif known and all(verdict == "skipped" for verdict in known):
+            # Not a failure and not unresolved: this item was deliberately not
+            # checked on this machine, which is a normal outcome for
+            # capability-gated checks. Counting it unresolved would make every
+            # non-switchable run report "unknown" for the 24 graphics items it
+            # correctly skipped.
+            entry["status"] = STATUS_SKIPPED
         else:
             unresolved.append(entry.get("id", ""))
     return unresolved

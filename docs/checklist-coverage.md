@@ -69,6 +69,22 @@ and both then verify visually - so the two sets cannot drift in what they claim
 to have proven. On a non-switchable machine all 24 of them `skip` rather than
 fail, which is what "not applicable" means in a run report.
 
+How a skip should look in the bundle, and how to tell it from a check that
+quietly verified nothing:
+
+- `test_report.txt` has a `Skipped:` section naming the test and the reason
+  (`not switchable graphics`, `no graphics-switching UI on this flavor`, ...);
+- the item's entry is `[SKIPPED]`, not `[UNKNOWN]`;
+- an item that is neither passed, failed, nor skipped is listed under
+  `Evidence with no passing verdict behind it`, and that list - not the pass
+  count - is what says whether a run proved the checklist or merely ran tests.
+
+The capability gate is the flavor, not the hardware:
+`PlatformFlavor.supports_graphics_switching()` is what these tests ask
+(`tests/system76-power/test_gui_profile.py::_supports_graphics_ui`), so a flavor
+whose desktop has no graphics-switching panel skips the same 24 items on
+switchable hardware, and adding a release never means editing these tests.
+
 ## Tests that exist to make the others trustworthy
 
 These do not correspond to a checklist item, and are the reason a green run means

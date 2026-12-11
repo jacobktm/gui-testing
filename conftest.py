@@ -12,6 +12,7 @@ from harness.reboot import (
     attempt_budget,
     finish_reboot,
     load_completed,
+    load_completed_messages,
     prepare_reboot,
     record_completed,
 )
@@ -324,9 +325,11 @@ def pytest_collection_modifyitems(config, items):
     # their result is overridden to passed/failed in pytest_runtest_makereport.
     if config._gui_resume_dir is not None:
         completed = load_completed(config._gui_resume_dir)
+        reasons = load_completed_messages(config._gui_resume_dir)
         for item in items:
             if item.nodeid in completed:
                 item._completed_outcome = completed[item.nodeid]
+                item._completed_message = reasons.get(item.nodeid)
                 # Replace test body with no-op to avoid side effects.
                 item.runtest = lambda: None
 
@@ -587,6 +590,27 @@ def pytest_runtest_setup(item) -> None:
         run.current_test = item.nodeid
 
 
+#: What a replayed failure would otherwise say.  The real reason is carried in
+#: ``completed.json`` (see :func:`harness.reboot.resume.record_completed`), and a
+#: run report that only says "it failed on another boot" is not worth opening.
+_REPLAY_REASON = "Failed in previous run before reboot"
+
+
+def _record_reason(metadata: dict, key: str, nodeid: str, reason: str) -> None:
+    """Record why a test failed or was skipped, without losing a better reason.
+
+    Each boot writes its own reasons into the shared manifest metadata, so a
+    replayed failure - whose text is :data:`_REPLAY_REASON` - would otherwise
+    replace the assertion message recorded on the boot that actually ran the
+    test.  The informative one wins.
+    """
+    bucket = metadata.setdefault(key, {})
+    existing = bucket.get(nodeid)
+    if existing and existing != _REPLAY_REASON and reason == _REPLAY_REASON:
+        return
+    bucket[nodeid] = reason
+
+
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
@@ -606,7 +630,9 @@ def pytest_runtest_makereport(item, call):
         else:
             report.outcome = "failed"
             if not report.longrepr:
-                report.longrepr = "Failed in previous run before reboot"
+                report.longrepr = (
+                    getattr(item, "_completed_message", None) or _REPLAY_REASON
+                )
 
     # Feed the per-test verdicts that drive test_report.txt and the run
     # status: the worst outcome across setup/call/teardown wins.
@@ -639,14 +665,19 @@ def pytest_runtest_makereport(item, call):
                 if report.outcome == "failed"
                 else "pytest_skip_reasons"
             )
-            run.manifest.metadata.setdefault(key, {})[item.nodeid] = reason
+            _record_reason(run.manifest.metadata, key, item.nodeid, reason)
 
     # Record completed tests with their actual outcome.
     if report.when == "call" and report.outcome in ("passed", "failed") and stored_outcome is None:
         run_dir = getattr(item.config, "_gui_resume_dir", None)
         if run_dir is not None:
             try:
-                record_completed(run_dir, item.nodeid, outcome=report.outcome)
+                record_completed(
+                    run_dir,
+                    item.nodeid,
+                    outcome=report.outcome,
+                    message=_report_reason(report) if report.outcome == "failed" else None,
+                )
             except Exception as error:
                 print(f"GUI testing: could not record completion: {error}", flush=True)
         # Stamp manifest entries *created during this test* with its outcome:

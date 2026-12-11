@@ -20,9 +20,17 @@ from harness.artifacts.manifest import durable_write_text
 
 __all__ = [
     "load_completed",
+    "load_completed_messages",
     "record_completed",
     "resume_dir",
 ]
+
+
+#: Failure reasons are kept short: they are quoted in the run report, and this
+#: file is rewritten (and fsynced) after every test, before a reboot.  The limit
+#: matches what the report flattens a reason down to (``conftest._report_reason``)
+#: so nothing is cut off twice, differently.
+_MAX_REASON = 800
 
 
 def resume_dir(run_dir: Path | str) -> Path:
@@ -55,18 +63,54 @@ def load_completed(run_dir: Path | str) -> dict[str, str]:
     return {}
 
 
-def record_completed(run_dir: Path | str, nodeid: str, outcome: str = "passed") -> None:
+def load_completed_messages(run_dir: Path | str) -> dict[str, str]:
+    """Return node id -> failure reason for tests that failed before a reboot.
+
+    A completed test is not re-run on the next boot: its result is replayed from
+    ``completed.json``.  Without the reason stored alongside the outcome, the
+    replay can only say that it failed, and that placeholder then overwrites the
+    real assertion text in the manifest - which is the one line worth reading in
+    the report.  The run of 2026-12-11 lost ``brightness changed: before=1
+    after=8`` this way, replaced by "Failed in previous run before reboot".
+    """
+    path = _completed_path(run_dir)
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    values = loaded.get("messages") if isinstance(loaded, dict) else None
+    if not isinstance(values, dict):
+        return {}
+    return {str(k): str(v) for k, v in values.items()}
+
+
+def record_completed(
+    run_dir: Path | str,
+    nodeid: str,
+    outcome: str = "passed",
+    message: str | None = None,
+) -> None:
     """Record ``nodeid`` as completed with the given outcome.
 
-    The record is flushed on every call so a reboot in the middle of the run
-    cannot lose progress.
+    Pass ``message`` when the outcome is a failure so the reason survives the
+    reboot that follows.  The record is flushed on every call so a reboot in the
+    middle of the run cannot lose progress.
     """
     path = _completed_path(run_dir)
     completed = load_completed(run_dir)
-    if nodeid in completed and completed[nodeid] == outcome:
-        return
+    messages = load_completed_messages(run_dir)
+    reason = (message or "").strip()[:_MAX_REASON] if outcome == "failed" else ""
+    before = (completed.get(nodeid), messages.get(nodeid))
     completed[nodeid] = outcome
-    payload = json.dumps({"completed": completed}, indent=2) + "\n"
+    if reason:
+        messages[nodeid] = reason
+    elif outcome != "failed":
+        # A pass means there is nothing to explain any more; a failure recorded
+        # without a message must leave the existing reason alone, not erase it.
+        messages.pop(nodeid, None)
+    if before == (completed[nodeid], messages.get(nodeid)):
+        return
+    payload = json.dumps({"completed": completed, "messages": messages}, indent=2) + "\n"
     # Durable + atomic so a reboot seconds after a test completes cannot lose
     # the record (which would re-run an already-finished test).  Also fsyncs
     # the directory so the rename survives.

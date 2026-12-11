@@ -98,6 +98,37 @@ def _ensure_run(config) -> RunArtifacts:
     return run
 
 
+def _resolve_item_statuses(run, results: dict[str, str]) -> list[str]:
+    """Set each still-unknown evidence entry from the tests that wrote it.
+
+    An entry is created the moment a workflow records its first piece of
+    evidence, which for a reboot test is on the boot *before* a verdict exists.
+    The per-test stamping in :func:`pytest_runtest_makereport` only sees entries
+    added during the current boot, so the run of 2026-12-11 left twelve graphics
+    transitions ``unknown`` although all twelve passed - and one unknown entry is
+    enough to make the whole run ``unknown`` (:func:`_derive_status`).  Entries
+    record the node ids that wrote them (:meth:`RunArtifacts._note_test`), so
+    this can settle them against the cross-boot verdicts.
+
+    Entries a workflow already settled keep what they said.  An entry with no
+    passing verdict behind every test that wrote it stays unknown, which is the
+    honest answer - a test that wrote evidence and then skipped did not verify
+    anything - and its id is returned so the report can name it.
+    """
+    unresolved: list[str] = []
+    for entry in run.manifest.tests:
+        if entry.get("status", "unknown") != "unknown":
+            continue
+        verdicts = [results.get(nodeid) for nodeid in (entry.get("tests") or [])]
+        if any(verdict in ("failed", "error") for verdict in verdicts):
+            entry["status"] = "failed"
+        elif verdicts and all(verdict == "passed" for verdict in verdicts):
+            entry["status"] = "passed"
+        else:
+            unresolved.append(entry.get("id", ""))
+    return unresolved
+
+
 def _finalize_run(config) -> None:
     run = getattr(config, "_gui_run", None)
     if run is None or getattr(config, "_gui_finalized", False):
@@ -124,6 +155,7 @@ def _finalize_run(config) -> None:
     for verdict in results.values():
         counts[verdict] = counts.get(verdict, 0) + 1
     counts["not_run"] = len(not_run)
+    unresolved = _resolve_item_statuses(run, results)
     unknown_items = sum(
         1 for entry in run.manifest.tests
         if entry.get("status", "unknown") == "unknown"
@@ -141,6 +173,10 @@ def _finalize_run(config) -> None:
 
     run.manifest.metadata["pytest_results"] = results
     run.manifest.metadata["pytest_not_run"] = not_run
+    if unresolved:
+        # Named rather than counted: "the run is unknown because these items have
+        # no verdict behind them" is actionable, "there are 3 unknowns" is not.
+        run.manifest.metadata["pytest_unresolved_items"] = unresolved
     try:
         plan = RetentionPlan((KeepLast(10), KeepFailures()))
         run.finalize(status=run_status, summary=counts, retention_plan=plan)
@@ -502,6 +538,18 @@ def artifacts_root(pytestconfig):
 @pytest.fixture(scope="session")
 def artifacts(pytestconfig):
     return _ensure_run(pytestconfig)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item) -> None:
+    """Tell the artifact store which test is about to write evidence.
+
+    This is what lets a verdict be attached to evidence later, including on a
+    boot after the one that wrote it (see :meth:`RunArtifacts._note_test`).
+    """
+    run = getattr(item.config, "_gui_run", None)
+    if run is not None:
+        run.current_test = item.nodeid
 
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)

@@ -153,6 +153,14 @@ class RunArtifacts:
         self.root = Path(root)
         self.run_dir = Path(run_dir)
         self.manifest = manifest
+        #: Node id of the test that is running, set by ``conftest.py`` before
+        #: each test and recorded on every evidence entry it creates.  A
+        #: multi-boot test creates its first entry on the boot *before* its
+        #: verdict exists, so the entry has to carry the test's identity with it
+        #: or nothing can ever mark it: the run of 2026-12-11 left twelve
+        #: transition entries ``unknown`` although all twelve tests passed, which
+        #: in turn made the whole run ``unknown`` (``_derive_status``).
+        self.current_test: str | None = None
 
     @classmethod
     def create(
@@ -386,6 +394,7 @@ class RunArtifacts:
             if entry.get("id") == item_id:
                 entry.setdefault("metadata", {})
                 entry.setdefault("evidence", [])
+                self._note_test(entry)
                 return entry
         entry = {
             "id": item_id,
@@ -394,8 +403,25 @@ class RunArtifacts:
             "metadata": {},
             "evidence": [],
         }
+        self._note_test(entry)
         self.manifest.tests.append(entry)
         return entry
+
+    def _note_test(self, entry: dict[str, Any]) -> None:
+        """Record which pytest item is writing this entry, if one is running.
+
+        The name is ``tests`` rather than one name because the relationship is
+        many-to-one on purpose: the twelve GUI graphics transitions deliberately
+        share the item id ``gui.graphics_transitions``, and one test can write
+        under several ids.  It is what lets a verdict be attached to evidence
+        that was written on an earlier boot - see :attr:`current_test`.
+        """
+        nodeid = self.current_test
+        if not nodeid:
+            return
+        recorded = entry.setdefault("tests", [])
+        if nodeid not in recorded:
+            recorded.append(nodeid)
 
     def _destination(
         self,

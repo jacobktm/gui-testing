@@ -98,6 +98,14 @@ class ReportWriter:
                     lines.append(f"  [NOT RUN] {nodeid}")
             else:
                 lines.append("Pytest results: not recorded (older run?)")
+            unresolved = run.manifest.metadata.get("pytest_unresolved_items") or []
+            if unresolved:
+                lines.append("")
+                lines.append(
+                    f"Evidence with no passing verdict behind it ({len(unresolved)}):"
+                )
+                for item in unresolved:
+                    lines.append(f"  {item}")
             lines.append("")
 
             lines.append("Workflow item evidence:")
@@ -105,7 +113,11 @@ class ReportWriter:
                 tid = entry.get("id", "?")
                 status = entry.get("status", "unknown")
                 summary = entry.get("summary", "")
-                lines.append(f"  [{status.upper()}] {tid}: {summary}")
+                # Which pytest items wrote this entry - the link between an item
+                # id in the bundle and the checklist row it proves.
+                writers = entry.get("tests") or []
+                suffix = f"  <- {', '.join(writers)}" if writers else ""
+                lines.append(f"  [{status.upper()}] {tid}: {summary}{suffix}")
 
                 # List referenced artifacts for this test.
                 evidence = entry.get("evidence") or []

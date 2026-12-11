@@ -6,8 +6,9 @@ not a gap in the harness, and it is why 12 of the checklist items skip on this
 platform by design while the other half of the same checklist rows still run.
 
 Measured on a switchable Pop!_OS 24.04 laptop - Arrow Lake-U iGPU plus an NVIDIA
-dGPU at `0000:01:00.0`, `cosmic-comp` + `cosmic_panel`, panel at 3840x2400 (16:10),
-kernel `7.2.15-76070215-generic`.
+dGPU at `0000:01:00.0`, `cosmic-comp` + `cosmic-panel`, panel at 3840x2400 (16:10)
+**at 200% scale**, so its logical size is 1920x1200, kernel
+`7.2.15-76070215-generic`.
 
 ## What COSMIC actually shows
 
@@ -88,7 +89,94 @@ release actually differs in the desktop.
 | Permission | The xdg-desktop-portal permission store is pre-granted for `com.system76.CosmicScreenshot` before the run, and `test_screenshot_permission` fails first and loudly if capture is unavailable |
 | Autologin | The display manager is `cosmic-greeter` (`greetd --config /etc/greetd/cosmic-greeter.toml`). The harness writes a greetd `[initial_session]` block (`command = "start-cosmic"`, `user = <test user>`) - the same file the boot-time recovery unit restores |
 | Idle and blanking | `CosmicIdle` config files rather than gsettings (see [Reboot Handling](reboot-handling.md)) |
-| Display geometry | `cosmic-randr` via `get_display_resolution()`. A 16:10 panel against a 16:9 coordinate source is why right-anchored elements keep their pixel offset from the right edge in `adjust_coords` |
+| Display geometry and scale | `cosmic-randr` for the panel and the scale (`Scale: 200%`), GDK as fallback. See [Scale is part of the coordinate question](#scale-is-part-of-the-coordinate-question) |
+| Session location | The compositor socket is found, not assumed: `$XDG_RUNTIME_DIR/wayland-<n>`. On this machine it is `wayland-1` |
+| Preflight | `scripts/gui_preflight.py` clicks the flavor's open coordinate and measures whether a menu appeared, before the suite starts |
+
+## The compositor socket has to be found
+
+A run started from ssh has no session environment, so `WAYLAND_DISPLAY` is unset
+even with a compositor running, and `cosmic-randr`, `cosmic-screenshot` and GDK all
+answer `WaylandConnection(NoCompositor)`. The conventional name is not the real one
+here: the socket in `/run/user/1000` is **`wayland-1`**, so hardcoding `wayland-0`
+fails the same way. `harness.display.wayland.ensure_wayland_display()` takes the
+environment's value when that socket exists and otherwise picks the lowest
+`wayland-<n>` that is really a socket - `wayland-1.lock` is a lock file, and naming
+it produces the same unhelpful error as naming nothing - then exports it for
+subprocesses. Capture and `cosmic-randr` both work over ssh after that, which is how
+these boxes are driven.
+
+## Scale is part of the coordinate question
+
+The panel is 3840x2400 **at 200%**: COSMIC lays the panel, tray and menus out in a
+1920x1200 logical space and scales the result, while a screenshot is full physical
+resolution. A coordinate has to be compared against the space it was measured in.
+
+Declaring the coordinate source as `(1920, 1080)` - 16:9, the wrong aspect for this
+panel - made `adjust_coords()` transform every COSMIC click. The click that should
+open the tray menu moved from y=0.014 (34 px, where the icons are on a ~48 px panel)
+to y=0.0063 (15 px, the panel's top edge). Nothing downstream can tell that apart
+from a GUI test failing on a good desktop.
+
+`get_coord_source()` for the COSMIC flavors therefore asks the machine - physical
+size divided by the compositor's scale - instead of naming a release. Measured on
+the box with **no vision model in the loop**: using the coordinate as a plain
+fraction of the panel opened the menu (40% of the region below the tray changed) and
+clicking the battery row made `system76-power profile` answer `battery`, a CLI
+readback confirming the row was hit. The same click through the old transform
+changed nothing.
+
+`get_display_resolution()` no longer falls back to a made-up `(1920, 1080)`: when
+cosmic-randr, xrandr and GDK all fail it raises, the workflow turns that into a
+failed item reading `display geometry unknown: ...`, and the manifest records the
+resolution, how it was obtained and the coordinate source beside it.
+
+## A locked session is invisible to every available query
+
+Worth recording because it cost the better part of an hour: that box sat at its
+**lock screen** while every probe read "nothing happened".
+
+- `loginctl` reports `LockedHint=no` - including for a session locked deliberately
+  with `loginctl lock-session`;
+- `cosmic-idle` owns `org.freedesktop.ScreenSaver` on the session bus but implements
+  only `Inhibit`/`UnInhibit`, no `GetActive`;
+- a screenshot of a locked COSMIC session contains **no panel at all**, so code that
+  looks for a menu sees a desktop that has none.
+
+So the harness asks the desktop instead of the session manager: `scripts/gui_preflight.py`
+clicks the flavor's open coordinate and measures the changed-pixel fraction in the
+region below it. On this machine an unlocked session reads **0.2428** against a 0.02
+threshold; pointed at a session locked on purpose, the same click moved nothing past
+the threshold and the preflight exited 1. `pytest.sh` runs it before a suite starts
+and refuses to start when it fails, naming the possibilities (locked session,
+injection not reaching the compositor, another release's coordinates) and keeping the
+two probe frames. It also catches a missing Wayland socket, since capture and
+geometry are part of the same check.
+
+Idle protection is separate and already automatic: the `cosmic` idle backend writes
+`screen_off_time`, `suspend_on_battery_time` and `suspend_on_ac_time` as `None`
+under `~/.config/cosmic/com.system76.CosmicIdle/v1/` (cosmic-idle calls
+`loginctl lock-session` and `systemctl suspend` off those timers), restores them on
+cleanup, and `--cleanup` puts the machine back - which is why a box that has been
+cleaned can lock itself again between runs.
+
+## What the bundle records about the display
+
+`manifest.json` gains a `display` block at run start, because every GUI coordinate in
+the run was scaled from the flavor's coordinate source to the panel size and a
+reviewer cannot judge a GUI verdict without knowing both:
+
+```json
+"display": {
+  "wayland_display": "wayland-1",
+  "wayland_note": "was '', found wayland-1 in /run/user/1000",
+  "wayland_sockets": ["wayland-1"],
+  "resolution": [3840, 2400],
+  "geometry_source": "cosmic-randr",
+  "os_id": "pop-24.04",
+  "coord_source": [1920, 1200]
+}
+```
 
 ## What has been exercised on that machine, and what has not
 
@@ -96,8 +184,11 @@ Exercised: `pytest.sh --setup-only` (helper, sudoers grant, greetd autologin, li
 panic-on-Oops guard); autologin across a reboot - `cosmic-session` and `cosmic-comp`
 came back unattended; the boot-time recovery unit's COSMIC restore path
 (`[force_restore] /etc/greetd/cosmic-greeter.toml: has_initial_session=True` then
-`cleaned`); capture, which produced the 3840x2400 frame quoted above; and input
-injection, which is what opened that menu.
+`cleaned`); capture, which produced the 3840x2400 frame quoted above; input
+injection, which is what opened that menu, proven independently of the desktop by
+toggling the caps-lock LED through `/dev/uinput`; the GUI preflight in both
+directions (unlocked, and locked on purpose).
 
-Not yet exercised: the pytest suite itself on that machine. Expect 12 skips in a
-first run.
+First full suite run started on this machine 2026-12-11 (`20261211T212903Z-b61b5b`).
+Read its report expecting 12 `[SKIPPED]` GUI graphics-transition items: that is the
+correct shape of a passing COSMIC run, not a shortfall.

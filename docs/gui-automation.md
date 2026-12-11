@@ -81,14 +81,24 @@ from harness.gui.coords import adjust_coords, get_display_resolution
   Same aspect ratio needs no change; right-anchored elements (`x > 0.85`, the tray
   and its menus) keep their pixel offset from the right edge instead of their
   percentage, because a panel menu is anchored to the edge, not to the middle
-- `get_display_resolution()` - Get current display resolution (Wayland via
-  `cosmic-randr`, X11 via `xrandr`, then GDK, then a stated fallback)
+- `get_display_resolution()` - Panel size as the display server reports it: Wayland
+  via `cosmic-randr`, X11 via `xrandr`, then GDK monitors. There is **no fallback
+  value**: when all three fail it raises `DisplayGeometryError`, and the workflows
+  turn that into a failed item (`display geometry unknown: ...`). Guessing a panel
+  size is worse than failing, because the caller would go on clicking a layout
+  scaled for a display it never measured
 
 The *source* resolution of a coordinate set comes from the platform flavor,
 `flavor.get_coord_source()`. There is deliberately no per-release table of source
 resolutions: a release with no dedicated flavor (Pop!_OS 26.04, which ships the
 same COSMIC shell as 24.04) inherits the family flavor's answer, rather than
-looking unsupported because nobody added a row to a table nothing reads.
+looking unsupported because nobody added a row to a table nothing reads. For the
+COSMIC flavors that answer is measured, not declared: panel size divided by the
+compositor's scale factor, because COSMIC lays the panel and its menus out in
+logical pixels and scales them (`harness.display.wayland.logical_resolution()`).
+On the 24.04 machine that is 1920x1200 logical against a 3840x2400 panel, and a
+declared 16:9 source there mis-scaled every click - see
+[Testing on COSMIC](cosmic-platform.md).
 
 ## Set-of-Mark Flow
 

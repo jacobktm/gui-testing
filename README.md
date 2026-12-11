@@ -175,6 +175,9 @@ See [docs/adding-applications.md](docs/adding-applications.md) for detailed inst
 - [Testing Discrete GPU Power](docs/graphics-power-off.md) - The most hazardous
   checklist item: what the toggle really does, the guards it needs, and what the
   bundle keeps when it goes wrong
+- [Testing on COSMIC](docs/cosmic-platform.md) - Why 12 items skip by design there,
+  and what driving a Wayland-only desktop requires: finding the compositor socket,
+  the panel's scale factor, and a lock screen no query can see
 - [Configuration](docs/configuration.md) - Config options and environment variables
 - [Testing Guide](docs/testing.md) - Writing and running tests
 - [Checklist Coverage](docs/checklist-coverage.md) - Every upstream checklist item

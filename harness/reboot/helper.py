@@ -39,6 +39,7 @@ import os
 import pwd
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -48,6 +49,7 @@ __all__ = [
     "GDM_CONFIGS",
     "GREETD_CONFIG",
     "HELPER_PATH",
+    "KEEP_SETUP_FLAG",
     "KERNEL_GUARD_STATE",
     "KERNEL_GUARD_SYSCTLS",
     "LIGHTDM_CONFIG",
@@ -120,7 +122,7 @@ SYSRQ_TARGETS = {
 # Subcommands handled here rather than by :mod:`harness.reboot.__main__`.
 SERVER_ACTIONS = (
     "read", "write", "remove", "sysrq", "reboot", "reboot-graceful",
-    "cleanup-unit", "dm", "kernel-guard", "linger",
+    "cleanup-unit", "dm", "kernel-guard", "linger", "keep-setup",
 )
 
 #: Display-manager service units, in the order the harness tries them.
@@ -581,6 +583,70 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
     return 1, "kernel guard partially restored: " + "; ".join(problems) + "\n"
 
 
+#: Where the boot-time recovery script looks for the "leave my setup alone" flag.
+#: Must match :data:`harness.reboot.recovery.KEEP_SETUP_FLAG`; the check in
+#: :func:`cmd_keep_setup` compares the two instead of trusting this copy, because
+#: the recovery script is generated as POSIX shell and cannot import either one.
+KEEP_SETUP_FLAG = "/var/lib/gui-testing/keep-setup"
+
+
+def cmd_keep_setup(action: str) -> tuple[int, str]:
+    """Ask the boot-time recovery unit to leave this machine's setup alone.
+
+    The recovery unit restores the display manager, revokes the sudoers rule and
+    deletes resume units whenever it finds no live run at boot.  That is right when
+    a run died, and wrong when a *person* is driving the reboot - which is what
+    happens while debugging a machine, and what happened on 2026-12-11: a manual
+    reboot of the COSMIC box during a graphics transition tore down the arming, and
+    the run ended on "no sudo access" even though its bundle and ledger were fine.
+
+    Set as a file rather than a unit so it survives a reboot and cannot be confused
+    with something a run owns.  It is deliberately unlimited and deliberately not
+    set by a run: a run needs the recovery back as its backstop, so starting a run
+    clears it and only ``--setup-only`` (a box left armed between runs) and explicit
+    debugging turn it on.
+    """
+    if action not in ("on", "off", "status"):
+        return 2, "keep-setup expects on|off|status\n"
+
+    flag = Path(KEEP_SETUP_FLAG)
+    try:  # the real definition, if the package is importable from here
+        from .recovery import KEEP_SETUP_FLAG as authoritative
+
+        if str(authoritative) != str(flag):
+            return 1, (
+                "keep-setup disagrees with harness.reboot.recovery: this module has "
+                f"{KEEP_SETUP_FLAG!r}, recovery has {str(authoritative)!r}; the "
+                "generated recovery script reads only one path, so refusing rather "
+                "than setting a flag nothing reads\n"
+            )
+        flag = Path(authoritative)
+    except ImportError:
+        pass
+
+    if action == "on":
+        try:
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.write_text(
+                f"set by the test harness at {time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+                "the boot-time recovery leaves the sudoers rule, display-manager\n"
+                "configuration and resume units alone while this file exists\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            return 1, f"could not set keep-setup: {exc}\n"
+        return 0, f"keep-setup: ON ({flag})\n"
+    if action == "off":
+        try:
+            flag.unlink()
+        except FileNotFoundError:
+            return 0, "keep-setup: already off\n"
+        except OSError as exc:
+            return 1, f"could not clear keep-setup: {exc}\n"
+        return 0, f"keep-setup: OFF, {flag} removed\n"
+    return 0, f"keep-setup: {'ON' if flag.exists() else 'OFF'} ({flag})\n"
+
+
 def cmd_reboot() -> tuple[int, str]:
     """Force a reboot through the kernel reboot(2) syscall."""
     os.sync()
@@ -630,6 +696,8 @@ def dispatch(action: str, args: Sequence[str], *, stdin_text: str | None = None)
         if not args:
             return 2, "linger expects on|off|status [user]\n"
         return cmd_linger(args[0], args[1] if len(args) > 1 else None)
+    if action == "keep-setup":
+        return cmd_keep_setup(args[0] if args else "status")
     if action == "reboot":
         return cmd_reboot()
     if action == "reboot-graceful":

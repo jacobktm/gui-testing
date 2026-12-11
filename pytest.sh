@@ -104,6 +104,9 @@ if $MACHINE_CLEANUP; then
     # interactive sudo, and if the helper is missing, restore from this
     # checkout as root.
     if [[ -x "$PRIV_BIN" ]]; then
+        # Clear "leave the setup alone" first: it is set by --setup-only and by
+        # hand while debugging, and it makes the recovery path below do nothing.
+        sudo -n "$PRIV_BIN" keep-setup off >/dev/null 2>&1 || true
         sudo -n "$PRIV_BIN" recover 2>/dev/null || sudo "$PRIV_BIN" recover \
             || echo "Warning: helper recover failed; autologin/sudoers may need manual repair." >&2
     else
@@ -476,6 +479,12 @@ SUDOERS
         else
             echo "Note: could not enable linger; stopping the display server would end the run." >&2
         fi
+        # A live run wants the boot-time recovery back as its backstop, so the
+        # flag that suppresses it (--setup-only, or set by hand while debugging a
+        # box) is cleared here.  Without this, a box armed for debugging and then
+        # used for a run keeps the suppression, and a run that dies mid-flight
+        # leaves the sudoers grant and autologin behind on every later boot.
+        sudo -n "$PRIV_BIN" keep-setup off >/dev/null 2>&1 || true
     fi
 
     # --- Arm-only mode: everything above, no tests, nothing undone ---
@@ -489,6 +498,18 @@ SUDOERS
     # the next boot when no run marker is present, so an armed machine that
     # nobody uses is not armed forever.
     if $SETUP_ONLY; then
+        # A box left armed between runs is also a box whose operator may reboot it
+        # by hand - to change a kernel argument, to recover from a frozen driver, or
+        # to get round a machine that stopped responding.  The boot-time recovery
+        # reads "no live run at boot" as "this run is over" and tears the grant,
+        # autologin and resume units down, which is what ended the 2026-12-11 COSMIC
+        # run: a manual reboot, then "no sudo access" on resume.  While setup is
+        # armed on purpose and no run is running, tell recovery to hold.  Starting a
+        # real run clears it again (above), and --cleanup clears it too.
+        if [[ -x "$PRIV_BIN" ]] && sudo -n "$PRIV_BIN" keep-setup on >/dev/null 2>&1; then
+            echo "keep-setup: armed. A reboot with no run in progress will leave this"
+            echo "setup alone; starting a run or ./pytest.sh --cleanup turns that off."
+        fi
         echo ""
         echo "Setup only: helper, sudoers grant, autologin, linger and the kernel guard"
         echo "are armed and left that way.  Start the run with"

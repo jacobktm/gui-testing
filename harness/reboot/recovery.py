@@ -178,7 +178,19 @@ KEEP_SETUP={KEEP_SETUP_FLAG}
 RECHECK="${{GUI_TESTING_RECOVER_RECHECK:-0}}"
 
 if [ -e "$KEEP_SETUP" ]; then
-    echo "gui-testing-recover: $KEEP_SETUP present; leaving setup in place"
+    # Someone asked for this (see harness/reboot/helper.py: cmd_keep_setup), so do
+    # not undo it.  Say whether a run is actually using that grant, because the
+    # combination of "flag present" and "no marker" is a machine left with a
+    # passwordless root grant and nothing running.
+    HELD_FOR=""
+    for marker in /home/*/.local/share/gui-testing/{RUN_ACTIVE_NAME} /root/.local/share/gui-testing/{RUN_ACTIVE_NAME}; do
+        [ -f "$marker" ] && HELD_FOR="run marker present"
+    done
+    echo "gui-testing-recover: $KEEP_SETUP present; leaving the grant, autologin and resume units in place (${{HELD_FOR:-no run marker}})"
+    if [ -z "$HELD_FOR" ] && [ -e "$SUDOERS" ]; then
+        echo "gui-testing-recover: no run is using that grant. Clear it with:"
+        echo "  sudo $HELPER keep-setup off && sudo $HELPER recover"
+    fi
     exit 0
 fi
 

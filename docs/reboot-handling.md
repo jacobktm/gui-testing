@@ -423,8 +423,10 @@ a no-op is recorded as machine state rather than as a bare red row.
 Useful controls:
 
 ```bash
-# While debugging a run you intend to resume — leave all setup in place:
-sudo touch /var/lib/gui-testing/keep-setup
+# While debugging a run you intend to resume, or while a box is left armed
+# between runs - leave all setup in place across a reboot:
+sudo -n /usr/local/libexec/gui-testing-privileged keep-setup on
+sudo -n /usr/local/libexec/gui-testing-privileged keep-setup status
 
 # Repair immediately (unprivileged, uses the live sudoers grant):
 sudo -n /usr/local/libexec/gui-testing-privileged recover
@@ -434,6 +436,19 @@ sudo python3 -m harness.reboot recover
 # Marker age limit (minutes), read by the unit:
 sudo systemctl edit gui-testing-recover.service   # set GUI_TESTING_RECOVER_MAX_AGE_MIN
 ```
+
+`keep-setup` is a file (`/var/lib/gui-testing/keep-setup`), so it survives the
+reboot that makes it matter. `./pytest.sh --setup-only` sets it, because an armed
+box with no run in progress is exactly the state where someone reboots the machine
+by hand, and the boot-time recovery would otherwise read "no live run at this boot"
+as "that run is over" and revoke the grant, autologin and resume units. That is what
+ended a COSMIC run on 2026-12-11: a manual reboot during a graphics transition, then
+`no sudo access` on resume, with the bundle and its ledger intact. Starting a real
+run clears it again - a live run needs the recovery unit as its backstop - and
+`./pytest.sh --cleanup` clears it. When it is set and no run marker exists, the unit
+says so at boot and names the commands that undo it, since that combination is a
+passwordless root grant with nothing using it, and `... privileged status` reports it
+as `boot_recovery_hold`.
 
 ## Marking Reboot Tests
 
@@ -569,5 +584,6 @@ GUI_TESTING_RESUME_RUN=artifacts/2024-01-01_12-00-00 ./pytest.sh
   grant is still live). `cleanup-all` also nukes persistent reboot markers.
 - Last resort by hand: `sudo rm -f /etc/sudoers.d/gui-testing` and
   `rm -f ~/.config/systemd/user/gui-testing-resume.service`.
-- If the recovery unit keeps firing on a run you want to keep set up, create
-  `/var/lib/gui-testing/keep-setup`.
+- If the recovery unit keeps firing on a run you want to keep set up, hold it with
+  `sudo -n /usr/local/libexec/gui-testing-privileged keep-setup on` (the file it
+  checks is `/var/lib/gui-testing/keep-setup`).

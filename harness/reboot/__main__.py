@@ -25,6 +25,7 @@ from pathlib import Path
 
 from . import finish_reboot, helper
 from .autostart import install_resume_unit, remove_resume_unit, unit_path_for
+from .recovery import KEEP_SETUP_FLAG
 from .session import AUTOLOGIN_STATE, AutologinManager, detect_gui_user, detect_session
 
 SUDOERS_FILE = helper.SUDOERS_FILE
@@ -56,6 +57,11 @@ def _status(username: str | None) -> dict[str, object]:
         "autologin_backup": str(AUTOLOGIN_STATE) if state_exists else None,
         "resume_unit": str(unit) if unit.exists() else None,
         "passwordless_sudo": sudoers_exists,
+        # The flag that tells the boot-time recovery to leave all of the above
+        # alone.  It is what makes a hand-driven reboot of an armed box survivable,
+        # and it is also the one state a stale grant can hide behind, so `status`
+        # has to name it.
+        "boot_recovery_hold": str(KEEP_SETUP_FLAG) if KEEP_SETUP_FLAG.exists() else None,
     }
 
 

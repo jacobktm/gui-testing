@@ -48,12 +48,10 @@ class Coords:
 # Cached display geometry (populated by get_display_resolution or early init).
 _DISPLAY_GEOMETRY: dict | None = None
 
-# Source resolutions for hardcoded coordinates.
-COORD_SOURCE = {
-    "pop-22.04": (1920, 1080),   # 16:9
-    "pop-24.04": (1920, 1080),   # 16:9
-    "ubuntu-26.04": (1920, 1200), # 16:10
-}
+# NOTE: there is deliberately no per-release table of coordinate source
+# resolutions here.  The flavor answers that question - `get_coord_source()` -
+# so a release with no dedicated flavor (Pop!_OS 26.04, same COSMIC shell as
+# 24.04) is not "missing an entry"; it inherits the family flavor's answer.
 
 
 def cache_display_geometry(*, force: bool = False) -> dict | None:

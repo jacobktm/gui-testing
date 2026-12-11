@@ -14,7 +14,24 @@ from ..llm_client import get_llm_client, retry_options
 from ..screenshots import capture, crop_active_display
 
 
-__all__ = ["GuiDriver"]
+__all__ = ["GuiDriver", "scratch_dir"]
+
+
+def scratch_dir() -> str:
+    """Throwaway working directory for intermediates (annotated crops, temp shots).
+
+    Not where evidence lives: every attempt's input image, prompt and raw response
+    is written into the run bundle by the callers.  This is space a reboot may take
+    away, so it honors ``$GUI_TESTING_SCRATCH``/``$TMPDIR`` instead of naming one
+    developer's machine - a hardcoded ``/tmp/opencode/...`` existed on no test box,
+    and on a scratch disk it would have been wiped by the next reboot anyway.
+    """
+    import os
+
+    base = os.environ.get("GUI_TESTING_SCRATCH") or os.environ.get("TMPDIR") or "/tmp"
+    path = os.path.join(base, "gui-testing")
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 class GuiDriver:
@@ -48,7 +65,7 @@ class GuiDriver:
         Detects UI elements via OpenCV, annotates with IDs, asks the
         vision LLM which ID matches the target, returns normalized (x, y).
         """
-        out_dir = out_dir or "/tmp/opencode/gui"
+        out_dir = out_dir or scratch_dir()
         os.makedirs(out_dir, exist_ok=True)
         import sys
         import time as _t
@@ -119,7 +136,7 @@ class GuiDriver:
 
     def detect_power_profile_som(
         self,
-        os_id: str = "pop-24.04",
+        os_id: str | None = None,
         *,
         item_id: str | None = None,
         phase: str = "detect",
@@ -137,10 +154,13 @@ class GuiDriver:
         ``target``, when given, must be matched before detection is accepted;
         otherwise a recognized profile (even the wrong one) ends the loop.
         """
-        out_dir = out_dir or "/tmp/opencode/gui"
+        out_dir = out_dir or scratch_dir()
         os.makedirs(out_dir, exist_ok=True)
         import sys
         import time as _t
+        from ..platform import detect_platform
+
+        os_id = os_id or detect_platform().os_id
         from ..screenshots.screenshot import capture
         from ..screenshots.screenshot import crop_active_display
 
@@ -311,7 +331,7 @@ class GuiDriver:
         max_screenshot_attempts: int = 5,
         max_reprompts_same_image: int = 3,
     ) -> tuple[str, Any]:
-        out_dir = Path(out_dir) if out_dir is not None else Path("/tmp/opencode/gui")
+        out_dir = Path(out_dir) if out_dir is not None else Path(scratch_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
 
         import time as _t

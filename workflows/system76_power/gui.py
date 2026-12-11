@@ -25,11 +25,39 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
         # Flavor used by the transition hooks; set by the transition entry
         # points, defaulted so the mixin works even if a hook runs first.
         from harness.platform import detect_platform
+        import sys
 
         try:
             self._os_id = detect_platform().os_id
         except Exception:
+            # Loud on purpose: this is the one place that can end up driving a
+            # machine with another release's panel layout, and a run that does
+            # that fails in ways that look like the product's fault.
+            print(
+                "[gui] WARNING: platform detection failed; falling back to the "
+                "pop-22.04 layout. GUI clicks will be wrong if this is not Pop!_OS 22.04.",
+                file=sys.stderr,
+                flush=True,
+            )
             self._os_id = "pop-22.04"
+
+    def _resolve_os_id(self, os_id: str | None) -> str:
+        """Which flavor to act on: the caller's, else the machine we are on.
+
+        Method defaults used to name a release - ``os_id="pop-22.04"`` - so any
+        caller that omitted the argument drove a COSMIC machine with the GNOME
+        panel geometry of a different release, including its
+        ``supports_graphics_switching()`` answer.  A release with no dedicated
+        flavor (Pop!_OS 26.04, which ships the same COSMIC shell as 24.04) has
+        no way to object to that, and the failure looks like a GUI test failing.
+        """
+        if os_id:
+            return os_id
+        if self._os_id:
+            return self._os_id
+        from harness.platform import detect_platform
+
+        return detect_platform().os_id
 
     def open_power_settings(self, os_id: str | None) -> WorkflowResult:
         """Open the power settings panel using the platform flavor's click layout."""
@@ -82,8 +110,9 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
             data={"os_id": os_id},
         )
 
-    def transition_to_performance(self, os_id: str = "pop-22.04", item_id: str = "gui.power_profile_transition.to_performance") -> WorkflowResult:
+    def transition_to_performance(self, os_id: str | None = None, item_id: str = "gui.power_profile_transition.to_performance") -> WorkflowResult:
         """Ensure starting from performance profile (known starting point)."""
+        os_id = self._resolve_os_id(os_id)
         from handlers.system76_power import System76Power
         handler = System76Power(artifacts=self.artifacts)
         current = handler.get_perf_profile()
@@ -99,9 +128,10 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
         verified = (actual == "performance")
         return WorkflowResult(success=verified, item_id=item_id, summary=f"to_performance (actual: {actual})", data={"profile": actual, "verified": verified})
 
-    def transition_perf_profile(self, source: str, target: str, os_id: str = "pop-22.04", item_id: str = "gui.power_profile_transition") -> WorkflowResult:
+    def transition_perf_profile(self, source: str, target: str, os_id: str | None = None, item_id: str = "gui.power_profile_transition") -> WorkflowResult:
         """Transition from source to target power profile via GUI and verify CLI+GUI agreement."""
         import sys
+        os_id = self._resolve_os_id(os_id)
         print(f"[transition_perf_profile] {source}->{target} os_id={os_id}", file=sys.stderr, flush=True)
         from handlers.system76_power import System76Power
         res = self.set_power_profile_gui(target, os_id=os_id, item_id=item_id)
@@ -352,7 +382,8 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
             return WorkflowResult(success=False, item_id=item_id, summary=str(exc))
 
 
-    def set_graphics_mode_gui(self, mode: str, os_id: str = "pop-22.04", item_id: str = "gui.graphics_switch") -> WorkflowResult:
+    def set_graphics_mode_gui(self, mode: str, os_id: str | None = None, item_id: str = "gui.graphics_switch") -> WorkflowResult:
+        os_id = self._resolve_os_id(os_id)
         try:
             import sys
             from harness.platform import get_flavor_for_os_id
@@ -430,12 +461,12 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
 
     # --- mixin entry points (historical GUI signatures preserved) ------------
 
-    def transition_to_hybrid(self, os_id: str = "pop-22.04", item_id: str = "gui.graphics_transition.to_hybrid") -> WorkflowResult:
-        self._os_id = os_id
+    def transition_to_hybrid(self, os_id: str | None = None, item_id: str = "gui.graphics_transition.to_hybrid") -> WorkflowResult:
+        self._os_id = self._resolve_os_id(os_id)
         return self._transition_to_hybrid_core(item_id=item_id)
 
-    def transition_graphics(self, source: str, target: str, os_id: str = "pop-22.04", item_id: str = "gui.graphics_transitions") -> WorkflowResult:
-        self._os_id = os_id
+    def transition_graphics(self, source: str, target: str, os_id: str | None = None, item_id: str = "gui.graphics_transitions") -> WorkflowResult:
+        self._os_id = self._resolve_os_id(os_id)
         return self._transition_graphics_core(source, target, item_id=item_id)
 
     def detect_power_profile(
@@ -651,7 +682,7 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
 
     def detect_graphics_mode(
         self,
-        os_id: str | None = "pop-22.04",
+        os_id: str | None = None,
         item_id: str = "gui.graphics_mode_detect",
         target: str | None = None,
     ) -> WorkflowResult:
@@ -662,8 +693,7 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
         """
         from harness.platform import detect_platform, get_flavor_for_os_id
 
-        if not os_id:
-            os_id = detect_platform().os_id
+        os_id = self._resolve_os_id(os_id)
         flavor = get_flavor_for_os_id(os_id)
         if not flavor.supports_graphics_switching():
             return WorkflowResult(success=True, item_id=item_id, summary="not applicable", data={"skipped": True})

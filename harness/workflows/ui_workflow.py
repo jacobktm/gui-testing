@@ -84,9 +84,10 @@ class UIWorkflow(Workflow):
         import time
         import os
 
+        from ..gui.driver import scratch_dir
         from ..llm_client import retry_options
 
-        out_dir = Path("/tmp/opencode/gui")
+        out_dir = Path(scratch_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
 
         def dismiss():

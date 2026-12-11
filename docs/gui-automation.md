@@ -72,13 +72,23 @@ Coordinate handling and scaling:
 
 ```python
 from harness.gui import Coords
-from harness.gui.coords import adjust_coords, get_display_resolution, COORD_SOURCE
+from harness.gui.coords import adjust_coords, get_display_resolution
 ```
 
-- `Coords` - Predefined coordinates for system76-power UI elements
-- `adjust_coords(coords, src_res, dst_res)` - Scale coordinates between resolutions
-- `get_display_resolution()` - Get current display resolution
-- `COORD_SOURCE` - Source resolutions for predefined coordinates
+- `Coords` - Predefined coordinates for system76-power UI elements, normalized to
+  0-1 of the display they were measured on
+- `adjust_coords(coords, src_res, dst_res)` - Scale coordinates between resolutions.
+  Same aspect ratio needs no change; right-anchored elements (`x > 0.85`, the tray
+  and its menus) keep their pixel offset from the right edge instead of their
+  percentage, because a panel menu is anchored to the edge, not to the middle
+- `get_display_resolution()` - Get current display resolution (Wayland via
+  `cosmic-randr`, X11 via `xrandr`, then GDK, then a stated fallback)
+
+The *source* resolution of a coordinate set comes from the platform flavor,
+`flavor.get_coord_source()`. There is deliberately no per-release table of source
+resolutions: a release with no dedicated flavor (Pop!_OS 26.04, which ships the
+same COSMIC shell as 24.04) inherits the family flavor's answer, rather than
+looking unsupported because nobody added a row to a table nothing reads.
 
 ## Set-of-Mark Flow
 

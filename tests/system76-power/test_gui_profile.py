@@ -41,6 +41,7 @@ class TestSystem76PowerGUI:
         """Trigger screenshot permission dialog early (COSMIC)."""
         import os
         from pathlib import Path
+        from harness.gui.driver import scratch_dir
         from harness.screenshots.screenshot import capture, grant_screenshot_permission
 
         # Pre-grant permission via D-Bus before attempting capture.
@@ -49,7 +50,7 @@ class TestSystem76PowerGUI:
         except Exception:
             pass
 
-        out_dir = Path("/tmp/opencode/screenshot_perm")
+        out_dir = Path(scratch_dir()) / "screenshot_perm"
         out_dir.mkdir(parents=True, exist_ok=True)
         shot_path = out_dir / "permission_test.png"
         if shot_path.exists():

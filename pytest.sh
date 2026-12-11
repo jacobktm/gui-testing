@@ -470,7 +470,9 @@ from handlers.system76_power.power_state import restore_original_graphics_mode
 h = System76Power()
 if restore_original_graphics_mode(h):
     from harness.reboot.system import reboot, wait_for_boot
-    reboot(None)
+    # require_session=False: this reboot is the end of the run, autologin has
+    # been restored by now, and a run that is over has nothing to resume.
+    reboot(None, require_session=False)
     wait_for_boot(None)
 " 2>/dev/null || true
         # Restore brightness to max (tests may leave it at min).

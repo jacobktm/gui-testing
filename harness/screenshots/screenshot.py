@@ -65,6 +65,10 @@ SCREENSHOT_TOOLS = {
         "mode": "landing",
         "landing": "~/Pictures",
         "crop_scale": False,
+        # cosmic-screenshot is a Wayland client: it resolves the compositor from
+        # $WAYLAND_DISPLAY, so unlike the dotool path it needs the session
+        # variable in its environment, not just a compositor running somewhere.
+        "requires": "wayland",
     },
     "gnome-dotool": {
         "keys": [
@@ -204,6 +208,18 @@ def capture(
     tool = resolve_screenshot_tool(tool)
     config = SCREENSHOT_TOOLS[tool]
     destination.parent.mkdir(parents=True, exist_ok=True)
+
+    if config.get("requires") == "wayland":
+        # A run driven over ssh has no session environment; find the compositor
+        # before invoking a tool that cannot report its absence usefully.
+        from ..display.wayland import ensure_wayland_display
+
+        display, note = ensure_wayland_display()
+        if display is None:
+            raise ScreenshotError(f"{tool} needs a Wayland compositor: {note}")
+        import sys
+
+        print(f"[capture] {tool} on WAYLAND_DISPLAY={display} ({note})", file=sys.stderr, flush=True)
 
     mode = config.get("mode")
     source = None

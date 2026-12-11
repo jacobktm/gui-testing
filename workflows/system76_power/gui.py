@@ -70,8 +70,19 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
             os_id = detect_platform().os_id
         flavor = get_flavor_for_os_id(os_id)
         src = flavor.get_coord_source()
-        dst = get_display_resolution()
         click_delay = flavor.get_click_delay()
+        try:
+            dst = get_display_resolution()
+        except Exception as exc:
+            # Without the panel size there is no honest click to make: the
+            # coordinate layout was measured on a display of a known size, and
+            # scaling it to an assumed one produces misses that read as product
+            # defects.  Fail the item with the reason instead.
+            return WorkflowResult(
+                success=False,
+                item_id="gui.open_power_settings",
+                summary=f"display geometry unknown: {exc}",
+            )
         try:
             print(
                 f"[open_power_settings] os_id={os_id} flavor={flavor.name} src={src} dst={dst}",

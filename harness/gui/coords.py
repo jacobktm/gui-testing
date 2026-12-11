@@ -48,6 +48,15 @@ class Coords:
 # Cached display geometry (populated by get_display_resolution or early init).
 _DISPLAY_GEOMETRY: dict | None = None
 
+# How the last geometry was obtained ("gdk", "cosmic-randr", "xrandr"), for the
+# run metadata: an evidence bundle that does not say what geometry its clicks
+# were computed for cannot be reviewed.
+LAST_GEOMETRY_SOURCE: str | None = None
+
+
+class DisplayGeometryError(RuntimeError):
+    """No display server could be reached, so the panel size is unknown."""
+
 # NOTE: there is deliberately no per-release table of coordinate source
 # resolutions here.  The flavor answers that question - `get_coord_source()` -
 # so a release with no dedicated flavor (Pop!_OS 26.04, same COSMIC shell as
@@ -83,8 +92,28 @@ def cache_display_geometry(*, force: bool = False) -> dict | None:
 
 
 def get_display_resolution() -> tuple[int, int]:
-    """Return (width, height) of the primary display."""
-    global _DISPLAY_GEOMETRY
+    """Return (width, height) of the primary display.
+
+    Raises `DisplayGeometryError` when no display server could be reached.  The
+    previous behaviour was ``return (1920, 1080)``, and that is the worst possible
+    answer: the caller then scales a click layout for a panel it never measured.
+    Measured on the Pop!_OS 24.04/COSMIC box on 2026-12-11, launched over ssh with
+    no ``WAYLAND_DISPLAY`` in the environment: the fallback reported 1920x1080 for
+    a 3840x2400 (16:10) eDP panel, so the right-anchored tray coordinates were
+    off by half the panel width and the GUI checks failed on a healthy desktop.
+    """
+    global _DISPLAY_GEOMETRY, LAST_GEOMETRY_SOURCE
+    # A Wayland session has to be located before anything asks the display
+    # server: GDK, cosmic-randr and cosmic-screenshot all resolve the
+    # compositor from $WAYLAND_DISPLAY, and a run started from ssh has no
+    # session environment.  This only sets an environment variable when it finds
+    # a socket, so on X11 it changes nothing.
+    try:
+        from ..display.wayland import ensure_wayland_display
+
+        ensure_wayland_display()
+    except Exception:
+        pass
     # Use cached geometry if available.
     if _DISPLAY_GEOMETRY is not None:
         w = _DISPLAY_GEOMETRY.get("width", 0)
@@ -94,6 +123,7 @@ def get_display_resolution() -> tuple[int, int]:
     # Try to populate cache.
     geom = cache_display_geometry()
     if geom is not None:
+        LAST_GEOMETRY_SOURCE = "gdk"
         return (geom["width"], geom["height"])
     # Try cosmic-randr.
     try:
@@ -137,6 +167,7 @@ def get_display_resolution() -> tuple[int, int]:
             primary_mode = current_mode
             primary_found = True
         if primary_mode is not None:
+            LAST_GEOMETRY_SOURCE = "cosmic-randr"
             return primary_mode
     except Exception:
         pass
@@ -155,12 +186,13 @@ def get_display_resolution() -> tuple[int, int]:
                         w, h = res.split("x")
                         w, h = int(w), int(h)
                         if w > 0 and h > 0:
+                            LAST_GEOMETRY_SOURCE = "xrandr"
                             return (w, h)
     except Exception:
         pass
     # Try GTK/GDK monitors.
     try:
-        from .display import get_monitors
+        from ..display import get_monitors
         monitors = get_monitors()
         if monitors:
             primary = None
@@ -171,11 +203,23 @@ def get_display_resolution() -> tuple[int, int]:
             if primary is None:
                 primary = monitors[0]
             if primary.get("width", 0) > 0 and primary.get("height", 0) > 0:
+                LAST_GEOMETRY_SOURCE = "gdk-monitors"
                 return (primary["width"], primary["height"])
     except Exception:
         pass
-    # Fallback: assume 1920x1080.
-    return (1920, 1080)
+    # Fallback: no display server answered.  Do not invent a resolution.
+    try:
+        from ..display.wayland import ensure_wayland_display
+
+        _, note = ensure_wayland_display()
+    except Exception as exc:  # pragma: no cover - diagnostic path only
+        note = f"wayland probe unavailable: {exc}"
+    raise DisplayGeometryError(
+        "could not determine the display geometry: cosmic-randr, xrandr and GDK "
+        f"all failed (wayland: {note}). A run driven over ssh has no session "
+        "environment; without a display server the harness cannot know the panel "
+        "size, and clicking anyway produces failures that look like the desktop's."
+    )
 
 def adjust_coords(
     coords: tuple[float, float],

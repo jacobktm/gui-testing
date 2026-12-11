@@ -90,6 +90,7 @@ def _ensure_run(config) -> RunArtifacts:
                     "WAYLAND_DISPLAY": os.environ.get("WAYLAND_DISPLAY"),
                     "DISPLAY": os.environ.get("DISPLAY"),
                 },
+                "display": _display_metadata(),
             },
         )
     config._gui_run = run
@@ -97,6 +98,43 @@ def _ensure_run(config) -> RunArtifacts:
     # later boot can skip it.
     config._gui_resume_dir = run.run_dir
     return run
+
+
+def _display_metadata() -> dict:
+    """What the display layer believes, recorded once per run.
+
+    Every GUI coordinate in a run is scaled from the flavor's coordinate source
+    to the panel size, so a bundle that does not say which panel size was used
+    cannot be reviewed: a "GUI test failed" verdict means something different if
+    the harness thought a 3840x2400 panel was 1920x1080.  This also warms the
+    geometry cache from the launching environment, before any test needs it.
+    """
+    info: dict = {}
+    try:
+        from harness.display.wayland import candidate_sockets, ensure_wayland_display
+
+        display, note = ensure_wayland_display()
+        info["wayland_display"] = display
+        info["wayland_note"] = note
+        info["wayland_sockets"] = candidate_sockets()
+    except Exception as exc:
+        info["wayland_error"] = str(exc)
+    try:
+        from harness.gui import coords as _coords
+
+        width, height = _coords.get_display_resolution()
+        info["resolution"] = [width, height]
+        info["geometry_source"] = _coords.LAST_GEOMETRY_SOURCE
+    except Exception as exc:
+        info["resolution_error"] = str(exc)
+    try:
+        from harness.platform import detect_platform, get_flavor_for_os_id
+
+        info["os_id"] = detect_platform().os_id
+        info["coord_source"] = list(get_flavor_for_os_id(info["os_id"]).get_coord_source())
+    except Exception as exc:
+        info["flavor_error"] = str(exc)
+    return info
 
 
 def _report_reason(report) -> str:

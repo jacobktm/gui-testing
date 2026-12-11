@@ -1,0 +1,106 @@
+"""Find the Wayland compositor this machine is actually running.
+
+Everything that asks the display server a question - `cosmic-randr` for the
+panel geometry, `cosmic-screenshot` for a frame, GDK for the monitor under a
+window - resolves the compositor from ``$WAYLAND_DISPLAY``.  A run started from
+ssh has no session environment, so that variable is simply unset even though a
+compositor is running, and the tools fail.  The conventional name is also not
+guaranteed: on the Pop!_OS 24.04/COSMIC test machine of 2026-12-11 the socket in
+``/run/user/1000`` is ``wayland-1``, so a caller that hardcoded ``wayland-0``
+failed too (``WaylandConnection(NoCompositor)``).
+
+The consequence is not a clean error.  `get_display_resolution()` had a final
+``return (1920, 1080)``, so a harness that could not reach the compositor went
+on computing click coordinates for a panel it had never measured - on that
+machine, 1920x1080 against a real 3840x2400 (16:10) eDP panel - and reported the
+misses as GUI test failures on a healthy desktop.  Locating the socket is what
+makes an ssh-driven run on a Wayland machine meaningful at all.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+
+_WAYLAND_NAME = re.compile(r"^wayland-[0-9]+$")
+
+_resolved: str | None = None
+_resolved_note = ""
+
+
+def runtime_dir() -> str:
+    """The user's runtime directory, where the compositor sockets live."""
+    rd = os.environ.get("XDG_RUNTIME_DIR")
+    if rd and os.path.isdir(rd):
+        return rd
+    inferred = f"/run/user/{os.getuid()}"
+    return inferred if os.path.isdir(inferred) else ""
+
+
+def candidate_sockets() -> list[str]:
+    """Display names in the runtime directory whose socket file exists.
+
+    ``wayland-1.lock`` is a lock file, not a display, and naming it produces the
+    same NoCompositor error as naming nothing, so only exact
+    ``wayland-<n>`` socket entries are offered.
+    """
+    rd = runtime_dir()
+    if not rd:
+        return []
+    found: list[str] = []
+    try:
+        for name in sorted(os.listdir(rd)):
+            if not _WAYLAND_NAME.match(name):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(os.path.join(rd, name)).st_mode):
+                    found.append(name)
+            except OSError:
+                continue
+    except OSError:
+        return []
+    # A compositor normally takes wayland-0; if it did not, the lowest free name
+    # is still the most likely primary session.
+    found.sort(key=lambda n: int(n.split("-")[1]))
+    return found
+
+
+def ensure_wayland_display(*, force: bool = False) -> tuple[str | None, str]:
+    """Point ``WAYLAND_DISPLAY`` at a compositor that is really running.
+
+    Returns ``(display, note)``.  ``display`` is None when there is no Wayland
+    socket to find - a headless ssh session, or an X11-only machine - which is
+    information the caller should record rather than paper over.  The chosen name
+    is written into ``os.environ`` so subprocesses launched later inherit it.
+    """
+    global _resolved, _resolved_note
+    if _resolved is not None and not force:
+        return _resolved, _resolved_note
+
+    current = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    rd = runtime_dir()
+    if current and rd and os.path.exists(os.path.join(rd, current)):
+        _resolved, _resolved_note = current, "inherited from the environment"
+        return _resolved, _resolved_note
+
+    candidates = candidate_sockets()
+    if not candidates:
+        _resolved, _resolved_note = None, f"no wayland-N socket in {rd or 'a usable XDG_RUNTIME_DIR'}"
+        return _resolved, _resolved_note
+
+    chosen = candidates[0]
+    os.environ["WAYLAND_DISPLAY"] = chosen
+    if rd and not os.environ.get("XDG_RUNTIME_DIR"):
+        os.environ["XDG_RUNTIME_DIR"] = rd
+    _resolved_note = (
+        f"was {current!r}, found {chosen} in {rd}"
+        + (f" (candidates: {', '.join(candidates)})" if len(candidates) > 1 else "")
+    )
+    _resolved = chosen
+    return _resolved, _resolved_note
+
+
+def wayland_display(*, force: bool = False) -> str | None:
+    """The display name to use, or None.  Sets the environment as a side effect."""
+    return ensure_wayland_display(force=force)[0]

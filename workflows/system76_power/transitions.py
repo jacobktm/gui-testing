@@ -68,7 +68,14 @@ class ProfileTransitionWorkflow(Workflow):
             from harness.platform import detect_platform
 
             os_id = detect_platform().os_id
-        clicks = self._get_open_clicks(os_id)
+        try:
+            clicks = self._get_open_clicks(os_id)
+        except Exception as exc:
+            return WorkflowResult(
+                success=False,
+                item_id=item_id,
+                summary=f"display geometry unknown: {exc}",
+            )
         flavor = get_flavor_for_os_id(os_id)
         expected = flavor.get_profile_expected()
         prompt = flavor.get_profile_prompt()

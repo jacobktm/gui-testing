@@ -1,12 +1,35 @@
-# `system76-power graphics power off` does not turn the GPU off
+# `system76-power graphics power off` reports success and does not always do it
 
 `TESTING.md` has the item "discrete GPU power off/on". On the test laptop - a
-switchable System76 machine running Pop!_OS 22.04 with `nvidia-open` - the
-command reports success and does nothing. This page is the evidence gathered so
-far, and the recipe for collecting more of it, because the harness is not what
-is wrong here.
+switchable System76 machine running Pop!_OS 22.04 with `nvidia-open` 595.104.02 -
+the command works when nothing is using the GPU, and does nothing when something
+is, and it says "changed to off" either way. That second case is the defect.
 
-## What the command says, and what the machine does
+## It works when the device is idle
+
+From the run of 2026-12-11, item `cli.graphics_power`, one second apart from the
+harness's own pre-check, with the display session stopped first (the harness
+stops it because unbinding the driver under a live session oopses the machine):
+
+```console
+$ system76-power graphics power
+on (discrete)                       # 19:52:24Z, before the change
+$ system76-power graphics power off
+                                    # 19:52:26Z, exit status 0
+$ system76-power graphics power
+off (discrete)                      # 19:52:36Z
+$ system76-power graphics power on
+                                    # 19:52:39Z, exit status 0
+$ system76-power graphics power
+on (discrete)                       # 19:52:49Z
+```
+
+So the toggle itself is real, and the checklist item passes.
+
+## It does nothing when a session holds the GPU - and still says it worked
+
+From an earlier run the same day, with the desktop session up on the dGPU in
+hybrid mode, the same command leaves the state exactly where it was:
 
 ```console
 $ system76-power graphics power off
@@ -15,27 +38,27 @@ $ system76-power graphics power
 on (discrete)
 ```
 
-That reply is not a delay artifact: measured inside a test, the query after the
-`off` returns in 2.5-9 ms, and the same answer comes back after a reboot with
-the setting persisted (test of 2026-12-11, item `cli.graphics_power`, verify
-records at 16:03:15, 16:06:34 and 16:12:50 - three separate boots).
-
-Meanwhile the device is *not* off in the sense anyone would mean it. Read on
-the same machine, minutes ago, with the daemon active:
+That is not a delay artifact: the query after the `off` answers in 2.5-9 ms, and
+the same answer comes back after a reboot with the setting persisted (run
+`20261210T213215Z-f2458f`, item `cli.graphics_power`, verify records at 16:03:15,
+16:06:34 and 16:12:50 - three separate boots). Meanwhile the device was never
+off in the sense anyone would mean it. Read on the same machine with the daemon
+active:
 
 ```console
 $ readlink /sys/bus/pci/devices/0000:01:00.0/driver
 ../../../../bus/pci/drivers/nvidia        # still bound to the driver
 $ cat /sys/bus/pci/devices/0000:01:00.0/power_state
 D3cold
-$ cat /proc/sys/kernel/tainted
-12288
 ```
 
 `D3cold` is runtime power management doing its own thing; it is not what
 `graphics power off` is supposed to produce, and it is why the report cannot be
-answered by pointing at it. There is no `/var/lib/system76-power/` on this
-system, so where the "off" is meant to be kept is itself part of the question.
+answered by pointing at it.
+
+The defect is therefore the unconditional success message. The CLI prints
+"Graphics power changed to off" in both cases; in one of them nothing changed,
+and the caller has no way to know except by asking again.
 
 ## Two things the command has to do, and which one is missing
 
@@ -104,8 +127,10 @@ Two cautions before this is over-read. It is one observation, from a run that
 was mid-item, and the kernel that crashed was `6.12.0-100-generic #100-Ubuntu`
 while the machine now boots `7.2.15-76070215-generic` - so confirm which kernel a
 reproduction is on. What is worth reporting unchanged: the only crash in this
-work happened at the moment the GPU-power-off path ran, on a machine where that
-path does not produce its userspace effect either.
+work happened at the moment the GPU-power-off path ran *with the display session
+still holding the device* - the same condition in which the command reports
+success and changes nothing. The full run of 2026-12-11, which stops the session
+before the toggle, took the same toggle with no oops and no crash.
 
 ## How the harness behaves around this
 
@@ -138,3 +163,17 @@ The `off` attempt preserves `diagnose/discrete-gpu-state.json` - driver binding,
 `power_state`, the driver's device lists, whether a display is driven, and
 whether the session came back - plus the CLI output and the post-reboot profile.
 That file is the thing to attach to an upstream report.
+
+One consequence of the toggle that the harness has to live with, and that is worth
+passing to anyone testing this by hand: after `off` and `on` with the display
+session stopped, starting the display manager again does **not** bring a session
+back. The run recorded it:
+
+```json
+{"display_manager_started": true, "graphical_session_up": false, "waited_seconds": 200}
+```
+
+The session returned only after a reboot - which is what the CLI's own "Reboot to
+take effect" is telling you, applied to the display rather than to the profile.
+Anyone testing this interactively should expect to reboot after a power toggle
+rather than expecting the greeter to come back.

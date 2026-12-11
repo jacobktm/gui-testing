@@ -711,8 +711,39 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
             if session:
                 break
             time.sleep(5)
+
+        # A display manager that is running but has nobody logged in is not a
+        # usable session, and after a discrete-GPU power toggle that is the
+        # normal result: the full run of 2026-12-11 started gdm again, waited the
+        # whole window, and got no session at all - it came back only after a
+        # reboot, which is exactly what "Reboot to take effect" in the CLI's own
+        # message means.  Restart the display manager once before concluding
+        # anything, because a greeter that failed to autologin once often succeeds
+        # on the next start, and a run that goes on to do GUI work needs this to be
+        # true rather than hopeful.
+        restarted = False
+        if not session:
+            try:
+                from harness.reboot.helper import priv_dm
+
+                restarted = priv_dm("restart")
+            except Exception:
+                restarted = False
+            retry = time.monotonic() + _SESSION_WAIT_SEC // 2
+            while time.monotonic() < retry:
+                try:
+                    from harness.reboot.session import graphical_session_up
+
+                    session = graphical_session_up(user)
+                except Exception:
+                    session = False
+                if session:
+                    break
+                time.sleep(5)
         print(
-            f"[restore_display] dm start={started} graphical session for {user}={session}",
+            f"[restore_display] dm start={started} restart={restarted} "
+            f"graphical session for {user}={session}"
+            + ("" if session else "  (needs a reboot; see docs/graphics-power-off.md)"),
             flush=True,
         )
         if self.artifacts is not None and item_id:
@@ -721,12 +752,16 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                     item_id, "restore",
                     {
                         "display_manager_started": started,
+                        "display_manager_restarted": restarted,
                         "graphical_session_up": session,
+                        "needs_reboot": not session,
                         "user": user,
-                        "waited_seconds": _DISPLAY_SETTLE_SEC + _SESSION_WAIT_SEC,
+                        "waited_seconds": _DISPLAY_SETTLE_SEC + _SESSION_WAIT_SEC * 1.5,
                         "note": (
                             "a greeter counts as a running display manager but has "
-                            "no session to drive, so later GUI tests need this to be true"
+                            "no session to drive, so later GUI tests need this to be "
+                            "true; after a discrete-GPU power toggle the session "
+                            "returns on the next reboot, not on dm start"
                         ),
                     },
                     step="display_session",

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import os
 import pwd
 import subprocess
@@ -261,6 +262,34 @@ def finish_reboot(*, username: str | None = None, revoke_sudoers: bool = True) -
                 pass
     except Exception:
         pass
+
+    # The run armed three things: autologin, the kernel guard (panic on Oops) and
+    # linger.  Only pytest.sh's exit trap undid the last two, and that trap does
+    # not run when a run finishes on a resumed boot: the session finish reboots
+    # the machine before the shell gets the chance.  The full run of 2026-12-11
+    # ended that way and left linger on for the test user; the kernel guard went
+    # back only because the run's final reboot reset the sysctls, which is not
+    # something to rely on for a run that ends without rebooting.  Undo all three
+    # here, through the same privileged grants, and only for users the harness
+    # itself recorded - turning off a linger flag that predates the run would be
+    # the harness changing a machine it was only borrowing.
+    try:
+        from .helper import LINGER_STATE, priv_kernel_guard, priv_linger, priv_read
+
+        if not priv_kernel_guard("off"):
+            print("[finish_reboot] kernel guard: could not confirm disarmed", file=sys.stderr, flush=True)
+        armed: list[str] = []
+        state_text = priv_read(LINGER_STATE)
+        if state_text:
+            try:
+                armed = sorted(json.loads(state_text))
+            except ValueError:
+                armed = []
+        for user in armed:
+            if priv_linger("off", user):
+                print(f"[finish_reboot] linger disarmed for {user}", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[finish_reboot] safety net disarm failed: {e}", file=sys.stderr, flush=True)
 
     # Also try to clean up sudoers (best-effort).  Removal goes through the
     # helper; the grant is never rewritten, only revoked.  Callers that still

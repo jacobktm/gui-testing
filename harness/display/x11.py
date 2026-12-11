@@ -78,18 +78,27 @@ def ensure_x_display(*, force: bool = False) -> tuple[str | None, str]:
         _resolved, _resolved_note = current, "inherited from the environment"
         return _resolved, _resolved_note
 
-    chosen = sockets[0]
-    os.environ["DISPLAY"] = chosen
     authority = ""
     for path in _authority_candidates():
         if os.path.exists(path):
             authority = path
             break
-    if authority:
-        os.environ["XAUTHORITY"] = authority
+    if not authority:
+        # A socket is not a session.  On a Wayland machine there is an X socket
+        # too - Xwayland's - and claiming it would send a display query to the
+        # compositor's X server instead of reporting that this box has no X
+        # session.  Without an authority file there is no way to connect anyway.
+        _resolved, _resolved_note = None, (
+            f"X socket(s) {', '.join(sockets)} present but no authority file; "
+            "not claiming a display (this may be Xwayland on a Wayland session)"
+        )
+        return _resolved, _resolved_note
+
+    chosen = sockets[0]
+    os.environ["DISPLAY"] = chosen
+    os.environ["XAUTHORITY"] = authority
     _resolved, _resolved_note = chosen, (
-        f"was {current!r}, found {', '.join(sockets)} in /tmp/.X11-unix"
-        + (f", authority {authority}" if authority else ", no authority file found")
+        f"was {current!r}, found {', '.join(sockets)} in /tmp/.X11-unix, authority {authority}"
     )
     _resolved = chosen
     return _resolved, _resolved_note

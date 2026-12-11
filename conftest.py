@@ -370,6 +370,27 @@ def pytest_collection_finish(session):
 
 def pytest_sessionfinish(session, exitstatus):
     config = session.config
+    # A reboot the run asked for also stops this process, and systemd gives the
+    # unit long enough to reach this function - so "the session finished" does not
+    # mean "the run ended".  Tearing the setup down here (autologin, the grant,
+    # the resume unit) disarms the boot that is supposed to carry the run on,
+    # which is how the run of 2026-12-11 killed itself at its first reboot.  Idle
+    # and brightness settings are per-user desktop state and harmless to restore
+    # either way, so they are left to the resumed run too: if a reboot is
+    # pending, there is nothing to finish.
+    try:
+        from harness.reboot.system import reboot_requested_this_boot
+
+        run = getattr(config, "_gui_run", None)
+        if reboot_requested_this_boot(getattr(run, "run_dir", None)):
+            print(
+                "CLEANUP: reboot in flight; not finalizing the run and leaving "
+                "autologin, the grant and the resume unit armed",
+                flush=True,
+            )
+            return
+    except Exception:
+        pass
     _finalize_run(config)
     # Restore idle/lock settings
     try:

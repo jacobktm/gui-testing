@@ -441,6 +441,18 @@ SUDOERS
     # Cleanup function: restore autologin + remove the sudoers rule.
     cleanup() {
         echo ""
+        # A reboot the run asked for also stops this script, and the trap used to
+        # dismantle the very things the next boot needs to carry on: autologin,
+        # and the resume unit itself.  Observed 2026-12-11, two seconds after the
+        # run's own "systemctl reboot": "autologin restored: True; resume unit
+        # removed: True", after which nothing could resume the run.  So while a
+        # reboot this boot requested is still in flight, leave everything armed:
+        # the resumed run restores it at its end, and the boot-time recovery unit
+        # is the backstop if that end never arrives.
+        if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot.system import reboot_requested_this_boot; sys.exit(0 if reboot_requested_this_boot() else 1)' "$SCRIPT_DIR"; then
+            echo "Reboot in flight: leaving autologin, linger, the kernel guard, the grant and the resume unit armed."
+            return 0
+        fi
         echo "Cleaning up reboot test setup..."
         # Undo the safety net first: both grants need the sudoers rule that the
         # next two commands remove.

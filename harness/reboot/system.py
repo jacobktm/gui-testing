@@ -272,6 +272,35 @@ def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_sessi
     return False
 
 
+def reboot_requested_this_boot(run_dir: Path | None = None) -> bool:
+    """Whether this boot asked for a reboot that has not happened yet.
+
+    :file:`pytest.sh` has to know this before it tears down its own setup.  When
+    a run asks for a reboot, systemd stops the script that asked for it, its EXIT
+    trap runs, and the trap dismantles exactly what the next boot needs to carry
+    on - autologin and the resume unit: the first reboot of the run of
+    2026-12-11 printed "autologin restored: True; resume unit removed: True"
+    while the machine was going down, so nothing could come back.
+
+    A marker naming the *current* boot means the reboot is still pending: the
+    markers are deleted once a new boot has been confirmed, which is what makes
+    this distinguishable from a reboot that already happened.
+    """
+    current = _current_boot_id()
+    if not current:
+        return False
+    paths = [EPHEMERAL_MARKER, _boot_id_state_path()]
+    if run_dir is not None:
+        paths.append(Path(run_dir) / "reboot-marker")
+    for path in paths:
+        try:
+            if path.read_text(encoding="utf-8").strip() == current:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def wait_for_boot(run_dir: Path | None = None, timeout: float = 600.0) -> bool:
     """Wait for the system to come back *from a different boot*.
 

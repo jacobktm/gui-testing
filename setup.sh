@@ -213,19 +213,44 @@ is_populated() {
     [[ -n "$value" ]]
 }
 
+# One setup answer, read safely whether or not anyone is sitting at a terminal.
+#
+# This script is also driven over ssh while a machine is being prepared, and a
+# keystroke feed aimed at a sudo prompt is indistinguishable from an answer:
+# driving it that way on 2026-12-11 wrote the test machine's password into
+# config.json as the LLM host, port and model, and the damage only surfaced
+# hours later as vision failures.  So with no terminal attached, values come
+# from the environment (named per setting below) or from what config.json
+# already holds - never from the pipe.  Anything still missing is reported and
+# config.json is left unwritten instead of being filled with blanks.
+NEEDS_CONFIG=false
+prompt_value() {
+    local target="$1" label="$2" env_name="$3" current="$4" default="$5" optional="$6" value=""
+    if [ -t 0 ]; then
+        read -p "Enter ${label} [${current:-${default:-none}}]: " value
+        value="${value:-${current:-$default}}"
+    else
+        value="${!env_name:-${current:-$default}}"
+        [ -n "$value" ] && echo "-> ${label}: ${value} (non-interactive)" >&2
+    fi
+    if [ -z "$value" ] && [ "$optional" != "optional" ]; then
+        echo "-> NOT CONFIGURED: ${label}; set \$${env_name} or run ./setup.sh at a terminal." >&2
+        NEEDS_CONFIG=true
+    fi
+    printf -v "$target" '%s' "$value"
+}
+
 echo "=== LLM Provider Configuration Check ==="
 cur_provider=$(echo "$CONFIG_JSON" | jq -r '.llm.provider // empty')
 
 if [ "$UPDATE_MODE" == true ]; then
-    read -p "Enter LLM Provider (ollama/strata) [${cur_provider:-ollama}]: " llm_provider
-    llm_provider="${llm_provider:-${cur_provider:-ollama}}"
+    prompt_value llm_provider "LLM Provider (ollama/strata)" GUI_TESTING_LLM_PROVIDER "$cur_provider" ollama
 else
     if is_populated ".llm.provider"; then
         llm_provider="$cur_provider"
         echo "-> LLM provider already populated: $llm_provider"
     else
-        read -p "Enter LLM Provider (ollama/strata) [default: ollama]: " llm_provider
-        llm_provider="${llm_provider:-ollama}"
+        prompt_value llm_provider "LLM Provider (ollama/strata)" GUI_TESTING_LLM_PROVIDER "$cur_provider" ollama
     fi
 fi
 
@@ -246,15 +271,13 @@ DEFAULT_LLM_TIMEOUT=300
 cur_timeout=$(echo "$CONFIG_JSON" | jq -r '.llm.timeout // empty')
 
 if [ "$UPDATE_MODE" == true ]; then
-    read -p "Enter per-request LLM reply budget in seconds [${cur_timeout:-$DEFAULT_LLM_TIMEOUT}]: " llm_timeout
-    llm_timeout="${llm_timeout:-${cur_timeout:-$DEFAULT_LLM_TIMEOUT}}"
+    prompt_value llm_timeout "per-request LLM reply budget in seconds" GUI_TESTING_LLM_TIMEOUT "$cur_timeout" "$DEFAULT_LLM_TIMEOUT"
 else
     if is_populated ".llm.timeout"; then
         llm_timeout="$cur_timeout"
         echo "-> LLM reply budget already populated: ${llm_timeout}s"
     else
-        read -p "Enter per-request LLM reply budget in seconds [default: ${DEFAULT_LLM_TIMEOUT}]: " llm_timeout
-        llm_timeout="${llm_timeout:-$DEFAULT_LLM_TIMEOUT}"
+        prompt_value llm_timeout "per-request LLM reply budget in seconds" GUI_TESTING_LLM_TIMEOUT "$cur_timeout" "$DEFAULT_LLM_TIMEOUT"
     fi
 fi
 
@@ -280,35 +303,29 @@ if [ "$llm_provider" == "ollama" ]; then
     cur_model=$(echo "$CONFIG_JSON" | jq -r '.llm.ollama.model // empty')
 
     if [ "$UPDATE_MODE" == true ]; then
-        read -p "Enter Remote Ollama IP [${cur_ip:-none}]: " ollama_ip
-        ollama_ip="${ollama_ip:-$cur_ip}"
-
-        read -p "Enter Remote Ollama Port [${cur_port:-11434}]: " ollama_port
-        ollama_port="${ollama_port:-${cur_port:-11434}}"
-
-        read -p "Enter Ollama Model Name [${cur_model:-none}]: " ollama_model
-        ollama_model="${ollama_model:-$cur_model}"
+        prompt_value ollama_ip "Remote Ollama IP" GUI_TESTING_OLLAMA_IP "$cur_ip" ""
+        prompt_value ollama_port "Remote Ollama Port" GUI_TESTING_OLLAMA_PORT "$cur_port" 11434
+        prompt_value ollama_model "Ollama Model Name" GUI_TESTING_OLLAMA_MODEL "$cur_model" ""
     else
         if is_populated ".llm.ollama.REMOTE_OLLAMA_IP"; then
             ollama_ip="$cur_ip"
             echo "-> Ollama IP already populated: $ollama_ip"
         else
-            read -p "Enter Remote Ollama IP: " ollama_ip
+            prompt_value ollama_ip "Remote Ollama IP" GUI_TESTING_OLLAMA_IP "$cur_ip" ""
         fi
 
         if is_populated ".llm.ollama.REMOTE_OLLAMA_PORT"; then
             ollama_port="$cur_port"
             echo "-> Ollama Port already populated: $ollama_port"
         else
-            read -p "Enter Remote Ollama Port [default: 11434]: " ollama_port
-            ollama_port="${ollama_port:-11434}"
+            prompt_value ollama_port "Remote Ollama Port" GUI_TESTING_OLLAMA_PORT "$cur_port" 11434
         fi
 
         if is_populated ".llm.ollama.model"; then
             ollama_model="$cur_model"
             echo "-> Ollama Model already populated: $ollama_model"
         else
-            read -p "Enter Ollama Model Name: " ollama_model
+            prompt_value ollama_model "Ollama Model Name" GUI_TESTING_OLLAMA_MODEL "$cur_model" ""
         fi
     fi
 else
@@ -318,45 +335,37 @@ else
     cur_key=$(echo "$CONFIG_JSON" | jq -r '.llm.strata.api_key // empty')
 
     if [ "$UPDATE_MODE" == true ]; then
-        read -p "Enter Strata Server Host [${cur_host:-none}]: " strata_host
-        strata_host="${strata_host:-$cur_host}"
-
-        read -p "Enter Strata Server Port [${cur_port:-8080}]: " strata_port
-        strata_port="${strata_port:-${cur_port:-8080}}"
-
-        read -p "Enter Strata Model Name [${cur_model:-none}]: " strata_model
-        strata_model="${strata_model:-$cur_model}"
-
-        read -p "Enter Strata API Key [${cur_key:-none}]: " strata_api_key
-        strata_api_key="${strata_api_key:-$cur_key}"
+        prompt_value strata_host "Strata Server Host" GUI_TESTING_STRATA_HOST "$cur_host" ""
+        prompt_value strata_port "Strata Server Port" GUI_TESTING_STRATA_PORT "$cur_port" 8080
+        prompt_value strata_model "Strata Model Name" GUI_TESTING_STRATA_MODEL "$cur_model" ""
+        prompt_value strata_api_key "Strata API Key" GUI_TESTING_STRATA_API_KEY "$cur_key" "" optional
     else
         if is_populated ".llm.strata.host"; then
             strata_host="$cur_host"
             echo "-> Strata host already populated: $strata_host"
         else
-            read -p "Enter Strata Server Host: " strata_host
+            prompt_value strata_host "Strata Server Host" GUI_TESTING_STRATA_HOST "$cur_host" ""
         fi
 
         if is_populated ".llm.strata.port"; then
             strata_port="$cur_port"
             echo "-> Strata port already populated: $strata_port"
         else
-            read -p "Enter Strata Server Port [default: 8080]: " strata_port
-            strata_port="${strata_port:-8080}"
+            prompt_value strata_port "Strata Server Port" GUI_TESTING_STRATA_PORT "$cur_port" 8080
         fi
 
         if is_populated ".llm.strata.model"; then
             strata_model="$cur_model"
             echo "-> Strata model already populated: $strata_model"
         else
-            read -p "Enter Strata Model Name: " strata_model
+            prompt_value strata_model "Strata Model Name" GUI_TESTING_STRATA_MODEL "$cur_model" ""
         fi
 
         if is_populated ".llm.strata.api_key"; then
             strata_api_key="$cur_key"
             echo "-> Strata API key already populated"
         else
-            read -p "Enter Strata API Key [optional, blank for none]: " strata_api_key
+            prompt_value strata_api_key "Strata API Key" GUI_TESTING_STRATA_API_KEY "$cur_key" "" optional
         fi
     fi
 fi
@@ -430,6 +439,18 @@ else
       '$existing * $managed')
 fi
 
+# A config.json missing its endpoint is worse than no config.json at all: an
+# empty host parses fine and only announces itself as vision failures partway
+# through a run, hours and dozens of reboots after setup.
+if [ "$NEEDS_CONFIG" == true ]; then
+    echo "-----------------------------------" >&2
+    echo "LLM endpoint incomplete; $CONFIG_JSON_FILE NOT written." >&2
+    echo "Run ./setup.sh at a terminal, or export the variables named above" >&2
+    echo "(GUI_TESTING_LLM_PROVIDER, GUI_TESTING_STRATA_HOST/_PORT/_MODEL," >&2
+    echo " GUI_TESTING_OLLAMA_IP/_PORT/_MODEL) and run it again." >&2
+    exit 1
+fi
+
 echo "-> Saving screenshot tool ($SCREENSHOT_TOOL) to configuration..."
 
 echo "$CONFIG_JSON" | jq '.' > "$CONFIG_JSON_FILE"
@@ -441,7 +462,14 @@ if [ "$NEEDS_RELOGIN" == true ]; then
     echo ""
     echo "Added '$USER' to the 'input' group so dotool can access /dev/uinput."
     echo "This only takes effect after a fresh login session."
-    read -r -p "Reboot now to apply? [y/N] " reboot_ans
+    if [ -t 0 ]; then
+        read -r -p "Reboot now to apply? [y/N] " reboot_ans
+    else
+        # Driven over ssh: whatever is on stdin belongs to whatever prompt is
+        # live, so never read an answer that was not typed.
+        echo "Reboot now to apply? [y/N] (no terminal attached, taking the default: n)"
+        reboot_ans="n"
+    fi
     if [[ "${reboot_ans,,}" == "y" || "${reboot_ans,,}" == "yes" ]]; then
         echo "Rebooting..."
         sudo reboot

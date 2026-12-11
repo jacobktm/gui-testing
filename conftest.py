@@ -98,6 +98,27 @@ def _ensure_run(config) -> RunArtifacts:
     return run
 
 
+def _report_reason(report) -> str:
+    """The assertion or skip message behind a report entry, flattened and capped.
+
+    ``report.longrepr`` is several shapes depending on how the test ended: for a
+    failure, an ``ExceptionRepr`` whose ``reprcrash.message`` is the assertion
+    line; for a bare ``pytest.skip("...")``, a ``(path, lineno, reason)`` tuple;
+    for a skip marker, a string.  The report wants one readable line either way,
+    and the full traceback stays in the run's captured output.
+    """
+    longrepr = getattr(report, "longrepr", None)
+    if longrepr is None:
+        return ""
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        text = str(longrepr[2])
+    else:
+        crash = getattr(longrepr, "reprcrash", None)
+        text = str(crash.message) if crash is not None else str(longrepr)
+    text = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    return text[:800]
+
+
 def _resolve_item_statuses(run, results: dict[str, str]) -> list[str]:
     """Set each still-unknown evidence entry from the tests that wrote it.
 
@@ -590,6 +611,21 @@ def pytest_runtest_makereport(item, call):
             previous = verdicts.get(item.nodeid)
             if previous is None or severity[recorded] >= severity[previous]:
                 verdicts[item.nodeid] = recorded
+
+    # Why, not just which.  An outcome list says a test failed; the message that
+    # says why is the difference between reading one line of the report and
+    # searching a 25-boot log.  Kept short and one per test - the full traceback
+    # is still in the run's output.
+    if report.outcome in ("failed", "skipped"):
+        run = getattr(item.config, "_gui_run", None)
+        reason = _report_reason(report)
+        if run is not None and reason:
+            key = (
+                "pytest_failure_messages"
+                if report.outcome == "failed"
+                else "pytest_skip_reasons"
+            )
+            run.manifest.metadata.setdefault(key, {})[item.nodeid] = reason
 
     # Record completed tests with their actual outcome.
     if report.when == "call" and report.outcome in ("passed", "failed") and stored_outcome is None:

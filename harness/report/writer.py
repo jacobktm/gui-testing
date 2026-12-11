@@ -98,6 +98,24 @@ class ReportWriter:
                     lines.append(f"  [NOT RUN] {nodeid}")
             else:
                 lines.append("Pytest results: not recorded (older run?)")
+
+            # The message behind each outcome: which assertion failed, and why
+            # each check was skipped.  Without this the report says only that
+            # something went wrong, and the reading turns into a log hunt.
+            failures = run.manifest.metadata.get("pytest_failure_messages") or {}
+            if failures:
+                lines.append("")
+                lines.append("Failures:")
+                for nodeid, reason in failures.items():
+                    lines.append(f"  {nodeid}")
+                    lines.append(f"    {reason}")
+            skips = run.manifest.metadata.get("pytest_skip_reasons") or {}
+            if skips:
+                lines.append("")
+                lines.append("Skipped:")
+                for nodeid, reason in skips.items():
+                    lines.append(f"  {nodeid}")
+                    lines.append(f"    {reason}")
             unresolved = run.manifest.metadata.get("pytest_unresolved_items") or []
             if unresolved:
                 lines.append("")

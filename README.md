@@ -177,6 +177,8 @@ See [docs/adding-applications.md](docs/adding-applications.md) for detailed inst
   reproduce it
 - [Configuration](docs/configuration.md) - Config options and environment variables
 - [Testing Guide](docs/testing.md) - Writing and running tests
+- [Checklist Coverage](docs/checklist-coverage.md) - Every upstream checklist item
+  and the test that proves it
 
 ## License
 

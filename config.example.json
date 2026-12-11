@@ -12,6 +12,5 @@
       "port": "8080",
       "model": "<strata-vision-model>"
     }
-  },
-  "screenshot_tool": "cosmic-screenshot"
+  }
 }

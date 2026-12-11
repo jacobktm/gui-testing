@@ -704,34 +704,45 @@ resume unit still rides on the next real run: check for
 
 Docs verified wrong:
 
-- [ ] `README.md:53` attributes sudoers setup to `setup.sh`; it happens in
-  `pytest.sh:117-133`.
-- [ ] `docs/configuration.md:91`, `docs/testing.md:45`,
-  `docs/reboot-handling.md:151,156` show artifact dirs as `YYYY-MM-DD_HH-MM-SS`;
+- [x] `README.md:53` attributed sudoers setup to `setup.sh`. *(Now says the run
+  arms a narrow sudoers grant for its own helper and removes it on exit, with a
+  link to `docs/reboot-handling.md`.)*
+- [x] `docs/configuration.md:91`, `docs/testing.md:45`,
+  `docs/reboot-handling.md:151,156` showed artifact dirs as `YYYY-MM-DD_HH-MM-SS`;
   the code emits `YYYYMMDDTHHMMSSZ-<6hex>` (`harness/artifacts/store.py:100`).
-- [ ] `docs/testing.md:171-173` promises `summary.txt` / `report.json`; actual
-  outputs are `manifest.json` + `test_report.txt`
-  (`harness/report/writer.py:57,100`).
-- [ ] `docs/testing.md:52-59` lists test files that do not exist (actual four:
-  `test_brightness.py`, `test_cli_full.py`, `test_gui_profile.py`,
-  `test_perf_profile.py`).
-- [ ] `docs/adding-applications.md:272` example
-  `SIMPLE_SELECTION.render(item=…, choices=…)` raises — `extra_instructions` is
+  *(Docs now use the real run-id form with an example.)*
+- [x] `docs/testing.md:171-173` promised `summary.txt` / `report.json`; actual
+  outputs are `manifest.json` + `test_report.txt` (`harness/report/writer.py:57,100`).
+  *(Rewritten as the real bundle layout: manifest, test_report.txt, items/,
+  resume/, plan.json, reboot-marker, context.json.)*
+- [x] `docs/testing.md:52-59` listed test files that do not exist. *(Now lists the
+  four that do, plus `tests/test_idle_guard.py`.)*
+- [x] `docs/adding-applications.md:272` example
+  `SIMPLE_SELECTION.render(item=…, choices=…)` raised — `extra_instructions` is
   required (`harness/llm/prompts/templates.py:19-23`, enforced at `base.py:14-19`).
-- [ ] ~~`docs/configuration.md:26-28` claims ollama defaults that do not exist
+  *(Example now passes all three arguments and shows `MARKER_SELECTION` for a menu
+  that marks its choice with a bullet.)*
+- [x] `docs/configuration.md:26-28` claims ollama defaults that do not exist
   (`harness/ollama_client/ollama_client.py:18-20,27-29` no-op with
-  "ERROR: No IP or port.").~~ *(fixed 2026-11-06: configuration.md rewritten
+  "ERROR: No IP or port."). *(fixed 2026-11-06: configuration.md rewritten
   around the `llm` provider section with accurate required/default columns.)*
-- [ ] `README.md:74-85`, `docs/configuration.md:14-21`, `config.example.json:7`
-  hard-code `"screenshot_tool": "cosmic-screenshot"` — wrong for GNOME; only
+- [x] `README.md:74-85`, `docs/configuration.md:14-21`, `config.example.json:7`
+  hard-coded `"screenshot_tool": "cosmic-screenshot"` — wrong for GNOME; only
   `setup.sh:50-58,275-289` auto-detects. Valid values:
   `cosmic-screenshot` / `gnome-dotool` (`harness/screenshots/screenshot.py:59-77`).
-- [ ] `docs/reboot-handling.md:111` uses marker `graphics_individual` (declared in
-  `pytest.ini:12`, used by **no** test); `:75-77` attributes sudoers creation to
-  conftest; `docs/testing.md:95` says test markers are auto-applied (only the
+  *(Example config omits the key so it auto-detects; the README and
+  configuration.md say the key is optional and name both valid values.)*
+- [x] `docs/reboot-handling.md:111` used marker `graphics_individual` (declared in
+  `pytest.ini:12`, used by **no** test); `:75-77` attributed sudoers creation to
+  conftest; `docs/testing.md:95` said test markers are auto-applied (only the
   program marker is — `conftest.py:186-196`).
-- [ ] `conftest.py:210-212` skip reason is backwards ("set RUN_DESTRUCTIVE_TESTS=0
-  to skip" fires when it *is* 0) and no test carries the `destructive` marker.
+  *(The unused marker is gone from `pytest.ini` and the docs, the marking section
+  now says which two markers carry behaviour and how to select one transition by
+  node id, and the sudoers attribution was corrected earlier.)*
+- [x] `conftest.py:210-212` skip reason was backwards ("set RUN_DESTRUCTIVE_TESTS=0
+  to skip" fired when it *was* 0) and no test carried the `destructive` marker.
+  *(Reason now says `set RUN_DESTRUCTIVE_TESTS=1 to run it` and names the reboot
+  marker, which is what actually trips the gate.)*
 - [x] `harness/reboot/system.py:9-11` docstring claimed the sudoers rule
   whitelists `python3 -m harness.reboot *`; the real list omitted `reboot` and
   included the invalid `disable`. (Rewritten to describe the helper.)

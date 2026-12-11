@@ -54,13 +54,12 @@ GUI_TESTING_ARTIFACTS=/tmp/artifacts ./pytest.sh
 Tests are organized by application:
 ```
 tests/
+├── test_idle_guard.py
 └── system76-power/
     ├── test_brightness.py
     ├── test_cli_full.py
     ├── test_gui_profile.py
-    ├── test_gui_graphics.py
-    ├── test_perf_profile.py
-    └── test_power_daemon.py
+    └── test_perf_profile.py
 ```
 
 ## Test Markers
@@ -96,7 +95,12 @@ class TestExample:
         ...
 ```
 
-Markers are automatically applied based on test location and can be used for filtering.
+One marker is applied automatically: the program marker, from the test's
+directory (`tests/system76-power/...` gets `system76_power`). Everything else -
+`cli`, `gui`, `gnome`, `cosmic`, `reboot`, `destructive` - has to be written on
+the test, and is used for filtering. Of those, `reboot` is the one with
+behaviour: without `RUN_DESTRUCTIVE_TESTS=1` (which `pytest.sh` sets), reboot
+tests are skipped.
 
 ## Writing Tests
 
@@ -236,11 +240,17 @@ crop to.
 
 ### View Artifacts
 
-Artifacts are saved in `artifacts/<run_timestamp>/`:
-- `manifest.json` - Test results
-- `summary.txt` - Human-readable summary
-- `report.json` - Detailed report
-- Per-test directories with screenshots, logs, etc.
+Artifacts are saved in `artifacts/<run-id>/` (run id like
+`20261211T174442Z-4e40e2`):
+
+- `manifest.json` - every item, its status, and where its evidence lives
+- `test_report.txt` - human-readable summary, written when the run finishes
+- `items/<item-id>/<phase>/` - per-test screenshots, command records, LLM prompt
+  and reply, and the vision model's element detection
+- `resume/` - the reboot/resume state: `pytest-output.log` (the run's full output
+  across every boot), `completed.json`, `progress`, `attempts`, `resume.sh`
+- `plan.json`, `reboot-marker`, `context.json` - what was collected, the pending
+  reboot, and the machine/desktop the run recorded
 
 ### Run with More Verbosity
 

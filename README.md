@@ -50,7 +50,9 @@ gui-testing/
 - `dotool` (built/installed by setup)
 - Ollama server with a multimodal model (e.g., `qwen3-vl:8b`) **or** a Strata (OpenAI-compatible) server serving a multimodal GGUF with mmproj
 - Desktop environment: GNOME or COSMIC
-- For reboot tests: sudo access (setup.sh configures passwordless sudo temporarily)
+- For reboot tests: sudo access (the run arms a narrow sudoers grant for its own
+  privileged helper, and removes it again on exit; see
+  [Reboot Handling](docs/reboot-handling.md))
 
 ## Setup
 
@@ -88,10 +90,13 @@ cp config.example.json config.json
       "port": "8080",
       "model": "<multimodal-gguf-name>"
     }
-  },
-  "screenshot_tool": "cosmic-screenshot"
+  }
 }
 ```
+
+`screenshot_tool` is left out on purpose: the screenshot backend is chosen from
+`XDG_CURRENT_DESKTOP` (`cosmic-screenshot` on COSMIC, `gnome-dotool` on GNOME).
+Set it to either name to override.
 
 ### 3. Run Tests
 
@@ -167,6 +172,9 @@ See [docs/adding-applications.md](docs/adding-applications.md) for detailed inst
 - [Workflows](docs/workflows.md) - Workflow patterns and API
 - [GUI Automation](docs/gui-automation.md) - Vision detection, Set-of-Mark, coordinates
 - [Reboot Handling](docs/reboot-handling.md) - Reboot/resume mechanism
+- [Discrete GPU Power Off](docs/graphics-power-off.md) - A product defect found
+  while testing: what `graphics power off` does and does not do, and how to
+  reproduce it
 - [Configuration](docs/configuration.md) - Config options and environment variables
 - [Testing Guide](docs/testing.md) - Writing and running tests
 

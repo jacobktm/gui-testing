@@ -442,10 +442,20 @@ import pytest
 
 class TestGraphics:
     @pytest.mark.reboot
-    @pytest.mark.graphics_individual
     def test_graphics_transition(self, artifacts):
         # This test may reboot the system
         ...
+```
+
+Only two markers carry behaviour: the program marker (auto-applied to tests under
+`tests/<program>/`, see `conftest.py`) and `reboot`, which is what arms the
+destructive-test gate and the resume bookkeeping. Everything else in
+`pytest.ini` (`cli`, `gui`, `gnome`, `cosmic`) is for selection only.
+
+To run one transition rather than the parametrized set, select it by node id:
+
+```bash
+./pytest.sh system76-power -k 'test_graphics_transition[integrated-hybrid]'
 ```
 
 ## State Persistence

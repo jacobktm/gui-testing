@@ -26,9 +26,13 @@ cp config.example.json config.json
       "model": "<multimodal-gguf-name>"
     }
   },
-  "screenshot_tool": "cosmic-screenshot"
+  "screenshot_tool": "gnome-dotool"
 }
 ```
+
+`screenshot_tool` is optional: omit it and the backend is chosen from
+`XDG_CURRENT_DESKTOP` - `cosmic-screenshot` for COSMIC, `gnome-dotool` for
+GNOME. The valid values are exactly those two.
 
 The `llm.provider` key selects which server the framework talks to:
 `ollama` uses the native Ollama API, `strata` uses a Strata
@@ -119,7 +123,9 @@ Auto-detected by `setup.sh` based on desktop environment:
 
 Default: `./artifacts/` or `$GUI_TESTING_ARTIFACTS`
 
-Each run creates: `artifacts/YYYY-MM-DD_HH-MM-SS/`
+Each run creates: `artifacts/<run-id>/`, where the run id is
+`YYYYMMDDTHHMMSSZ-<6 hex>` - for example
+`artifacts/20261211T174442Z-4e40e2/`.
 
 ### Retention
 
@@ -146,7 +152,6 @@ markers =
     cosmic: COSMIC desktop tests
     destructive: Destructive tests
     reboot: Tests requiring reboot
-    graphics_individual: Individual graphics transition tests (run explicitly)
 ```
 
 ## Virtual Environment

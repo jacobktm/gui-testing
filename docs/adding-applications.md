@@ -266,8 +266,24 @@ from harness.gui.coords import adjust_coords, get_display_resolution
 
 Use templates from `harness.llm.prompts`:
 ```python
-from harness.llm.prompts import SIMPLE_SELECTION, SETTINGS_SELECTION
-prompt = SIMPLE_SELECTION.render(item="setting", choices="'a', 'b', 'c'")
+from harness.llm.prompts import MARKER_SELECTION, SIMPLE_SELECTION
+
+# SIMPLE_SELECTION requires all three placeholders - render() raises
+# ValueError listing whatever is missing.
+prompt = SIMPLE_SELECTION.render(
+    item="power mode",
+    choices="'battery', 'balanced', 'performance'",
+    extra_instructions="Judge only by the icon to the left of each label.",
+)
+
+# A menu that marks its choice with a bullet rather than a highlight needs the
+# menu's own labels, not the words the CLI uses.
+prompt = MARKER_SELECTION.render(
+    context="the power menu",
+    item="power",
+    labels="'Battery Life', 'Balanced', 'High Performance'",
+    choices="'battery', 'balanced', 'performance'",
+)
 ```
 
 ## Example: Minimal App

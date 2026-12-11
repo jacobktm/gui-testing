@@ -134,6 +134,22 @@ if $CLEAN_ONLY; then
     exit 0
 fi
 
+# --- Tree preflight: imports must resolve before anything is armed ---
+# A conftest that imports a name its package does not re-export passes py_compile,
+# passes an AST pass over itself, and fails when pytest loads conftest.py.  Seen
+# on 2026-12-11 on a freshly prepared machine: the run died in conftest import
+# after the box had been armed for reboot-aware testing and before one piece of
+# evidence existed.  Checking here costs a parse and has nothing to undo.
+IMPORT_LOG="${TMPDIR:-/tmp}/gui-testing-imports.log"
+if [[ -f "$SCRIPT_DIR/scripts/check_imports.py" ]]; then
+    if ! python3 "$SCRIPT_DIR/scripts/check_imports.py" "$SCRIPT_DIR" > "$IMPORT_LOG" 2>&1; then
+        echo "Refusing to start: this checkout's imports do not resolve." >&2
+        sed 's/^/  /' "$IMPORT_LOG" >&2
+        echo "  Full output: $IMPORT_LOG" >&2
+        exit 1
+    fi
+fi
+
 # --- Pre-grant screenshot permission on COSMIC (avoids dialog during tests) ---
 if command -v cosmic-screenshot >/dev/null 2>&1; then
     busctl --user call org.freedesktop.impl.portal.PermissionStore \

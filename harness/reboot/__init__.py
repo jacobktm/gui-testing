@@ -41,6 +41,7 @@ from .helper import HELPER_PATH, UNIT_FILE_NAME, priv_cleanup_sudoers, priv_clea
 from .idle import disable_idle, restore_idle, save_idle_state
 from .resume import (
     load_completed,
+    load_completed_messages,
     record_completed,
     resume_dir,
 )

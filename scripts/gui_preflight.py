@@ -74,9 +74,12 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
 
     from harness.display.wayland import ensure_wayland_display
+    from harness.display.x11 import ensure_x_display
 
     display, note = ensure_wayland_display()
+    xdisplay, xnote = ensure_x_display()
     print(f"wayland: {display or 'none'} ({note})")
+    print(f"x11: {xdisplay or 'none'} ({xnote})")
 
     from harness.gui.coords import DisplayGeometryError, adjust_coords, get_display_resolution
 
@@ -143,8 +146,8 @@ def main(argv: list[str]) -> int:
         "      so this is the only way to see it. Also possible: input injection\n"
         "      is not reaching the compositor (dotool/dotoold, /dev/uinput, the\n"
         "      input group), or this flavor's open coordinate belongs to another\n"
-        "      release. Frames: "
-        f"{before} {after}"
+        f"      release. Sessions found: wayland={display or 'none'}, x11={xdisplay or 'none'}.\n"
+        f"      Frames: {before} {after}"
     )
     if args.allow_locked:
         print("(continuing anyway: --allow-locked)")

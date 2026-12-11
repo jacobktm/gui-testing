@@ -39,8 +39,10 @@ def get_monitors():
         return []
     try:
         from .wayland import ensure_wayland_display
+        from .x11 import ensure_x_display
 
         ensure_wayland_display()
+        ensure_x_display()
         display = Gdk.Display.get_default()
         if display is None:
             return []
@@ -56,8 +58,10 @@ def get_display():
     geometry = {}
 
     from .wayland import ensure_wayland_display
+    from .x11 import ensure_x_display
 
     ensure_wayland_display()
+    ensure_x_display()
 
     def inspect():
         try:

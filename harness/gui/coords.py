@@ -103,15 +103,20 @@ def get_display_resolution() -> tuple[int, int]:
     off by half the panel width and the GUI checks failed on a healthy desktop.
     """
     global _DISPLAY_GEOMETRY, LAST_GEOMETRY_SOURCE
-    # A Wayland session has to be located before anything asks the display
-    # server: GDK, cosmic-randr and cosmic-screenshot all resolve the
-    # compositor from $WAYLAND_DISPLAY, and a run started from ssh has no
-    # session environment.  This only sets an environment variable when it finds
-    # a socket, so on X11 it changes nothing.
+    # A session has to be located before anything asks the display server: GDK,
+    # cosmic-randr and xrandr all resolve it from the environment, and a run
+    # started from ssh has no session environment.  Each resolver only sets
+    # variables when it finds a server, so on either desktop the other is a no-op.
     try:
         from ..display.wayland import ensure_wayland_display
 
         ensure_wayland_display()
+    except Exception:
+        pass
+    try:
+        from ..display.x11 import ensure_x_display
+
+        ensure_x_display()
     except Exception:
         pass
     # Use cached geometry if available.

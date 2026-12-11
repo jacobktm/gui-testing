@@ -12,6 +12,7 @@ from .wayland import (
     scale_factor,
     wayland_display,
 )
+from .x11 import ensure_x_display, server_sockets, x_display
 
 __all__ = [
     "get_display",
@@ -24,4 +25,7 @@ __all__ = [
     "runtime_dir",
     "scale_factor",
     "wayland_display",
+    "ensure_x_display",
+    "server_sockets",
+    "x_display",
 ]

@@ -120,6 +120,15 @@ def _display_metadata() -> dict:
     except Exception as exc:
         info["wayland_error"] = str(exc)
     try:
+        from harness.display.x11 import ensure_x_display, server_sockets
+
+        xdisplay, xnote = ensure_x_display()
+        info["x11_display"] = xdisplay
+        info["x11_note"] = xnote
+        info["x11_sockets"] = server_sockets()
+    except Exception as exc:
+        info["x11_error"] = str(exc)
+    try:
         from harness.gui import coords as _coords
 
         width, height = _coords.get_display_resolution()

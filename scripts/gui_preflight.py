@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Ask the desktop, before a run starts, whether it can be driven at all.
+
+    python3 scripts/gui_preflight.py [--threshold 0.02] [--allow-locked]
+
+Exit 0 when clicking the platform flavor's "open" coordinate changes the region
+below it - a menu appeared - and 1 when nothing changed, with the reasons that
+produce that result spelled out.
+
+This exists because the alternative is discovering it from 30 failing GUI items.
+On 2026-12-11 a Pop!_OS 24.04 machine was prepared, probed and clicked at for the
+better part of an hour while every probe read "nothing happened": the session was
+at its **lock screen**.  Nothing in the harness could see that.  `loginctl`
+reported `LockedHint=no` even after locking the session deliberately with
+`loginctl lock-session`, `cosmic-idle` owns `org.freedesktop.ScreenSaver` but
+implements only `Inhibit`/`UnInhibit` (no `GetActive`), and a screenshot of a
+locked COSMIC session has no panel in it at all - it looks, to code that only
+looks for a menu, like a desktop with no menu.  A click that produces no change
+is the signal that works, and it costs one capture and one click.
+
+It also catches the neighbouring failures, which are otherwise identical in
+effect: input injection not reaching the compositor, no Wayland socket found, no
+display geometry resolved, or an open coordinate that belongs to another release.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def changed_fraction(path_a: str, path_b: str, box: tuple[int, int, int, int]) -> float:
+    """Fraction of pixels inside `box` that differ between two frames."""
+    from PIL import Image, ImageChops
+
+    a = Image.open(path_a).convert("L").crop(box)
+    b = Image.open(path_b).convert("L").crop(box)
+    hist = ImageChops.difference(a, b).histogram()
+    total = sum(hist)
+    if not total:
+        return 0.0
+    lit = sum(count for value, count in enumerate(hist) if value > 12)
+    return lit / total
+
+
+def menu_box(width: int, height: int, click: tuple[float, float]) -> tuple[int, int, int, int]:
+    """The region a menu opened from `click` would cover.
+
+    Anchored at the click and extending down and to the left, because both
+    desktops this harness drives hang their quick menus off a top-right tray.
+    """
+    x0 = max(0, int((click[0] - 0.28) * width))
+    y0 = max(0, int(click[1] * height))
+    x1 = width
+    y1 = min(height, int(y0 + 0.42 * height))
+    return (x0, y0, x1, y1)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--threshold", type=float, default=0.02,
+                        help="changed-pixel fraction that counts as a menu appearing")
+    parser.add_argument("--allow-locked", action="store_true",
+                        help="warn instead of failing when nothing changed")
+    parser.add_argument("--shot-dir", default=os.environ.get("GUI_TESTING_SCRATCH") or "/tmp",
+                        help="where the two probe frames go")
+    args = parser.parse_args(argv[1:])
+
+    from harness.display.wayland import ensure_wayland_display
+
+    display, note = ensure_wayland_display()
+    print(f"wayland: {display or 'none'} ({note})")
+
+    from harness.gui.coords import DisplayGeometryError, adjust_coords, get_display_resolution
+
+    try:
+        width, height = get_display_resolution()
+    except DisplayGeometryError as exc:
+        print(f"FAIL: {exc}")
+        return 1
+    print(f"geometry: {width}x{height}")
+
+    from harness.platform import detect_platform, get_flavor_for_os_id
+
+    info = detect_platform()
+    flavor = get_flavor_for_os_id(info.os_id, info)
+    src = flavor.get_coord_source()
+    clicks = flavor.get_open_clicks()
+    print(f"platform: os_id={info.os_id} flavor={flavor.name} coord_source={src} open_clicks={clicks}")
+    if not clicks:
+        print("FAIL: the flavor declares no click to open its power surface")
+        return 1
+
+    from harness.dotool import click as dt_click, mouseto
+    from harness.screenshots.screenshot import ScreenshotError, capture
+
+    shot_dir = Path(args.shot_dir)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        before = capture(shot_dir / "gui-preflight-before.png").path
+    except ScreenshotError as exc:
+        print(f"FAIL: cannot capture a frame: {exc}")
+        return 1
+
+    def tap(nx: float, ny: float) -> None:
+        mouseto((nx, ny))
+        time.sleep(0.3)
+        dt_click("left")
+        time.sleep(0.4)
+
+    # Two center clicks first: a menu left open by an earlier interaction would
+    # otherwise be closed by this click and read as "nothing happened".
+    tap(0.5, 0.5)
+    time.sleep(0.5)
+    tap(0.5, 0.5)
+    time.sleep(1.0)
+
+    target = adjust_coords(clicks[0], src, (width, height))
+    tap(*target)
+    time.sleep(1.5)
+    after = capture(shot_dir / "gui-preflight-after.png").path
+
+    box = menu_box(width, height, target)
+    fraction = changed_fraction(before, after, box)
+    tap(0.5, 0.5)  # leave the desktop as found
+
+    print(f"clicked {target} (raw {clicks[0]}); changed fraction in {box}: {fraction:.4f}")
+    if fraction >= args.threshold:
+        print(f"OK: the desktop responds to the harness ({fraction:.4f} >= {args.threshold})")
+        return 0
+
+    print(
+        "FAIL: clicking the open coordinate changed nothing. Most likely the\n"
+        "      session is at its lock screen or has no panel drawn - a locked\n"
+        "      COSMIC session reports LockedHint=no and has no screensaver query,\n"
+        "      so this is the only way to see it. Also possible: input injection\n"
+        "      is not reaching the compositor (dotool/dotoold, /dev/uinput, the\n"
+        "      input group), or this flavor's open coordinate belongs to another\n"
+        "      release. Frames: "
+        f"{before} {after}"
+    )
+    if args.allow_locked:
+        print("(continuing anyway: --allow-locked)")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

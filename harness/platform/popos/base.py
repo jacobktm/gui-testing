@@ -12,6 +12,41 @@ from ..base import PlatformFlavor
 from ..registry import register_flavor
 
 
+def cosmic_coord_source() -> tuple[int, int]:
+    """The geometry COSMIC panel coordinates are fractions *of*.
+
+    COSMIC lays the panel, its tray and the menus hanging off it out in logical
+    pixels and scales the result, while a screenshot comes back at full physical
+    resolution.  On the 24.04 test machine: a 3840x2400 panel at 200% scale, so
+    the shell lives in a 1920x1200 space.  Measured there on 2026-12-11, the tray
+    and the profile rows land correctly when the coordinate is used as a plain
+    fraction of the panel and wrongly when it is aspect-transformed from a 16:9
+    source: the click that should open the menu was computed at y=0.0063, the top
+    edge of a ~48 px panel, instead of y=0.014 where the icons are.
+
+    So this answers with what the machine actually says - physical size divided by
+    the compositor's scale - which makes `adjust_coords` a no-op on the machine
+    the coordinates belong to, and a real transform on one that genuinely differs.
+    A hardcoded (1920, 1080) here claimed a 16:9 provenance that the hardware
+    contradicts, and that single wrong number is what mis-scaled every COSMIC
+    click.
+    """
+    from harness.display import logical_resolution
+
+    resolution = logical_resolution()
+    if resolution:
+        return resolution
+    import sys
+
+    print(
+        "[cosmic_coord_source] display scale unknown; assuming 1920x1200 (16:10), "
+        "the panel class these coordinates were measured on",
+        file=sys.stderr,
+        flush=True,
+    )
+    return (1920, 1200)
+
+
 @register_flavor
 class PopOSBaseFlavor(PlatformFlavor):
     name = "popos"
@@ -20,7 +55,7 @@ class PopOSBaseFlavor(PlatformFlavor):
     family = "popos"
 
     def get_coord_source(self) -> tuple[int, int]:
-        return (1920, 1080)
+        return cosmic_coord_source()
 
     def get_open_clicks(self) -> list[tuple[float, float]]:
         from harness.gui import Coords

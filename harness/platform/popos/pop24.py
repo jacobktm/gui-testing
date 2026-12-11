@@ -16,7 +16,9 @@ class Pop24Flavor(PlatformFlavor):
     max_version = (24, 99)
 
     def get_coord_source(self) -> tuple[int, int]:
-        return (1920, 1080)
+        from .base import cosmic_coord_source
+
+        return cosmic_coord_source()
 
     def get_open_clicks(self) -> list[tuple[float, float]]:
         from harness.gui import Coords

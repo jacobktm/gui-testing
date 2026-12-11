@@ -104,3 +104,54 @@ def ensure_wayland_display(*, force: bool = False) -> tuple[str | None, str]:
 def wayland_display(*, force: bool = False) -> str | None:
     """The display name to use, or None.  Sets the environment as a side effect."""
     return ensure_wayland_display(force=force)[0]
+
+
+def scale_factor() -> float | None:
+    """What the compositor says the output scale is, as a plain number.
+
+    COSMIC on the 24.04 test machine runs a 3840x2400 panel at **200%**, so its
+    logical size is 1920x1200: the panel, its tray and the menus hanging off it
+    are laid out in logical pixels and then scaled, while a screenshot is full
+    physical resolution.  A coordinate measured against one has to be compared
+    against the other, or every click is placed by the wrong arithmetic.
+    """
+    import re
+    import subprocess
+
+    try:
+        ensure_wayland_display()
+        out = subprocess.run(
+            ["cosmic-randr", "list"], capture_output=True, text=True, timeout=8
+        ).stdout
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+        match = re.search(r"Scale:\s*(\d+(?:\.\d+)?)\s*%", clean)
+        if match:
+            value = float(match.group(1)) / 100.0
+            if value > 0:
+                return value
+    except Exception:
+        pass
+    try:
+        from .display import get_monitors
+
+        monitors = get_monitors()
+        if monitors and monitors[0].get("scale"):
+            return float(monitors[0]["scale"])
+    except Exception:
+        pass
+    return None
+
+
+def logical_resolution() -> tuple[int, int] | None:
+    """Panel size in the compositor's logical units, or None if unknown."""
+    try:
+        from ..gui.coords import get_display_resolution
+
+        width, height = get_display_resolution()
+    except Exception:
+        return None
+    scale = scale_factor()
+    if not scale or scale == 1.0:
+        return (width, height)
+    return (int(round(width / scale)), int(round(height / scale)))
+

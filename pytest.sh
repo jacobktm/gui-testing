@@ -192,6 +192,35 @@ except Exception as exc:
     echo ""
 fi
 
+# --- GUI preflight: can this session actually be driven? ---
+# A locked COSMIC session is invisible to every query the desktop offers:
+# `loginctl` says LockedHint=no even for a session locked by `loginctl
+# lock-session`, cosmic-idle implements only Inhibit/UnInhibit on
+# org.freedesktop.ScreenSaver (no GetActive), and a capture of the lock screen
+# simply has no panel in it.  Started against one, a run fails every GUI item for
+# a reason no report mentions.  One click on the flavor's open coordinate,
+# measured by whether the region below it changed, answers the question in two
+# seconds - and it also catches dead input injection and a missing Wayland
+# socket.  Set GUI_TESTING_SKIP_GUI_PREFLIGHT=1 to start regardless.
+if [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]] && ! $CLEAN_ONLY; then
+    echo ""
+    echo "GUI preflight: clicking the desktop's open coordinate and looking for a menu..."
+    if ! "$VENV_DIR/bin/python3" "$SCRIPT_DIR/scripts/gui_preflight.py"; then
+        echo "" >&2
+        echo "Refusing to start: the desktop did not respond to the harness." >&2
+        echo "  Unlock the session (or fix injection), then start again; or set" >&2
+        echo "  GUI_TESTING_SKIP_GUI_PREFLIGHT=1 to run anyway." >&2
+        if $SETUP_ONLY; then
+            # --setup-only is also how a box is left armed between runs, so do
+            # not undo the arming over a desktop problem the harness is not part of.
+            echo "  (Setup itself completed; the arming is left in place.)" >&2
+            exit 0
+        fi
+        exit 1
+    fi
+    echo ""
+fi
+
 # --- Determine if reboot test setup is needed ---
 NEEDS_REBOOT_SETUP=false
 if [[ "${RUN_DESTRUCTIVE_TESTS:-}" == "1" ]] || $SETUP_ONLY; then

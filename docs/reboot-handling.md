@@ -286,6 +286,57 @@ Disable first: the resume unit is wanted by the session target, so starting the
 display manager re-enters the run, which reaches the same check, which stops the
 display manager again.
 
+### A run that cannot arm autologin must not reboot
+
+Later the same day a fresh run was started over SSH with `systemd-run --user`
+(so that it would survive the disconnect) — and it should not have been started
+at all. `./pytest.sh --cleanup` had revoked the sudoers grant minutes earlier,
+and a non-interactive launch cannot re-install it, because `sudo` has nobody to
+answer it there. Every failure in that setup is a warning, so the run began
+anyway, and the journal shows what it did with no privileges:
+
+```text
+sudo[5237]: system76 : a password is required ; COMMAND=.../gui-testing-privileged write /etc/gdm3/custom.conf
+pytest.sh[4818]:   [setup_autologin] enabled=False reason=could not write /etc/gdm3/custom.conf
+pytest.sh[4818]: [brightness_reboot] rebooting now (graceful)
+systemd-logind[843]: System is rebooting.
+```
+
+The reboot succeeded — polkit let a user in a transient unit order one, with no
+sudo involved at all. Autologin did not. So the box came back at a greeter, the
+resume unit (wanted by `graphical-session.target`) had no session to start in,
+and the boot-time recovery unit, seeing a stale run marker and no live run, did
+the one thing it is supposed to do: revoked the grant, removed the resume units,
+declared the machine repaired. A zombie run with no privileges and no session
+was left behind, and it had already rebooted the box once.
+
+Recovery behaving that way is correct — the run really was dead. The fault is
+that the run was allowed to start, and that it then rebooted a machine it had no
+way to return to. So:
+
+- `pytest.sh` refuses to start a reboot-capable run when the grant could not be
+  established *and* does not already work, saying what to do instead (start it
+  where sudo can prompt once). If an older grant still works, it is used and
+  said so. `$PRIV_BIN enable` failing is now fatal too, for the same reason:
+  autologin is how a rebooted run gets its session back.
+- `harness.reboot.system.reboot()` asks `autologin_armed()` first — the
+  manifest `AutologinManager` writes while autologin is armed — and refuses to
+  reboot when it is not, rather than stranding the run. Teardown reboots, which
+  happen after autologin has been restored on purpose, pass
+  `require_session=False`.
+
+The lesson for how these runs are launched: the first boot of a run needs a
+terminal where sudo can prompt. Later boots are unattended by design, because by
+then the grant, autologin and linger are all armed. Starting a run from SSH is
+fine *after* that first boot has armed them — for instance right after a run
+that already left the grant installed — but not as the way in.
+
+One more note for whoever reads this on a machine that misbehaved: a run that
+cannot get its session back is not the same as a run that crashed. The resume
+unit being installed but never started, plus a run marker whose boot id is not
+the current one, is the signature; `gui-testing-recover.service` has usually
+already cleaned up by the time anyone looks.
+
 old `pkill -f system76-power` matched `pytest … tests/system76-power`, i.e. the
 harness itself, and killed the run). The power toggle gets one 45 s attempt
 instead of three 300 s ones, because a daemon that misses the first has already

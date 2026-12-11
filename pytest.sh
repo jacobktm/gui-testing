@@ -244,6 +244,42 @@ SUDOERS
         rm -f "$sudoers_tmp"
     fi
 
+    # A run that reboots the machine has to be able to get its session back, and
+    # both halves of that promise come from this grant: the reboot itself, and
+    # the autologin that lets the resume unit start on the next boot.  Every
+    # failure above is only a warning, so without a check here a run started
+    # where sudo cannot prompt (over ssh, from a cron/timer unit, from a TTY with
+    # no sudo rights) carries on, reboots into a greeter it cannot get past, and
+    # is torn down by the boot-time recovery unit as a crashed run - while the
+    # run itself goes on believing it has the privileges it never got.  Observed
+    # 2026-12-11: "[setup_autologin] enabled=False reason=could not write
+    # /etc/gdm3/custom.conf" followed by a successful polkit-authorized
+    # "systemctl reboot", after which nothing could resume the run.
+    if ! $CREATED_SUDOERS; then
+        if sudo -n "$PRIV_BIN" status >/dev/null 2>&1; then
+            echo "note: could not refresh the helper, but the grant from an earlier run works; using it."
+            CREATED_SUDOERS=true
+            export GUI_TESTING_SETUP_DONE=1
+        elif [[ "${GUI_TESTING_ALLOW_UNPRIVILEGED:-}" == "1" ]]; then
+            echo "WARNING: continuing with no privileged grant (GUI_TESTING_ALLOW_UNPRIVILEGED=1)." >&2
+            echo "         Reboot tests will fail instead of stranding the run." >&2
+        else
+            {
+                echo ""
+                echo "Refusing to start: this run reboots the machine and cannot put it back."
+                echo "  * the passwordless grant for $PRIV_BIN could not be installed"
+                echo "    (sudo needs a password, and this environment cannot answer it)"
+                echo "  * autologin, linger, the display manager and the reboot all go through it"
+                echo ""
+                echo "Start the run where sudo can prompt once - a desktop terminal or a TTY:"
+                echo "  cd $SCRIPT_DIR && ./pytest.sh ${PYTEST_ARGS[*]:-}"
+                echo "To run anyway, without the reboot-capable tests being able to"
+                echo "resume, set GUI_TESTING_ALLOW_UNPRIVILEGED=1."
+            } >&2
+            exit 1
+        fi
+    fi
+
     if $CREATED_SUDOERS; then
         # State directory for the display-manager configuration snapshot.
         sudo mkdir -p /var/lib/gui-testing
@@ -254,8 +290,15 @@ SUDOERS
             echo "Warning: passwordless sudo verification failed. Reboot tests may not work." >&2
         fi
 
-        # Enable autologin (now passwordless).
-        sudo -n "$PRIV_BIN" enable
+        # Enable autologin (now passwordless).  This is not a nicety: the resume
+        # unit is wanted by graphical-session.target, so a reboot with no
+        # autologin ends the run at a greeter.
+        if ! sudo -n "$PRIV_BIN" enable; then
+            echo "Refusing to start: autologin could not be enabled, so a rebooted run" >&2
+            echo "could not resume.  Fix the display-manager setup (or run with" >&2
+            echo "GUI_TESTING_ALLOW_UNPRIVILEGED=1 to accept that reboot tests fail)." >&2
+            exit 1
+        fi
 
         # Install the boot-time recovery unit.  On every later boot it checks
         # for a fresh "run in progress" marker; when there is none it revokes

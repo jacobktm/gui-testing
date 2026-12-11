@@ -437,7 +437,7 @@ def pytest_sessionfinish(session, exitstatus):
         h = System76Power()
         if restore_original_graphics_mode(h):
             from harness.reboot.system import reboot, wait_for_boot
-            reboot(None)
+            reboot(None, require_session=False)
             wait_for_boot(None)
     except Exception:
         pass

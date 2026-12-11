@@ -19,6 +19,7 @@ Reboot strategy — no long command chains::
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -157,7 +158,36 @@ def mark_reboot_pending(run_dir: Path | None = None) -> dict:
     return _prepare_markers(run_dir)
 
 
-def reboot(run_dir: Path | None = None, graceful: bool = False) -> bool:
+def autologin_armed() -> tuple[bool, str]:
+    """Whether the display manager is set to log the GUI user in on next boot.
+
+    :func:`reboot` asks this before rebooting anything.  The resume unit is
+    ``WantedBy=graphical-session.target``, so a reboot with no autologin puts the
+    run behind a greeter nobody can answer: pytest never comes back, the run
+    marker goes stale, and on that boot the recovery unit reads the stale marker
+    as a crashed run and revokes the privileges and display-manager settings the
+    run still believes it holds.  One reboot under those conditions cost a
+    machine its whole run on 2026-12-11.
+
+    The autologin state manifest is the harness's own record of what it armed:
+    :meth:`AutologinManager.enable` writes it and ``restore()`` deletes it, so it
+    is present exactly while autologin is armed.  It is root-owned but readable,
+    so no grant is needed to consult it.
+    """
+    try:
+        from .session import AUTOLOGIN_STATE
+
+        if not AUTOLOGIN_STATE.exists():
+            return False, f"no autologin state at {AUTOLOGIN_STATE}: the display manager will show a greeter"
+        entries = json.loads(AUTOLOGIN_STATE.read_text()).get("entries") or []
+        if not entries:
+            return False, f"{AUTOLOGIN_STATE} records nothing armed: the display manager will show a greeter"
+        return True, ", ".join(str(entry.get("path")) for entry in entries)
+    except (OSError, ValueError) as exc:
+        return False, f"could not read the autologin state: {exc}"
+
+
+def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_session: bool = True) -> bool:
     """Reboot the system.
 
     Never returns normally if a reboot command succeeds — the kernel kills
@@ -167,9 +197,28 @@ def reboot(run_dir: Path | None = None, graceful: bool = False) -> bool:
     reboot.  Use it when the test outcome depends on services receiving a
     proper shutdown sequence (e.g. brightness preservation).
 
+    ``require_session=True`` (the default) refuses to reboot at all unless the
+    display manager is armed to log the GUI user back in, which is what lets a
+    run continue afterwards.  Pass ``require_session=False`` for a reboot that
+    is *meant* to end the run - the teardown reboot after autologin has been
+    restored, for example.
+
     Returns ``True`` only when a boot-ID change confirmed the reboot; returns
     ``False`` when every method failed and we are still on the same boot.
     """
+    if require_session:
+        armed, why = autologin_armed()
+        if not armed:
+            print(f"  REFUSING to reboot: {why}", flush=True)
+            print(
+                "  Rebooting here would end the run at a greeter it cannot get past, and the"
+                " boot-time recovery unit would then tear down a run that is merely parked."
+                " Fix the setup (start ./pytest.sh where sudo can prompt once), or pass"
+                " require_session=False for a reboot that is meant to end the run.",
+                flush=True,
+            )
+            return False
+
     state = _prepare_markers(run_dir)
 
     if graceful:

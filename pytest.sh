@@ -160,20 +160,34 @@ if command -v cosmic-screenshot >/dev/null 2>&1; then
 
     # Trigger a test screenshot to surface the permission dialog early.
     # The user can dismiss it during setup so tests don't block on it.
+    #
+    # This goes through the harness's own capture path rather than a hand-rolled
+    # one, because the hand-rolled version used to report success on no evidence:
+    # it looked for any file matching ~/Pictures/Screenshot_*.png - a GNOME name
+    # pattern, and any leftover file qualified - and printed "Screenshot OK" even
+    # when the move that was supposed to prove it had failed (`mv ... || true`),
+    # into a directory that did not exist on the machine (/tmp/opencode on the
+    # COSMIC box of 2026-12-11).  `capture()` is what a run actually uses: it
+    # snapshots the landing directory first, waits for a file that appeared *after*
+    # the trigger, and reads back the dimensions.
     echo ""
     echo "Taking a test screenshot to verify permission (dismiss any dialog that appears)..."
-    TEST_SHOT="/tmp/opencode/setup_test_shot.png"
+    TEST_SHOT="${TMPDIR:-/tmp}/gui-testing-preflight-shot.png"
     rm -f "$TEST_SHOT"
-    timeout 10 cosmic-screenshot --interactive=false >/dev/null 2>&1 || true
-    sleep 2
-    if ls ~/Pictures/Screenshot_*.png >/dev/null 2>&1; then
-        LATEST=$(ls -t ~/Pictures/Screenshot_*.png 2>/dev/null | head -1)
-        if [ -n "$LATEST" ]; then
-            mv "$LATEST" "$TEST_SHOT" 2>/dev/null || true
-            echo "Screenshot OK: $TEST_SHOT"
-        fi
+    if "$VENV_DIR/bin/python3" -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from harness.screenshots.screenshot import capture
+try:
+    shot = capture(sys.argv[2])
+    print(f"  {shot.tool}: {shot.width}x{shot.height} -> {shot.path}")
+except Exception as exc:
+    print(f"  capture failed: {exc}")
+    raise SystemExit(1)' "$SCRIPT_DIR" "$TEST_SHOT"; then
+        echo "Screenshot OK: $TEST_SHOT"
     else
-        echo "Warning: test screenshot may have failed. Permission dialog may appear during tests."
+        echo "Warning: no screenshot was captured." >&2
+        echo "         A permission dialog may need dismissing, or there is no graphical" >&2
+        echo "         session in this environment; GUI checks cannot run without capture." >&2
     fi
     echo ""
 fi

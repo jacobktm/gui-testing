@@ -352,10 +352,20 @@ def install_resume_unit(
     if not _write_as_user(script_path, script, target_user, mode=0o755):
         return ResumePlan(False, unit_path, script_path, f"could not write {script_path}")
 
+    # No PartOf=/BindsTo=graphical-session.target here, deliberately.  A run
+    # stops the display manager itself - a discrete-GPU power toggle has to - and
+    # a PartOf= link makes this unit a dependent of the session it just ended,
+    # so systemd stops the run along with the session: the pytest process is
+    # SIGTERMed, its cleanup handlers never run, and the display manager is left
+    # stopped with nothing left to bring it back (observed 2026-12-11: dm stop ->
+    # "Stopped target GNOME X11 Session" -> resume unit killed -> box left with no
+    # GUI session).  WantedBy= is a weak dependency: the unit still starts with
+    # the session, but stopping that session no longer stops the run.  Linger
+    # keeps user@<uid>.service, and this unit's cgroup, out of reach of the
+    # session scope either way.
     unit = f"""[Unit]
 Description=Resume GUI testing pytest run after reboot
 After=graphical-session.target
-PartOf=graphical-session.target
 
 [Service]
 Type=oneshot

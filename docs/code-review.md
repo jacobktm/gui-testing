@@ -254,6 +254,22 @@ crash kills.
   session (`Class=user`, type `x11`/`wayland`) instead of a sleep; and the skip
   reason plus holding processes are preserved as a `detect` artifact.
 
+- [x] **critical** The resume unit declared `PartOf=graphical-session.target`
+  (`harness/reboot/autostart.py:357-358`), making the pytest run a dependent of
+  the very session the harness is designed to restart. On 2026-12-11 the
+  discrete-GPU power check ran `$PRIV_BIN dm stop`, systemd stopped the session
+  target, and the resume unit was stopped with it (`Main process exited,
+  code=killed, status=15/TERM`): cleanup handlers never ran, so the display
+  manager stayed down and the box was left reachable only on a TTY. The
+  session-scope guard added the same day could not see it, because the run really
+  was in `user@<uid>.service` — linger keeps that alive, and does nothing about a
+  hard unit dependency. Fixed: `PartOf=` dropped (`WantedBy=` is a weak
+  dependency and stays), `_unit_survives_session_death` refuses the stop if the
+  run's own unit reports `PartOf=`/`BindsTo=` on the session target, and
+  `cmd_dm("stop")` arms a transient system one-shot that starts the display
+  manager 15 min later if nothing else has — so a run that dies with the session
+  down cannot leave the machine without a session.
+
 **Cross-cutting fix that defuses most of the above — implemented 2026-11-05**
 (`harness/reboot/recovery.py`, installed by `pytest.sh`): a system-level oneshot
 **boot unit** (`gui-testing-recover.service`) that — unless

@@ -585,7 +585,8 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
             return False, f"could not read /proc/self/cgroup: {exc}"
         match = re.search(r"session-([A-Za-z0-9_-]+)\.scope", cgroup)
         if not match:
-            return True, "run is not inside a logind session scope"
+            safe, why = System76PowerCLIWorkflow._unit_survives_session_death(cgroup)
+            return safe, why
         session_id = match.group(1)
         try:
             result = subprocess.run(
@@ -604,6 +605,47 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                 "or let the resume unit start it after a reboot."
             )
         return True, f"run belongs to non-graphical session {session_id} ({session_type or 'unknown type'})"
+
+    @staticmethod
+    def _unit_survives_session_death(cgroup: str) -> tuple[bool, str]:
+        """Whether the systemd unit this process runs in outlives the session.
+
+        Living under ``user@<uid>.service`` is not sufficient by itself: a unit
+        with ``PartOf=graphical-session.target`` (or ``BindsTo=``) is a dependent
+        of the session, so systemd stops the unit when the session stops, and the
+        run dies in the middle of a discrete-GPU power toggle with its cleanup
+        handlers never given a chance to run - which is how a run came to leave
+        the machine with no display manager and nothing left to start one
+        (2026-12-11).  Ask systemd what is in effect instead of parsing unit
+        files: drop-ins and defaults are already folded into the answer.
+        """
+        import re
+        import subprocess
+
+        unit = None
+        for line in cgroup.splitlines():
+            tail = line.rsplit(":", 1)[-1].strip()
+            match = re.search(r"([^/\s]+\.(?:service|scope))/?$", tail)
+            if match:
+                unit = match.group(1)
+        if not unit or unit.startswith("session-"):
+            return True, "run is not inside a user unit that could depend on the session"
+
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "show", unit, "-p", "PartOf", "-p", "BindsTo"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"could not inspect the run's own unit {unit}: {exc}"
+        dependencies = " ".join((result.stdout or "").splitlines()).lower()
+        if "graphical-session" in dependencies:
+            return False, (
+                f"{unit} is a dependent of the graphical session "
+                "(PartOf=/BindsTo=graphical-session.target); stopping the display "
+                "server would stop this run with it"
+            )
+        return True, f"{unit} does not depend on the graphical session"
 
     def _gpu_busy_result(self, item_id: str, holders: list[tuple[int, str]], reason: str) -> WorkflowResult:
         names = ", ".join(sorted({name for _, name in holders})) or "unknown process"

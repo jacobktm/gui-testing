@@ -234,6 +234,58 @@ The workflow therefore:
    not, for which user) is recorded as an artifact.
 
 A hung `system76-power` client is handled by killing its own process group (the
+
+### Stopping the display manager must not stop the run
+
+On 2026-12-11 a run stopped the display manager for the dGPU power check and
+then killed itself doing it, leaving the box with a working TTY and no GUI
+session. The journal chain is unambiguous:
+
+```text
+sudo[2580]: system76 : COMMAND=/usr/local/libexec/gui-testing-privileged dm stop
+systemd[1]: Stopping GNOME Display Manager...
+systemd[975]: Stopped target GNOME X11 Session (session: pop).
+systemd[975]: gui-testing-resume.service: Main process exited, code=killed, status=15/TERM
+systemd[975]: Stopped Resume GUI testing pytest run after reboot.
+at-spi2-registryd[1639]: X connection to :0 broken (explicit kill or server shutdown)
+```
+
+The resume unit carried `PartOf=graphical-session.target`, which makes it a
+*dependent* of the session: stopping the session stops the unit, SIGTERMed the
+pytest process inside it, and the cleanup handler that restarts the display
+manager never ran. Linger keeps `user@<uid>.service` alive; it does nothing
+about a hard unit dependency on the session target.
+
+Three changes follow from that:
+
+- the resume unit no longer declares `PartOf=`/`BindsTo=` on
+  `graphical-session.target`. `WantedBy=` stays, because it is a weak
+  dependency: the unit still starts with the session, and losing the session no
+  longer stops the run.
+- `_unit_survives_session_death` asks systemd (`systemctl --user show <unit>
+  -p PartOf -p BindsTo`, unit name taken from `/proc/self/cgroup`) and refuses
+  to stop the display manager if the run's own unit depends on the session,
+  recording the reason. A dependency like this can also come from a unit someone
+  else installed around the run, so it is checked rather than assumed fixed.
+- `$PRIV_BIN dm stop` now arms a transient *system* one-shot
+  (`gui-testing-dm-restore`, 15 min) that starts the display manager if it is
+  still down. A run always restarts the session itself when its toggle finishes;
+  the guard exists so that a run which dies while the session is down cannot
+  leave the machine without one. It runs as root and outside the user manager,
+  so taking the session down cannot take it down either.
+
+Recovering by hand, if it ever happens again: the machine is fine — a reboot
+brings the session back on its own, or without rebooting,
+
+```bash
+systemctl --user disable gui-testing-resume.service   # or ./pytest.sh --cleanup
+sudo -n /usr/local/libexec/gui-testing-privileged dm start
+```
+
+Disable first: the resume unit is wanted by the session target, so starting the
+display manager re-enters the run, which reaches the same check, which stops the
+display manager again.
+
 old `pkill -f system76-power` matched `pytest … tests/system76-power`, i.e. the
 harness itself, and killed the run). The power toggle gets one 45 s attempt
 instead of three 300 s ones, because a daemon that misses the first has already

@@ -293,6 +293,44 @@ def _installed_dm_unit() -> str | None:
     return None
 
 
+#: How long the display manager may stay stopped before the helper puts it back
+#: by itself.  A run always brings the session back when its own work is done;
+#: this covers the case where the run is killed while the session is down, which
+#: otherwise leaves the machine with no GUI session and no process left that
+#: intends to restore one.
+DM_RESTORE_GUARD_SEC = 900
+
+DM_RESTORE_GUARD_UNIT = "gui-testing-dm-restore"
+
+
+def _arm_dm_restore_guard() -> str:
+    """Arm a one-shot that starts the display manager if nothing else does.
+
+    A transient *system* unit, so it belongs neither to the user manager nor to
+    the session being taken down, and it is gone once it has fired.  The point is
+    that a display manager stopped for a discrete-GPU power toggle must come back
+    even if the process that stopped it does not.
+    """
+    command = [
+        "systemd-run",
+        f"--on-active={DM_RESTORE_GUARD_SEC}s",
+        f"--unit={DM_RESTORE_GUARD_UNIT}",
+        "--property=Type=oneshot",
+        str(HELPER_PATH), "dm", "start",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"WARNING: display manager restore guard failed to arm: {exc}"
+    detail = (result.stderr or result.stdout or "").strip()
+    if result.returncode != 0 and "already exists" not in detail:
+        return f"WARNING: display manager restore guard failed to arm: {detail}"
+    return (
+        f"display manager restore guard armed: {DM_RESTORE_GUARD_UNIT} will start "
+        f"it in {DM_RESTORE_GUARD_SEC}s if it is still down"
+    )
+
+
 def cmd_dm(action: str) -> tuple[int, str]:
     """Stop or start the display manager.
 
@@ -319,6 +357,11 @@ def cmd_dm(action: str) -> tuple[int, str]:
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         return 1, f"systemctl {action} {unit}: {detail}\n"
+    if action == "stop":
+        # Armed after the stop, never before: the guard is only meaningful for a
+        # display manager that is actually down, and arming it against a stop
+        # that failed would start a session nobody asked for.
+        return 0, f"display manager {unit} stopped\n{_arm_dm_restore_guard()}\n"
     return 0, f"display manager {unit} {action}ed\n"
 
 

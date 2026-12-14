@@ -107,8 +107,21 @@ if $MACHINE_CLEANUP; then
         # Clear "leave the setup alone" first: it is set by --setup-only and by
         # hand while debugging, and it makes the recovery path below do nothing.
         sudo -n "$PRIV_BIN" keep-setup off >/dev/null 2>&1 || true
-        sudo -n "$PRIV_BIN" recover 2>/dev/null || sudo "$PRIV_BIN" recover \
-            || echo "Warning: helper recover failed; autologin/sudoers may need manual repair." >&2
+        # Do not hide which half failed.  The previous form sent the helper's own
+        # output to /dev/null and fell back to an interactive sudo, which cannot
+        # prompt over ssh: the operator saw "a terminal is required to read the
+        # password" and could not tell a sudo problem from a helper problem (seen on
+        # the COSMIC box, 2026-12-14, where the helper itself was the thing that
+        # failed and the grant was already gone).
+        if sudo -n "$PRIV_BIN" recover; then
+            :
+        elif sudo "$PRIV_BIN" recover; then
+            echo "  (the helper needed a password and answered)"
+        else
+            echo "Warning: neither passwordless sudo nor interactive sudo could run the helper." >&2
+            echo "         Repair from a terminal where sudo works:" >&2
+            echo "           sudo $PRIV_BIN recover" >&2
+        fi
     else
         echo "  no helper installed at $PRIV_BIN; restoring from this checkout"
         sudo python3 -B -s -m harness.reboot recover \
@@ -125,9 +138,24 @@ if $MACHINE_CLEANUP; then
         || echo "Warning: idle/lock restore failed; run ./pytest.sh --cleanup from the desktop session." >&2
 
     # Say what is left, so a half-cleaned machine cannot pass for a clean one.
-    if [[ -x "$PRIV_BIN" ]]; then
-        sudo -n "$PRIV_BIN" status 2>/dev/null || python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot import recovery; print("recovery unit:", recovery.RECOVER_UNIT_NAME)' "$SCRIPT_DIR"
+    # These are read-only checks that need no privilege: the helper's own `status`
+    # asks for the grant this path has just removed, so on a correctly cleaned box
+    # it always failed and the old line printed only the unit's name, which told
+    # nobody whether the backstop was still enabled.
+    echo "  remaining state:"
+    if [[ -e "$SUDOERS_FILE" ]]; then
+        echo "    passwordless sudo grant: STILL PRESENT ($SUDOERS_FILE)"
+    else
+        echo "    passwordless sudo grant: absent"
     fi
+    unit_state="$(systemctl is-enabled gui-testing-recover.service 2>&1 | head -1)"
+    if [[ "$unit_state" == "enabled" ]]; then
+        echo "    boot-time recovery unit: ENABLED - harness state is still on this machine"
+    else
+        echo "    boot-time recovery unit: $unit_state"
+    fi
+    resume_state="$(systemctl --user is-enabled gui-testing-resume.service 2>&1 | head -1)"
+    echo "    resume unit (this user): $resume_state"
     echo "Machine cleanup complete. Artifacts were left alone (see --clean-only)."
     exit 0
 fi
@@ -205,7 +233,7 @@ fi
 # measured by whether the region below it changed, answers the question in two
 # seconds - and it also catches dead input injection and a missing Wayland
 # socket.  Set GUI_TESTING_SKIP_GUI_PREFLIGHT=1 to start regardless.
-if [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]] && ! $CLEAN_ONLY; then
+if [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]] && ! $CLEAN_ONLY && ! $SETUP_ONLY; then
     echo ""
     echo "GUI preflight: clicking the desktop's open coordinate and looking for a menu..."
     if ! "$VENV_DIR/bin/python3" "$SCRIPT_DIR/scripts/gui_preflight.py"; then
@@ -213,15 +241,20 @@ if [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]] && ! $CLEAN_ONLY; then
         echo "Refusing to start: the desktop did not respond to the harness." >&2
         echo "  Unlock the session (or fix injection), then start again; or set" >&2
         echo "  GUI_TESTING_SKIP_GUI_PREFLIGHT=1 to run anyway." >&2
-        if $SETUP_ONLY; then
-            # --setup-only is also how a box is left armed between runs, so do
-            # not undo the arming over a desktop problem the harness is not part of.
-            echo "  (Setup itself completed; the arming is left in place.)" >&2
-            exit 0
-        fi
         exit 1
     fi
     echo ""
+elif $SETUP_ONLY && [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]]; then
+    # Arming does not need a desktop it can click on, and the machine usually has
+    # no user session at this point - right after --cleanup, or after a crashed run
+    # that left it at the greeter.  Gating setup on the desktop used to abort
+    # --setup-only before the privileged section ran, and say "the arming is left
+    # in place" about a machine nothing had armed (observed on the COSMIC box,
+    # 2026-12-14: autologin still 0 lines, grant absent, after two --setup-only
+    # runs that each exited 0).  A run still cannot start against a dead desktop.
+    echo ""
+    echo "Skipping the GUI preflight: --setup-only arms the machine, and a machine"
+    echo "being armed usually has no user session to click on yet."
 fi
 
 # --- Determine if reboot test setup is needed ---
@@ -429,8 +462,8 @@ SUDOERS
         # resume units, and disables itself.  This is the guarantee that a
         # crashed or interrupted run can never leave the machine needing a
         # reinstall.  While hand-debugging a run you are about to resume,
-        # "sudo touch /var/lib/gui-testing/keep-setup" makes recovery leave
-        # everything alone.
+        # "sudo $PRIV_BIN keep-setup on" makes recovery leave everything alone;
+        # "keep-setup status" says which of the two it will do.
         recover_script="$(mktemp)"
         recover_unit="$(mktemp)"
         if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from harness.reboot.recovery import build_recover_script, build_recover_unit; open(sys.argv[2], "w").write(build_recover_script()); open(sys.argv[3], "w").write(build_recover_unit())' "$SCRIPT_DIR" "$recover_script" "$recover_unit"; then
@@ -511,11 +544,44 @@ SUDOERS
             echo "setup alone; starting a run or ./pytest.sh --cleanup turns that off."
         fi
         echo ""
-        echo "Setup only: helper, sudoers grant, autologin, linger and the kernel guard"
-        echo "are armed and left that way.  Start the run with"
-        echo "  cd $SCRIPT_DIR && ./pytest.sh ${PYTEST_ARGS[*]:-}"
-        echo "Undo this with: ./pytest.sh --cleanup"
-        exit 0
+        # Report what is armed by reading the machine, not by remembering what this
+        # script tried.  Two --setup-only runs on the COSMIC box of 2026-12-14 each
+        # exited 0 and printed "armed and left that way" on a machine whose grant was
+        # never installed, because the GUI preflight above had returned first; the
+        # next boot then found nothing to recover and the operator had no way to see
+        # that from the summary.  Arming is the entire product of --setup-only, so if
+        # it is not there, that is a failure and not a note.
+        armed=true
+        if [[ -e "$SUDOERS_FILE" ]] && sudo -n "$PRIV_BIN" status >/dev/null 2>&1; then
+            echo "  sudoers grant: installed and working ($PRIV_BIN)"
+        else
+            echo "  sudoers grant: NOT installed" >&2
+            armed=false
+        fi
+        if systemctl is-enabled gui-testing-recover.service >/dev/null 2>&1; then
+            echo "  boot-time recovery unit: enabled"
+        else
+            echo "  boot-time recovery unit: NOT enabled" >&2
+            armed=false
+        fi
+        if sudo -n "$PRIV_BIN" status 2>/dev/null | grep -Eq '"passwordless_sudo":[[:space:]]*true'; then
+            echo "  autologin/linger as recorded by the helper: armed"
+        else
+            echo "  autologin/linger as recorded by the helper: not confirmed" >&2
+            armed=false
+        fi
+        if $armed; then
+            echo ""
+            echo "Setup only: helper, sudoers grant, autologin, linger and the kernel guard"
+            echo "are armed and left that way.  Start the run with"
+            echo "  cd $SCRIPT_DIR && ./pytest.sh ${PYTEST_ARGS[*]:-}"
+            echo "Undo this with: ./pytest.sh --cleanup"
+            exit 0
+        fi
+        echo ""
+        echo "--setup-only did not arm this machine.  Nothing above is in effect, so a" >&2
+        echo "run started from here cannot reboot and come back." >&2
+        exit 1
     fi
 
     # Cleanup function: restore autologin + remove the sudoers rule.

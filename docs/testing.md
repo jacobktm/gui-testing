@@ -34,7 +34,28 @@
 # Undo machine state an aborted run left behind (passwordless sudoers rule,
 # autologin, resume units, idle/lock policy, run marker) and exit
 ./pytest.sh --cleanup
+
+# Arm sudo/autologin/linger/recovery and exit, without running anything.  This is
+# what a box needs before a run started somewhere sudo cannot prompt (ssh, a
+# timer).  It prints what is actually armed, read back from the machine, and
+# exits non-zero when arming did not happen.
+./pytest.sh --setup-only
 ```
+
+Two properties of these two commands are worth knowing, because both were
+learned from a box that behaved otherwise:
+
+- `--setup-only` does **not** run the GUI preflight. Arming needs no desktop, and a
+  machine being armed usually has no user session yet - straight after `--cleanup`,
+  or after a crash left it at the greeter. Gating it on the desktop aborted it
+  before the privileged half ran, while reporting that the arming was in place:
+  two `--setup-only` runs on the COSMIC box of 2026-12-14 each exited 0 and left
+  `autologin: 0` and no sudoers rule. A run still refuses to start against a
+  desktop it cannot drive.
+- `--cleanup` states what is left (grant present or absent, recovery unit, resume
+  unit) using checks that need no privilege. Asking the installed helper for its
+  `status` cannot work there, because the grant it queries is the thing cleanup has
+  just removed - which is how the old version ended up printing only a unit name.
 
 ### Environment Control
 

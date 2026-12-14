@@ -47,6 +47,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+# Same margin the run-start preflight uses for "a menu appeared".
+MENU_CHANGE_THRESHOLD = 0.02
 
 RESETS = ("battery", "performance")
 
@@ -70,8 +76,20 @@ def main(argv: list[str]) -> int:
     from harness.display.x11 import ensure_x_display
     from harness.gui.coords import adjust_coords, get_display_resolution
     from harness.platform import detect_platform, get_flavor_for_os_id
+    from harness.reboot.idle import disable_idle, restore_idle, save_idle_state
     from handlers.system76_power import System76Power
     from workflows.system76_power import System76PowerGUIWorkflow
+
+    # A sweep takes tens of minutes of clicking, and a desktop left alone during
+    # that time locks: on 2026-12-14 a second sweep of this panel reported every
+    # stored coordinate as missing because the session had gone to its lock screen
+    # between one measurement and the next.  A run gets this protection from
+    # pytest.sh; a probe asked of the same desktop needs it too.
+    save_idle_state()
+    idle = disable_idle()
+    print(f"idle/lock protection: applied {len(idle['applied'])}, "
+          f"readback_ok={idle['readback_ok']}"
+          + (f", errors={idle['errors']}" if idle.get("errors") else ""))
 
     display, note = ensure_wayland_display()
     xdisplay, xnote = ensure_x_display()
@@ -114,6 +132,56 @@ def main(argv: list[str]) -> int:
         wf.driver.go_to((0.5, 0.5))
         wf.driver.click_at((0.5, 0.5))
         time.sleep(0.6)
+
+    def desktop_answers() -> tuple[bool, str]:
+        """Does the open click actually draw a menu?
+
+        A miss and a desktop that cannot be driven look identical in the sweep
+        table: both say "profile unchanged".  On 2026-12-14 a second sweep of this
+        panel reported every stored coordinate as missing because the session had
+        gone to its lock screen between measurements - the clicks were reaching a
+        lock screen, not a menu.  Decide that question before any row is judged, by
+        comparing frames around the open click, in frame pixels.
+        """
+        from gui_preflight import changed_fraction, image_size, menu_box
+        from harness.screenshots import capture
+
+        wf.driver.go_to((0.5, 0.5))
+        wf.driver.click_at((0.5, 0.5))
+        time.sleep(0.6)
+        try:
+            before = capture("/tmp/gui-testing-rows-before.png").path
+        except Exception as exc:
+            return False, f"cannot capture a frame: {exc}"
+        if not wf.open_power_settings(None).success:
+            return False, "open_power_settings reported failure"
+        time.sleep(1.5)
+        try:
+            after = capture("/tmp/gui-testing-rows-after.png").path
+        except Exception as exc:
+            return False, f"cannot capture a frame: {exc}"
+        dismiss()
+        width, height = image_size(after)
+        box = menu_box(width, height, adjust_coords(clicks[0], src, panel))
+        fraction = changed_fraction(before, after, box)
+        return fraction >= MENU_CHANGE_THRESHOLD, (
+            f"changed fraction {fraction:.4f} in {box} (frames {width}x{height}, "
+            f"click space {panel[0]}x{panel[1]}, threshold {MENU_CHANGE_THRESHOLD})"
+        )
+
+    answers, why = desktop_answers()
+    print(f"desktop answers the open click: {answers} - {why}")
+    if not answers:
+        print("FAIL: the click that opens the menu changes nothing on screen, so no "
+              "row can be judged from this state. A locked or unlocked-but-blank "
+              "session, a panel that is not drawn, or input not reaching the "
+              "compositor all look like this; the sweep would report every "
+              "coordinate as missing, which would be a false verdict about the "
+              "desktop rather than about the coordinates.")
+        if saved_level:
+            lights.restore_state(saved_level)
+        restore_idle()
+        return 2
 
     if args.annotate:
         if wf.open_power_settings(None).success:
@@ -178,6 +246,8 @@ def main(argv: list[str]) -> int:
         print(f"{cy:8.4f}  {cells[0]:>24}  {cells[1]:>24}  {verdict}")
 
     handler.switch_perf_profile(args.restore)
+    restore_idle()
+    print("idle/lock protection: restored")
     if saved_level:
         ok = lights.restore_state(saved_level)
         print(f"\nbrightness at end: {lights.current()}/{lights.maximum()} "

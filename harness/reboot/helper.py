@@ -133,6 +133,16 @@ DM_UNITS = ("gdm3", "gdm", "cosmic-greeter", "lightdm", "sddm")
 #: console is dead, and the run sits there until someone presses the power
 #: button (seen on Pop!_OS 22.04, nvidia-open 595).  Panicking instead turns it
 #: into a reboot the resume unit picks up in seconds.
+#:
+#: `softlockup_panic` only covers a loop that still takes the scheduler tick; a
+#: machine stuck with interrupts off - which is what the paragraph above
+#: describes, and what a hang inside the reboot path looks like - never ticks, so
+#: only the hard lockup detector (NMI based) fires for it.  Measured on the
+#: Pop!_OS 24.04/COSMIC box on 2026-12-14, after it failed to come back from a
+#: transition reboot for 3984 minutes with an empty `/sys/fs/pstore`:
+#: `kernel.hardlockup_panic = 0` and `kernel.nmi_watchdog = 0`, i.e. that detector
+#: was off, so a stuck CPU stayed silent forever.
+#:
 #: Only armed while a run is live; :func:`cmd_kernel_guard` restores whatever
 #: was in effect beforehand, and the boot-time recovery unit disarms it if the
 #: run died without cleaning up.
@@ -140,6 +150,14 @@ KERNEL_GUARD_SYSCTLS = {
     "kernel.panic": "30",
     "kernel.panic_on_oops": "1",
     "kernel.softlockup_panic": "1",
+    "kernel.hardlockup_panic": "1",
+}
+
+#: Tried but not required: some CPUs cannot turn the NMI watchdog on at runtime,
+#: and losing hard-lockup detection is not a reason to refuse the rest of the
+#: guard.  What happened is reported so a run log says which detectors were live.
+KERNEL_GUARD_OPTIONAL_SYSCTLS = {
+    "kernel.nmi_watchdog": "1",
 }
 
 #: Saved pre-run sysctl values, so ``kernel-guard off`` puts them back.
@@ -522,7 +540,7 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
 
     def current() -> dict[str, str]:
         values: dict[str, str] = {}
-        for name in KERNEL_GUARD_SYSCTLS:
+        for name in list(KERNEL_GUARD_SYSCTLS) + list(KERNEL_GUARD_OPTIONAL_SYSCTLS):
             try:
                 values[name] = _sysctl_path(name).read_text(encoding="utf-8").strip()
             except OSError:
@@ -552,12 +570,30 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
                     except OSError:
                         pass
                 return 1, f"could not arm {name}: {exc}\n"
+        notes: list[str] = []
+        for name, value in KERNEL_GUARD_OPTIONAL_SYSCTLS.items():
+            path = _sysctl_path(name)
+            try:
+                saved[name] = path.read_text(encoding="utf-8").strip()
+                path.write_text(value, encoding="utf-8")
+                notes.append(f"{name} -> {value}")
+            except OSError as exc:
+                # Nothing changed, so nothing of it goes in `saved`: `off` must not
+                # write back a value this run never read.
+                notes.append(f"{name} left at its current value ({exc})")
         try:
             KERNEL_GUARD_STATE.parent.mkdir(parents=True, exist_ok=True)
             KERNEL_GUARD_STATE.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
             return 1, f"armed but could not save the previous values: {exc}\n"
-        return 0, "kernel guard armed (an Oops now reboots into the resume path)\n"
+        hard = current().get("kernel.hardlockup_panic", "?")
+        nmi = current().get("kernel.nmi_watchdog", "?")
+        detail = (
+            "hard lockup detection: panic switch %s, NMI watchdog %s" % (hard, nmi)
+            + ("" if nmi == "1" else " - a CPU stuck with interrupts off will not panic on this machine")
+        )
+        return 0, ("kernel guard armed (an Oops now reboots into the resume path); "
+                   + detail + "; " + "; ".join(notes) + "\n")
 
     # action == "off"
     if not KERNEL_GUARD_STATE.is_file():

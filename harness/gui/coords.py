@@ -23,10 +23,27 @@ class Coords:
 
     POP_24 = {
         "open_settings": OPEN,
-        # Pop!_OS 24.04: profile positions observed after the initial settings click.
-        "profile_battery": (0.955, 0.13),
-        "profile_balanced": (0.955, 0.18),
-        "profile_performance": (0.955, 0.24),
+        # Pop!_OS 24.04 (COSMIC) profile rows in the power menu, measured on the
+        # 24.04 test machine on 2026-12-14 by scripts/measure_menu_rows.py: the
+        # profile is reset over the CLI, the menu is opened with the click below,
+        # one y is clicked, and `system76-power profile` is read back.  Each y was
+        # tried from two starting profiles so a miss cannot look like a hit.
+        # The rows occupy these bands of the click space (1920x1200 on that box,
+        # a 3840x2400 panel at 200%):
+        #
+        #   Battery          0.100 .. 0.140   (144 px)
+        #   Balanced         0.150 .. 0.180   (198 px)
+        #   High Performance 0.190 .. 0.230   (252 px)
+        #
+        # and the brightness slider starts at 0.26.  These are band centres, not
+        # edges: the values that were here before (0.13, 0.18, 0.24) were correct
+        # for the first two only by landing near the bottom edge of their row, and
+        # 0.24 is in the dead zone between High Performance and the slider - which
+        # is how two GUI checks of the 2026-12-11 run failed while looking like the
+        # product refusing High Performance.
+        "profile_battery": (0.955, 0.12),
+        "profile_balanced": (0.955, 0.165),
+        "profile_performance": (0.955, 0.21),
     }
     UBUNTU_26 = {
         "open_settings": OPEN,

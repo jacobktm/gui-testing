@@ -183,10 +183,18 @@ without cleaning up. Both are recorded under `/var/lib/gui-testing/` so the
 machine gets back exactly what it had before.
 
 - **Kernel guard** (`kernel.panic=30`, `kernel.panic_on_oops=1`,
-  `kernel.softlockup_panic=1`). A GPU driver Oops does not just fail a test:
-  with interrupts disabled the machine stops responding, so resume never runs
-  and the run waits for a power button. Panicking turns it into a reboot the
-  resume unit picks up in seconds.
+  `kernel.softlockup_panic=1`, `kernel.hardlockup_panic=1`, and
+  `kernel.nmi_watchdog=1` where the CPU allows it). A GPU driver Oops does not
+  just fail a test: with interrupts disabled the machine stops responding, so
+  resume never runs and the run waits for a power button. Panicking turns it into
+  a reboot the resume unit picks up in seconds. `softlockup_panic` only catches a
+  loop that still takes the scheduler tick; a CPU stuck with interrupts off needs
+  the NMI-based hard lockup detector, and that detector is off unless both
+  `hardlockup_panic` and `nmi_watchdog` are set - measured on the Pop!_OS
+  24.04/COSMIC box, which showed `hardlockup_panic=0` and `nmi_watchdog=0` after
+  sitting 3984 minutes dead after a reboot it asked for, with nothing in
+  `/sys/fs/pstore` to say why. `kernel-guard status` prints which of these are
+  live, and the arming report says so when the NMI watchdog cannot be enabled.
 - **Linger** for the desktop user. logind stops `user@<uid>.service` when the
   user's last session ends, and a resumed run is a unit inside that manager —
   so stopping the display server (which a discrete-GPU power toggle needs)

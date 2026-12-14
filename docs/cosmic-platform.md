@@ -255,8 +255,12 @@ in the middle of a run. Reconstructing it from the machine, not from memory:
 
 The framework's part in this is now recorded rather than remembered: the boot-time
 recovery writes `ABORTED-no-live-run.txt` into the bundle of a run whose machine
-never came back, and that note states when the live run last refreshed its marker
-and for how many minutes the machine was silent.
+never came back, and that note states when the live run last refreshed its marker,
+for how many minutes the machine was silent, and whether either pstore location
+(`/sys/fs/pstore`, and `/var/lib/systemd/pstore` where systemd parks a record on
+the next boot) holds anything from the boot that ended.  Both empty is itself the
+finding: nothing panicked, so the machine hung below the point where any diagnostic
+is written.
 
 This run *did* resume, so that note was not written - the gap was simply invisible.
 The resume wrapper now compares this boot against the newest file in the bundle and
@@ -267,6 +271,36 @@ minutes that no outage note explains. On that bundle the pair the check finds is
 to `2026-12-14T16:59:06Z items/cli.graphics_transition.nvidia_to_hybrid/action/003-command.json`:
 3984 minutes, inside one item, which a reviewer should not have to notice by
 subtracting timestamps by hand.
+
+## What COSMIC's power-menu rows actually occupy
+
+`scripts/measure_menu_rows.py` measured this on the box on 2026-12-14, with no
+model in the loop: reset the profile over the CLI, open the menu with the click the
+flavor uses, click one y, read `system76-power profile` back.  Every y was tried
+from two starting profiles (`battery` and `performance`), because with one reset a
+miss on the row that reset names is indistinguishable from a hit.  Click-space y,
+on a 1920x1200 logical panel:
+
+| row | band (click-space y) | band in px |
+| --- | --- | --- |
+| Battery | 0.100 - 0.140 | 120 - 168 |
+| Balanced | 0.150 - 0.180 | 180 - 216 |
+| High Performance | 0.190 - 0.230 | 228 - 276 |
+| (nothing) | 0.240 - 0.250 | - |
+| brightness slider | 0.260 - 0.270 | backlight moved +230 |
+
+`Coords.POP_24` now stores the band centres (0.12, 0.165, 0.21).  The values before
+were 0.13, 0.18 and 0.24: the first two sat near the bottom edge of their row and
+worked, **0.24 is in the dead zone between High Performance and the slider**.  That
+is the whole explanation of the two `*_to_performance` GUI failures in the
+2026-12-11 run: the CLI side of those same transitions passed, the model said the
+menu showed no change, and the product was never asked - the click landed 36 px
+below the row.  `balanced` and `battery` passing while `performance` failed is what
+made it look like a refusal rather than a miss.
+
+Re-run `scripts/measure_menu_rows.py` on any machine before trusting its rows: the
+fractions are only transferable between machines with the same logical panel size
+and theme, and `adjust_coords()` corrects aspect ratio, not layout.
 
 ## What has been exercised on that machine, and what has not
 

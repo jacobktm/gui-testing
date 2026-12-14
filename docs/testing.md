@@ -273,8 +273,27 @@ Artifacts are saved in `artifacts/<run-id>/` (run id like
 - `plan.json`, `reboot-marker`, `context.json` - what was collected, the pending
   reboot, and the machine/desktop the run recorded
 
-### Auditing a Finished Run
+### Measuring Where Menu Rows Are
 
+`Coords` stores a desktop's menu rows as fractions of the panel, and
+`adjust_coords` can only correct an aspect ratio - so a value measured on one
+panel is a guess on another. To check a machine's own coordinates rather than
+argue about them:
+
+```bash
+python3 scripts/measure_menu_rows.py --annotate /tmp/menu.png
+```
+
+It resets the power profile over the CLI, opens the menu with the same click path
+a run uses, clicks one y at a time, and reads `system76-power profile` back - the
+same signal the GUI checks assert on. It prints each row's measured band, and
+exits 1 if a coordinate the flavor stores lands outside the band of the row it
+names. Run it on a machine that has never been measured (Pop!_OS 26.04, for
+instance) before trusting its layout. `--annotate` writes the open menu with
+labelled grid lines, which is how a disagreement between the sweep and a screenshot
+gets settled.
+
+### Auditing a Finished Run
 A report says what the harness concluded. To check that each conclusion has
 evidence behind it, run the bundle through `scripts/audit_bundle.py` (read-only):
 

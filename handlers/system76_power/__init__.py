@@ -17,6 +17,7 @@ from .system76_power import (
     discrete_device_nodes,
     discrete_gpu_state,
     discrete_pci_addresses,
+    power_daemon_state,
     probe_switchable,
 )
 

@@ -845,7 +845,7 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
         if self.artifacts is None or not item_id:
             return
         try:
-            from handlers.system76_power.system76_power import discrete_gpu_state
+            from handlers.system76_power.system76_power import discrete_gpu_state, power_daemon_state
 
             self.artifacts.save_detection(
                 item_id, "diagnose",
@@ -853,6 +853,7 @@ class System76PowerCLIWorkflow(Workflow, GraphicsTransitionMixin):
                     "requested": state,
                     "problem": problem,
                     "holders": [{"pid": pid, "name": name} for pid, name in holders],
+                    "daemon": power_daemon_state(),
                     "before": before,
                     "after": discrete_gpu_state(),
                 },

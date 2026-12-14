@@ -190,6 +190,42 @@ def discrete_gpu_state() -> dict:
     }
 
 
+def power_daemon_state(timeout: float = 10.0) -> dict:
+    """What systemd says about ``com.system76.PowerDaemon``, JSON-friendly.
+
+    A failed graphics-power toggle is not only a kernel question: the daemon
+    itself can end up wedged, and then the silence moves up a level - every
+    ``system76-power`` call blocks, including the ones the harness needs to
+    report the problem.  Observed on the COSMIC box on 2026-12-14: after
+    ``graphics power off`` timed out, the unit sat in ``deactivating`` with the
+    dGPU unbound (``driver: null``) but still in ``D0``, and only a boot cleared
+    it.  Nothing in the bundle said so, because the restart the harness attempted
+    discarded its result.
+
+    Unprivileged: ``systemctl show`` needs no root.  Never raises - a state that
+    cannot be read is itself worth recording.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "systemctl", "show", "com.system76.PowerDaemon.service",
+                "-p", "ActiveState", "-p", "SubState", "-p", "UnitFileState",
+                "-p", "Result", "-p", "NRestarts", "-p", "MainPID",
+            ],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        state = {
+            line.split("=", 1)[0]: line.split("=", 1)[1]
+            for line in (result.stdout or "").splitlines()
+            if "=" in line
+        }
+        if not state:
+            state = {"ActiveState": "unknown", "stderr": (result.stderr or "").strip()[:200]}
+        return state
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not create failures
+        return {"ActiveState": "unknown", "error": f"{type(exc).__name__}: {exc}"}
+
+
 class GraphicsSwitchingUnsupported(RuntimeError):
     """The CLI reports graphics switching is unavailable on this system.
 
@@ -487,14 +523,34 @@ class System76Power:
         trying to clean up after this very call.  A hung *client* is already
         handled by :meth:`_run`, which SIGKILLs the child's own process group on
         timeout.
+
+        The attempt and its outcome are logged.  Discarding them made a wedged
+        daemon unattributable: on 2026-12-14 the harness restarted the daemon
+        after a graphics-power timeout, the unit stayed wedged, the machine
+        needed a boot, and the bundle showed a failure with no sign that a
+        recovery had even been attempted.  Recording ``restarted`` plus the unit
+        state afterwards separates "the product did not recover" from "the
+        harness never tried".
         """
+        before = power_daemon_state()
+        outcome = {"attempt": "systemctl restart com.system76.PowerDaemon.service", "before": before}
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ['sudo', '-n', 'systemctl', 'restart', 'com.system76.PowerDaemon.service'],
-                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
             )
-        except Exception:
-            pass
+            outcome["returncode"] = result.returncode
+            if result.stderr:
+                outcome["stderr"] = result.stderr.strip()[:300]
+        except Exception as exc:  # noqa: BLE001 - a failed restart is evidence, not a crash
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+        import time
+
+        time.sleep(3)
+        outcome["after"] = power_daemon_state()
+        outcome["recovered"] = outcome["after"].get("ActiveState") == "active"
+        self._log({"type": "power_daemon_restart", **outcome})
+        return outcome
 
     def set_graphics_power(self, state=None):
         if state not in ('on', 'off'):

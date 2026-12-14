@@ -80,7 +80,40 @@ that decides coverage here - no GUI graphics mode - is the same, so a 26.04 run
 should skip exactly the same 12 items. Add a `popos/pop26.py` only when that
 release actually differs in the desktop.
 
+## Turning the discrete GPU off wedges the power daemon
+
+Recorded on 2026-12-14 while the suite ran `cli.graphics_power` on this machine
+(hybrid mode, on AC, no other user of the dGPU):
+
+- `system76-power graphics power off` did not return; the harness's 45 s timeout
+  fired, which matches what the same check showed on the 22.04 box, where four
+  300 s timeouts were recorded with no stdout and no stderr.
+- The machine explains itself in sysfs, which the harness snapshots before and
+  after: `0000:01:00.0` was bound to `nvidia`, `power_state=D0`,
+  `d3cold_allowed=1`, `nvidia` refcount 32 beforehand; afterwards the same device
+  was **still in `D0`** with `driver=null` and the refcount down to 13. So the
+  driver came off the device and the device never powered down.
+- `com.system76.PowerDaemon.service` then sat in **`deactivating`**
+  (`NRestarts=0`), and every power query blocked: `system76-power graphics`,
+  `graphics power` and `profile` all printed nothing. `system76-power` never
+  recovered; a boot did, after which `graphics` answered `hybrid` and
+  `graphics power` answered `on (discrete)`.
+
+Two things follow for the harness. The first is already in place: the failed
+toggle is not left as a bare timeout, the bundle holds the sysfs before/after pair
+plus the holding processes. The second is new: the daemon's own systemd state is
+recorded in that diagnosis, and the restart the handler attempts is logged with
+the unit state before and after. Discarding that output made the wedge
+unattributable - the harness *had* restarted the daemon and it had not come back,
+and nothing in the bundle showed a recovery had been attempted at all.
+
+A run should not be surprised by this again in the middle of its remaining items:
+with the daemon wedged, every later power query blocks until its own timeout, so
+this item is best treated as the last of the graphics checks on a COSMIC machine.
+
 ## How the harness drives COSMIC
+
+
 
 | Concern | Mechanism on COSMIC |
 |---|---|

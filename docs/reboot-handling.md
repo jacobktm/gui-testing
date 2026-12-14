@@ -195,6 +195,11 @@ machine gets back exactly what it had before.
   sitting 3984 minutes dead after a reboot it asked for, with nothing in
   `/sys/fs/pstore` to say why. `kernel-guard status` prints which of these are
   live, and the arming report says so when the NMI watchdog cannot be enabled.
+  The saved pre-run values are kept in `/var/lib/gui-testing`, which survives a
+  reboot while the sysctls themselves do not, so `kernel-guard on` re-reads the
+  machine and re-applies whatever fell back instead of trusting the state file:
+  a stale file used to make arming report success on a machine whose guard had been
+  off since the last boot.
 - **Linger** for the desktop user. logind stops `user@<uid>.service` when the
   user's last session ends, and a resumed run is a unit inside that manager —
   so stopping the display server (which a discrete-GPU power toggle needs)

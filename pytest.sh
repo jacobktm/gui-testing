@@ -502,10 +502,15 @@ SUDOERS
     # Both are recorded by the helper and undone by the cleanup below, or by the
     # boot-time recovery unit if this run dies without cleaning up.
     if [[ -x "$PRIV_BIN" ]]; then
-        if sudo -n "$PRIV_BIN" kernel-guard on >/dev/null 2>&1; then
-            echo "Armed panic-on-Oops for this run: a driver oops reboots into resume."
+        # Print what the helper actually did rather than asserting it worked: the
+        # guard's sysctls do not survive a reboot, so an earlier arming's state file
+        # used to make this report "Armed" on a machine reading kernel.panic=0.  The
+        # helper now checks the values and says which ones it had to put back.
+        if guard_report=$(sudo -n "$PRIV_BIN" kernel-guard on 2>&1); then
+            echo "Kernel guard: ${guard_report}"
         else
             echo "Note: could not arm the kernel guard; a driver oops may freeze the machine." >&2
+            echo "  ${guard_report}" >&2
         fi
         if sudo -n "$PRIV_BIN" linger on "$(id -un)" >/dev/null 2>&1; then
             echo "Enabled linger for $(id -un): the run survives a display-server restart."

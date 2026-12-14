@@ -554,19 +554,36 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
         return 0, "\n".join(lines) + "\n"
 
     if action == "on":
-        if KERNEL_GUARD_STATE.is_file():
-            return 0, "kernel guard already armed\n"
+        # A state file does not mean the machine is armed.  The saved values live in
+        # /var/lib/gui-testing and survive a reboot; the sysctls they describe do
+        # not.  Reaching `on` with a stale file - a previous run that never got to
+        # `off`, then a boot - used to print "kernel guard already armed" and change
+        # nothing, and `--setup-only` reported "Armed panic-on-Oops for this run" on
+        # a machine reading kernel.panic=0: the guard existed on paper only.  So
+        # verify the values, and re-arm whatever fell back to the default.
+        re_armed = KERNEL_GUARD_STATE.is_file()
         saved: dict[str, str] = {}
+        if re_armed:
+            try:
+                loaded = json.loads(KERNEL_GUARD_STATE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    saved = {str(k): str(v) for k, v in loaded.items()}
+            except (OSError, ValueError):
+                saved = {}
+        restored: list[str] = []
         for name, value in KERNEL_GUARD_SYSCTLS.items():
             path = _sysctl_path(name)
             try:
-                saved[name] = path.read_text(encoding="utf-8").strip()
-                path.write_text(value, encoding="utf-8")
+                previous = path.read_text(encoding="utf-8").strip()
+                if previous != value:
+                    saved.setdefault(name, previous)
+                    path.write_text(value, encoding="utf-8")
+                    restored.append(name)
             except OSError as exc:
                 # Put back what we already changed; a partial arm is worse than none.
-                for done_name, done_value in saved.items():
+                for done_name in restored:
                     try:
-                        _sysctl_path(done_name).write_text(done_value, encoding="utf-8")
+                        _sysctl_path(done_name).write_text(saved.get(done_name, ""), encoding="utf-8")
                     except OSError:
                         pass
                 return 1, f"could not arm {name}: {exc}\n"
@@ -574,9 +591,13 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
         for name, value in KERNEL_GUARD_OPTIONAL_SYSCTLS.items():
             path = _sysctl_path(name)
             try:
-                saved[name] = path.read_text(encoding="utf-8").strip()
-                path.write_text(value, encoding="utf-8")
-                notes.append(f"{name} -> {value}")
+                previous = path.read_text(encoding="utf-8").strip()
+                if previous != value:
+                    saved.setdefault(name, previous)
+                    path.write_text(value, encoding="utf-8")
+                    notes.append(f"{name} -> {value}")
+                else:
+                    notes.append(f"{name} already {value}")
             except OSError as exc:
                 # Nothing changed, so nothing of it goes in `saved`: `off` must not
                 # write back a value this run never read.
@@ -592,8 +613,11 @@ def cmd_kernel_guard(action: str) -> tuple[int, str]:
             "hard lockup detection: panic switch %s, NMI watchdog %s" % (hard, nmi)
             + ("" if nmi == "1" else " - a CPU stuck with interrupts off will not panic on this machine")
         )
-        return 0, ("kernel guard armed (an Oops now reboots into the resume path); "
-                   + detail + "; " + "; ".join(notes) + "\n")
+        head = ("kernel guard re-armed (%s had fallen back to their default)"
+                % ", ".join(restored)) if (re_armed and restored) else (
+            "kernel guard already armed, values confirmed" if re_armed
+            else "kernel guard armed (an Oops now reboots into the resume path)")
+        return 0, (head + "; " + detail + "; " + "; ".join(notes) + "\n")
 
     # action == "off"
     if not KERNEL_GUARD_STATE.is_file():

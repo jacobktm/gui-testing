@@ -7,23 +7,34 @@
 
 Exit 0 when every coordinate the platform flavor stores for this desktop lands
 inside a row that the machine confirmed; exit 1 when one does not, printing where
-the rows actually are.  Read-only apart from clicking and resetting the power
-profile, which it restores to ``--reset`` (default ``balanced``) at the end.
+the rows actually are.  Read-only apart from clicking, and it puts the power
+profile and the backlight back the way it found them.
 
 Why this exists: `Coords` stores menu rows as fractions of the panel, and the
 harness clicks them after `adjust_coords`, which can only correct an **aspect
 ratio**.  A fraction of panel height says nothing about where a top-anchored menu
 draws its third row: the same row sits at 0.206 of a 1920x1200 panel and lower on
 a shorter one, so a value measured on one machine is a guess on another.  That is
-how two GUI checks of the COSMIC run of 2026-12-11 came to fail: the row for
-High Performance is at y~0.21 on that panel, and 0.24 falls in the gap below it,
-while battery and balanced - measured correctly - passed.
+how two GUI checks of the COSMIC run of 2026-12-11 came to fail: on that panel the
+High Performance row answers from y 0.19 to 0.23, and the stored 0.24 falls in the
+gap below it, while battery and balanced - measured correctly - passed.
 
 So each click is judged by the daemon's own answer, not by a screenshot or a
-model: reset the profile over the CLI, open the menu with the production click
-path, click one y, read `system76-power profile` back.  A row that moved the
-profile is a row.  Run this on a machine that has never been measured - Pop!_OS
-26.04, for instance - before trusting any coordinate on it.
+model:
+
+1. set the profile over the CLI to a known value,
+2. open the menu with the same click path a run uses,
+3. click one y,
+4. read `system76-power profile` back - the same signal the GUI checks assert on.
+
+A click only counts as hitting a row if it moved the profile **away from** the
+value it started at, so each y is tried from two different starting profiles
+(`battery` and `performance`).  Measuring from one reset only would make that
+row's own band invisible: with the profile reset to balanced every miss reads
+exactly like a hit on the Balanced row.
+
+Run this on a machine that has never been measured - Pop!_OS 26.04, for instance -
+before trusting any coordinate on it.
 """
 
 from __future__ import annotations
@@ -37,6 +48,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+RESETS = ("battery", "performance")
+
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
@@ -45,16 +58,20 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--y0", type=float, default=0.10, help="first click-space y")
     parser.add_argument("--y1", type=float, default=0.35, help="last click-space y")
     parser.add_argument("--step", type=float, default=0.01, help="sweep step in click-space y")
-    parser.add_argument("--reset", default="balanced",
-                        help="profile to set before each click, and at the end")
+    parser.add_argument("--restore", default="balanced",
+                        help="profile to leave the machine in")
     parser.add_argument("--annotate", metavar="PNG",
                         help="also write a screenshot of the open menu with labelled grid lines")
     args = parser.parse_args(argv[1:])
 
-    from harness.display.wayland import ensure_wayland_display, logical_resolution
+    from harness.brightness import BrightnessHandler
+    from harness.display import logical_resolution
+    from harness.display.wayland import ensure_wayland_display
     from harness.display.x11 import ensure_x_display
     from harness.gui.coords import adjust_coords, get_display_resolution
     from harness.platform import detect_platform, get_flavor_for_os_id
+    from handlers.system76_power import System76Power
+    from workflows.system76_power import System76PowerGUIWorkflow
 
     display, note = ensure_wayland_display()
     xdisplay, xnote = ensure_x_display()
@@ -68,26 +85,23 @@ def main(argv: list[str]) -> int:
     info = detect_platform()
     flavor = get_flavor_for_os_id(info.os_id, info)
     src = flavor.get_coord_source()
-    print(f"os_id={info.os_id} flavor={flavor.name} coord_source={src} panel(click space)={panel}")
-    print(f"logical panel: {logical_resolution()}")
+    print(f"os_id={info.os_id} flavor={flavor.name} coord_source={src} "
+          f"panel(click space)={panel} logical={logical_resolution()}")
 
     clicks = flavor.get_open_clicks()
     if not clicks:
         print("FAIL: this flavor declares no click to open its power menu")
         return 1
-    open_click = adjust_coords(clicks[0], src, panel)
     column = args.x if args.x is not None else adjust_coords(clicks[0], src, panel)[0]
-
-    from handlers.system76_power import System76Power
-    from workflows.system76_power import System76PowerGUIWorkflow
 
     handler = System76Power(artifacts=None)
     wf = System76PowerGUIWorkflow(artifacts=None)
-
-    def profile() -> str | None:
-        # The daemon's own answer: `system76-power profile` prints several
-        # sections, the profile being the first line ("Power Profile: Balanced").
-        return handler.get_perf_profile()
+    lights = BrightnessHandler()
+    # A sweep that lands below the profile rows lands on the brightness slider,
+    # and the panel keeps whatever that left: save it and put it back, or this
+    # probe silently changes the starting point of every brightness check after it.
+    saved_level = lights.save_state()
+    print(f"brightness at start: {lights.current()}/{lights.maximum()} (saved to {saved_level})")
 
     def tap(point) -> None:
         wf.driver.click_at(point)
@@ -102,14 +116,14 @@ def main(argv: list[str]) -> int:
         time.sleep(0.6)
 
     if args.annotate:
-        res = wf.open_power_settings(None)
-        if res.success:
+        if wf.open_power_settings(None).success:
             time.sleep(1.5)
             try:
                 from harness.screenshots import capture
-                from PIL import Image, ImageDraw
 
                 shot = capture("/tmp/gui-testing-menu-open.png")
+                from PIL import Image, ImageDraw
+
                 image = Image.open(shot.path).convert("RGB")
                 width, height = image.size
                 draw = ImageDraw.Draw(image)
@@ -122,7 +136,8 @@ def main(argv: list[str]) -> int:
                     if major:
                         draw.text((6, y + 3), f"y={frac:.2f}", fill=(255, 255, 0))
                 image.save(args.annotate)
-                print(f"annotated frame: {args.annotate} ({width}x{height} px)")
+                print(f"annotated frame: {args.annotate} ({width}x{height} px, "
+                      f"grid lines every 0.01 of the frame height)")
             except Exception as exc:
                 print(f"note: no annotated frame: {exc}")
         dismiss()
@@ -132,28 +147,51 @@ def main(argv: list[str]) -> int:
         ys.append(round(y, 4))
         y += args.step
 
-    print(f"\nsweeping {len(ys)} clicks at x={column:.4f}, profile reset to {args.reset!r} each time")
-    print(f"{'click_y':>9} {'logical px':>11}  profile after click")
+    print(f"\nsweeping {len(ys)} clicks at x={column:.4f}, "
+          f"each y tried from both {RESETS} profiles")
+    print(f"{'click_y':>8}  {'from battery':>24}  {'from performance':>24}  row")
     bands: dict[str, list[float]] = {}
+    brightness_moves: dict[float, int] = {}
     for cy in ys:
-        handler.switch_perf_profile(args.reset)
-        time.sleep(1.2)
-        res = wf.open_power_settings(None)
-        if not res.success:
-            print(f"{cy:9.4f} {'-':>11}  menu did not open: {res.summary}")
-            continue
-        tap((column, cy))
-        dismiss()
-        got = profile()
-        print(f"{cy:9.4f} {int(cy * panel[1]):>11}  {got}")
-        bands.setdefault(str(got), []).append(cy)
-    handler.switch_perf_profile(args.reset)
+        cells, rows_hit = [], []
+        for reset in RESETS:
+            handler.switch_perf_profile(reset)
+            time.sleep(1.2)
+            if not wf.open_power_settings(None).success:
+                cells.append(f"{reset}->(menu failed)")
+                continue
+            before = lights.current()
+            tap((column, cy))
+            dismiss()
+            got = handler.get_perf_profile()
+            after = lights.current()
+            if after is not None and before is not None and after != before:
+                brightness_moves[cy] = after - before
+            # Only a move away from the starting profile proves the click landed
+            # on a row; the same value could be a miss.
+            if got and got != reset:
+                rows_hit.append(got)
+            cells.append(f"{reset}->{got}")
+        for row in set(rows_hit):
+            bands.setdefault(row, []).append(cy)
+        verdict = ",".join(sorted(set(rows_hit))) if rows_hit else "(no row)"
+        print(f"{cy:8.4f}  {cells[0]:>24}  {cells[1]:>24}  {verdict}")
 
-    print("\nmeasured bands (click-space y, and the same as a fraction of the coordinate source):")
+    handler.switch_perf_profile(args.restore)
+    if saved_level:
+        ok = lights.restore_state(saved_level)
+        print(f"\nbrightness at end: {lights.current()}/{lights.maximum()} "
+              f"({'restored' if ok else 'NOT restored'} from {saved_level})")
+
+    print("\nmeasured bands (click-space y; 1.00 = the bottom of the click space):")
     for name, values in sorted(bands.items()):
         low, high = values[0], values[-1]
-        print(f"  {name:14s} {low:.4f}..{high:.4f}  (center {(low + high) / 2:.4f}, "
-              f"{int((low + high) / 2 * panel[1])} px of a {panel[1]} px panel)")
+        center = (low + high) / 2
+        print(f"  {name:14s} {low:.4f}..{high:.4f}  center {center:.4f} "
+              f"({int(round(center * panel[1]))} px of a {panel[1]} px panel)")
+    if brightness_moves:
+        print("\ny where the backlight changed (the brightness slider): "
+              + ", ".join(f"{y:+.2f}->{d:+d}" for y, d in sorted(brightness_moves.items())))
 
     print("\ncoordinates this flavor stores, checked against the bands:")
     bad = 0
@@ -163,11 +201,12 @@ def main(argv: list[str]) -> int:
             print(f"  {state:14s} (no coordinate stored)")
             continue
         click = adjust_coords(raw, src, panel)
-        inside = click[1] in bands.get(state, [])
         band = bands.get(state)
+        inside = click[1] in band if band else False
         where = f"{band[0]:.4f}..{band[-1]:.4f}" if band else "never reached"
         verdict = "in its row" if inside else "MISSES its row"
-        print(f"  {state:14s} stored {raw} -> clicks {click[1]:.4f}; row at {where}: {verdict}")
+        print(f"  {state:14s} stored {raw} -> clicks y {click[1]:.4f}; "
+              f"row measured at {where}: {verdict}")
         if not inside:
             bad += 1
     if bad:

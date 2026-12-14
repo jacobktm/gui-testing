@@ -24,9 +24,11 @@ def cosmic_coord_source() -> tuple[int, int]:
     source: the click that should open the menu was computed at y=0.0063, the top
     edge of a ~48 px panel, instead of y=0.014 where the icons are.
 
-    So this answers with what the machine actually says - physical size divided by
-    the compositor's scale - which makes `adjust_coords` a no-op on the machine
-    the coordinates belong to, and a real transform on one that genuinely differs.
+    So this answers with what the machine actually says: the panel in the
+    compositor's logical units (`logical_resolution()`, which divides by the
+    scale only when the resolved geometry is the physical mode).  That makes
+    `adjust_coords` a no-op on the machine the coordinates belong to, and a real
+    transform on one whose aspect genuinely differs.
     A hardcoded (1920, 1080) here claimed a 16:9 provenance that the hardware
     contradicts, and that single wrong number is what mis-scaled every COSMIC
     click.

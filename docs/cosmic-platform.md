@@ -164,6 +164,17 @@ cosmic-randr, xrandr and GDK all fail it raises, the workflow turns that into a
 failed item reading `display geometry unknown: ...`, and the manifest records the
 resolution, how it was obtained and the coordinate source beside it.
 
+One correction to that arithmetic, found while measuring the profile rows on
+2026-12-14: `get_display_resolution()` asks GDK first, and GDK already returns the
+**scaled** size (1920x1200 on this panel), while `logical_resolution()` divided by
+the scale factor again and reported a coordinate source of `(960, 600)` - a panel
+size that exists nowhere on the machine. It changed no click, because 960x600 and
+1920x1200 are both 16:10 and a same-aspect transform is the identity, which is
+exactly the kind of wrong number that stays invisible until the two aspects
+disagree. `logical_resolution()` now divides only when the geometry it was handed
+is the physical mode from `cosmic-randr` (`3840x2400 @ 120.000 Hz (current)`), and
+the box reports `(1920, 1200)`.
+
 ## A locked session is invisible to every available query
 
 Worth recording because it cost the better part of an hour: that box sat at its

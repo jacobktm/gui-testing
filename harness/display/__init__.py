@@ -7,6 +7,7 @@ from .display import (
 from .wayland import (
     candidate_sockets,
     ensure_wayland_display,
+    cosmic_output_mode,
     logical_resolution,
     runtime_dir,
     scale_factor,
@@ -21,6 +22,7 @@ __all__ = [
     "monitor_index_for_geometry",
     "candidate_sockets",
     "ensure_wayland_display",
+    "cosmic_output_mode",
     "logical_resolution",
     "runtime_dir",
     "scale_factor",

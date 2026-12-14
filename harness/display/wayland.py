@@ -142,8 +142,44 @@ def scale_factor() -> float | None:
     return None
 
 
+def cosmic_output_mode() -> tuple[int, int] | None:
+    """The current output mode as the firmware reports it (physical pixels).
+
+    ``cosmic-randr list`` on the 24.04 test machine prints
+    ``3840x2400 @ 120.000 Hz (current)`` with ``Scale: 200%`` next to it, so the
+    mode is the physical size and the shell lays the panel out at a quarter of
+    that.  Used here to tell whether another resolver already did the scaling.
+    """
+    import re
+    import subprocess
+
+    try:
+        ensure_wayland_display()
+        out = subprocess.run(
+            ["cosmic-randr", "list"], capture_output=True, text=True, timeout=8
+        ).stdout
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+        for line in clean.splitlines():
+            stripped = line.strip()
+            if "current" in stripped and "x" in stripped.split()[0]:
+                width, _, height = stripped.split()[0].partition("x")
+                return (int(width), int(height))
+    except Exception:
+        return None
+    return None
+
+
 def logical_resolution() -> tuple[int, int] | None:
-    """Panel size in the compositor's logical units, or None if unknown."""
+    """Panel size in the compositor's logical units, or None if unknown.
+
+    Divides by the scale factor **only when the geometry it was given is the
+    physical mode**.  That condition matters: ``get_display_resolution()`` asks
+    GDK first, and GDK already reports the scaled size - 1920x1200 for the
+    3840x2400 panel at 200% - so dividing that again returned 960x600 and the
+    bundle reported a panel size that exists nowhere on the machine.  Harmless
+    while both numbers are 16:10, because a same-aspect transform is the
+    identity, and wrong the moment the two disagree.
+    """
     try:
         from ..gui.coords import get_display_resolution
 
@@ -153,5 +189,12 @@ def logical_resolution() -> tuple[int, int] | None:
     scale = scale_factor()
     if not scale or scale == 1.0:
         return (width, height)
-    return (int(round(width / scale)), int(round(height / scale)))
+    mode = cosmic_output_mode()
+    if mode and mode == (width, height):
+        # The geometry came from the mode line: physical pixels, needs scaling.
+        return (int(round(width / scale)), int(round(height / scale)))
+    # GDK/xrandr report the size the compositor places pointers in, already
+    # scaled.  cosmic_output_mode() being None also lands here: with no mode to
+    # compare against, trusting the resolver beats guessing that it is physical.
+    return (width, height)
 

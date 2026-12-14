@@ -312,7 +312,10 @@ It looks for the ways a pass can be unearned:
 - a change step with no command and no input-driven evidence;
 - a graphics-mode pair that finished faster than a boot is possible;
 - a GUI step decided on a number that only exists in the log, not the bundle;
-- a manifest row naming an artifact that is not on disk, or artifacts no row claims.
+- a manifest row naming an artifact that is not on disk, or artifacts no row claims;
+- a gap of more than half an hour between two artifacts with nothing in the bundle
+  saying why - the machine was switched off or frozen mid-run, and every later
+  verdict was measured after that (`resume/outage.txt` is what explains it).
 
 Two findings from auditing the first complete 22.04 run, both now closed:
 

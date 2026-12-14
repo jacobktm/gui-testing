@@ -258,6 +258,16 @@ recovery writes `ABORTED-no-live-run.txt` into the bundle of a run whose machine
 never came back, and that note states when the live run last refreshed its marker
 and for how many minutes the machine was silent.
 
+This run *did* resume, so that note was not written - the gap was simply invisible.
+The resume wrapper now compares this boot against the newest file in the bundle and
+writes `resume/outage.txt` when the machine was silent for 15 minutes or more, and
+`scripts/audit_bundle.py` prints the run's artifact span and flags a gap over 30
+minutes that no outage note explains. On that bundle the pair the check finds is
+`2026-12-11T22:34:38Z items/cli.graphics_transition.nvidia_to_hybrid/state/001-state.json`
+to `2026-12-14T16:59:06Z items/cli.graphics_transition.nvidia_to_hybrid/action/003-command.json`:
+3984 minutes, inside one item, which a reviewer should not have to notice by
+subtracting timestamps by hand.
+
 ## What has been exercised on that machine, and what has not
 
 

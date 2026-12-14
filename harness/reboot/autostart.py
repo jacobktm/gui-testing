@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .helper import HELPER_PATH, UNIT_FILE_NAME, priv_cleanup_unit
-from .recovery import RESUME_GAVE_UP_NAME
+from .recovery import RESUME_GAVE_UP_NAME, RUN_ACTIVE_NAME
 
 __all__ = [
     "ResumePlan",
@@ -168,6 +168,38 @@ export GUI_TESTING_PRIVILEGED_HELPER={quoted_helper}
 
 LOG_FILE={quoted_run_dir}/resume/pytest-output.log
 mkdir -p {quoted_run_dir}/resume
+
+# How long this machine was out of the picture before resuming.  The newest
+# modification time anywhere in the bundle is when the run last did something:
+# every item writes evidence, so a live run's bundle is being touched constantly.
+# If this boot begins long after that, the reboot a test asked for did not happen
+# by itself and someone powered the box back on - which is what happened to the
+# COSMIC machine taken offline on 2026-12-11 15:34:48 and found again on Dec 14
+# 09:59, mid-run.  A run that resumes after three days looks exactly like one that
+# kept going, so the silence gets written down where a reader will see it.  The
+# marker's own epoch is kept as a second line: it names the boot that ended.
+MARKER="$HOME/.local/share/gui-testing/{RUN_ACTIVE_NAME}"
+OUTAGE_FILE={quoted_run_dir}/resume/outage.txt
+LAST_ACTIVE=$(find {quoted_run_dir} -type f -printf '%T@\\n' 2>/dev/null | sort -rn | head -1 | cut -d. -f1)
+if [ -z "$LAST_ACTIVE" ] && [ -f "$MARKER" ]; then
+    LAST_ACTIVE=$(sed -n 's/.*"updated_epoch"[[:space:]]*:[[:space:]]*\\([0-9]\\+\\).*/\\1/p' "$MARKER" 2>/dev/null | head -1)
+fi
+LAST_BOOT=$(sed -n 's/.*"boot_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$MARKER" 2>/dev/null | head -1)
+if [ -n "$LAST_ACTIVE" ]; then
+    SILENT_MIN=$(( ( $(date +%s) - LAST_ACTIVE ) / 60 ))
+    if [ "$SILENT_MIN" -ge 15 ]; then
+        printf '%s\\n' \\
+            "This run resumed after the machine had been offline for a while." \\
+            "A reboot that a test asked for did not bring the machine back by itself; the gap below is measured from the last file this run wrote to this resume." \\
+            "bundle last written:  $(date -u -d "@$LAST_ACTIVE" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "epoch $LAST_ACTIVE")" \\
+            "this resume at:       $(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
+            "silent for:           $SILENT_MIN minutes" \\
+            "marker boot_id:       ${{LAST_BOOT:-unknown}}" \\
+            "this boot_id:         $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \\
+            > "$OUTAGE_FILE"
+        echo "[resume] machine was offline for $SILENT_MIN minutes between boots; wrote resume/outage.txt" | tee -a "$LOG_FILE"
+    fi
+fi
 
 if [ -z "${{XDG_RUNTIME_DIR:-}}" ]; then
     XDG_RUNTIME_DIR="/run/user/$(id -u)"

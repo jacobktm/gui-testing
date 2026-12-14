@@ -35,11 +35,21 @@ import json
 import os
 import re
 import sys
+import time
+from datetime import datetime
 
 # A graphics mode change only takes effect across a boot, so any pair that
 # completed faster than this did not contain one.  A cold boot of the machines
 # this harness drives is well past a minute by the time the display server is up.
 MIN_REBOOT_SECONDS = 60
+
+# The other end of the same clock: the longest silence between two artifacts that
+# a running suite explains.  A boot plus the desktop coming back costs a few
+# minutes; beyond this the machine was switched off, frozen, or held at a firmware
+# prompt, and every later verdict was measured on a machine that had been sitting
+# unattended.  See `resume/outage.txt`, which the resume wrapper writes when it
+# happens, and docs/cosmic-platform.md for the case that motivated it.
+MAX_EXPECTED_GAP_SECONDS = 1800
 
 # Item names that mean "something changed", and so need an action recorded.
 CHANGE_ITEM = re.compile(r"(\w+)_to_(\w+)")
@@ -234,6 +244,52 @@ def audit(bundle: str) -> int:
         notes.append(f"{len(orphans)} artifact file(s) not referenced by any manifest row")
         for o in orphans[:10]:
             notes.append(f"  {o}")
+
+    # The run's own timeline, which the manifest does not otherwise carry.  A
+    # graphics transition costs one boot, so gaps of a few minutes are normal; a
+    # gap of hours means the machine was switched off, frozen or held at a firmware
+    # prompt between items.  On 2026-12-11 a COSMIC box asked for a reboot at
+    # 15:34:48 and did not boot again until Dec 14 09:59: the run resumed and
+    # finished, so no abort note was written and every item after the gap was
+    # measured on a machine that had sat unattended for three days.  Prefer the
+    # `created` stamp each evidence entry carries - a bundle copied without
+    # preserving mtimes would otherwise look like one long silence - and fall back
+    # to mtimes for bundles that predate the field.
+    stamps = []
+    for row in rows:
+        for entry in row.get("evidence", []):
+            raw = entry.get("created")
+            if not raw:
+                continue
+            try:
+                seconds = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            stamps.append((seconds, entry.get("path") or row.get("id") or "?"))
+    if not stamps:
+        stamps = [
+            (os.path.getmtime(os.path.join(root, n)), os.path.relpath(os.path.join(root, n), bundle))
+            for root, _, names in os.walk(items_dir) for n in names
+        ]
+    outage_note = os.path.join(bundle, "resume", "outage.txt")
+    if len(stamps) > 1:
+        stamps.sort()
+        first, last = stamps[0][0], stamps[-1][0]
+        gaps = sorted(((b[0] - a[0], a[1], b[1]) for a, b in zip(stamps, stamps[1:])), reverse=True)
+        print(f"artifact span: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(first))}"
+              f" .. {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(last))}"
+              f" ({(last - first) / 3600.0:.2f} h)")
+        for gap, before, after in gaps[:3]:
+            if gap < MAX_EXPECTED_GAP_SECONDS:
+                break
+            where = f"{gap / 60:.0f} min of silence between {before} and {after}"
+            if os.path.exists(outage_note):
+                notes.append(f"{where} - recorded in resume/outage.txt")
+            else:
+                flags.append(f"{where} with nothing in the bundle explaining it: one "
+                             "unusually slow item, or the machine being offline between "
+                             "the two.  A boot costs minutes; `resume/outage.txt` is "
+                             "written when the resume wrapper sees this gap.")
 
     thin = [(r.get("id"), len(r.get("evidence", []))) for r in rows if len(r.get("evidence", [])) <= 1]
     if thin:

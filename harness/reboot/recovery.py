@@ -206,6 +206,7 @@ SEEN=0
 LIVE=0
 GONE=0
 REARMED=0
+marker=""
 for marker in /home/*/.local/share/gui-testing/{RUN_ACTIVE_NAME} /root/.local/share/gui-testing/{RUN_ACTIVE_NAME}; do
     [ -f "$marker" ] || continue
     SEEN=1
@@ -248,6 +249,38 @@ elif [ "$GONE" = "0" ]; then
 fi
 
 echo "gui-testing-recover: no live run on this boot; restoring machine state"
+
+# Say why the run ended, in the bundle it left behind.  A run whose machine never
+# came back from a reboot has no report at all: the pytest session that writes the
+# report never started, and after a power cycle the recovery path above takes the
+# setup down before anything can resume.  What is left is then a directory of
+# artifacts that simply stops mid-item, with nothing naming the reason.  This boot
+# is the first chance to record anything, so record the least that explains it.
+if [ -n "$marker" ] && [ -f "$marker" ]; then
+    RUN_DIR="$(sed -n 's/.*"run_dir"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$marker" 2>/dev/null | head -1)"
+    if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ]; then
+        NOTE="$RUN_DIR/ABORTED-no-live-run.txt"
+        echo "This run ended at the boot-time recovery, not at the end of its tests." > "$NOTE" 2>/dev/null
+        if [ -s "$NOTE" ]; then
+            echo "" >> "$NOTE"
+            echo "The recovery unit found no run alive on this boot and restored the" >> "$NOTE"
+            echo "machine's display manager, sudoers grant and resume units, so nothing" >> "$NOTE"
+            echo "resumed the pytest session.  If the machine was switched off, frozen, or" >> "$NOTE"
+            echo "otherwise unreachable when this ran, it never came back from the reboot" >> "$NOTE"
+            echo "its own test asked for and needed a power cycle." >> "$NOTE"
+            echo "" >> "$NOTE"
+            echo "boot_id:            $BOOT_ID" >> "$NOTE"
+            echo "recorded at:        $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$NOTE"
+            echo "run marker:         $marker" >> "$NOTE"
+            echo "marker payload:     $(tr -d '\\n' < "$marker" 2>/dev/null)" >> "$NOTE"
+            echo "" >> "$NOTE"
+            echo 'The last item and its phase are in manifest.json (a status of unknown' >> "$NOTE"
+            echo "means it was mid-flight); resume/completed.json lists what had finished." >> "$NOTE"
+        else
+            echo "gui-testing-recover: could not write a note in $RUN_DIR"
+        fi
+    fi
+fi
 
 # Revoke passwordless root first, so nothing can use a stale grant.
 if [ -e "$SUDOERS" ]; then

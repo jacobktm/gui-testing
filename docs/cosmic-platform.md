@@ -218,7 +218,38 @@ session, and pointing a geometry query at it would describe the wrong display.  
 gdm machine, where it does claim one, is covered in
 [Locating the session](gui-automation.md#locating-the-session-before-asking-it-anything).
 
+## A reboot that never came back, reconstructed from the machine
+
+The COSMIC box was unreachable from **2026-12-11 15:34:48 until 2026-12-14 09:59**,
+in the middle of a run. Reconstructing it from the machine, not from memory:
+
+- The last thing that run did was write the state of
+  `cli.graphics_transition.nvidia_to_hybrid` (15:34:38, `phase: rebooting`) and
+  invoke the privileged helper: `sudo ... gui-testing-privileged reboot` at
+  15:34:48. Not the `hybrid->integrated` pair it is easy to misremember - that
+  transition happened later and passed.
+- Boot `c5a4acbe…` ends there. Its journal has **no shutdown sequence** after the
+  sudo line, and `last -x` records **no `system down` record** for that boot,
+  unlike every clean reboot on this machine, which always writes one. `/sys/fs/pstore`
+  is empty, so there is no panic record either - even though the run had
+  `kernel.panic=30` and `panic_on_oops=1` armed, which would have rebooted the box
+  within 30 s of a panic.
+- So the machine hung in the reboot path itself - after the mode switch to hybrid
+  had already written its configuration and regenerated the initramfs - and stayed
+  hung until someone powered it on. Nothing the harness does on the next boot can
+  shorten that; it is below the point where any code runs.
+- The run did survive it: the boot on Dec 14 resumed at attempt 12 with 18 items
+  complete, finished `nvidia->hybrid`, continued through `hybrid->integrated` and
+  the rest of the suite, and wrote its report.
+
+The framework's part in this is now recorded rather than remembered: the boot-time
+recovery writes `ABORTED-no-live-run.txt` into the bundle of a run whose machine
+never came back, and that note states when the live run last refreshed its marker
+and for how many minutes the machine was silent.
+
 ## What has been exercised on that machine, and what has not
+
+
 
 Exercised: `pytest.sh --setup-only` (helper, sudoers grant, greetd autologin, linger,
 panic-on-Oops guard); autologin across a reboot - `cosmic-session` and `cosmic-comp`

@@ -258,6 +258,7 @@ echo "gui-testing-recover: no live run on this boot; restoring machine state"
 # is the first chance to record anything, so record the least that explains it.
 if [ -n "$marker" ] && [ -f "$marker" ]; then
     RUN_DIR="$(sed -n 's/.*"run_dir"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$marker" 2>/dev/null | head -1)"
+    ALIVE_EPOCH="$(sed -n 's/.*"updated_epoch"[[:space:]]*:[[:space:]]*\\([0-9]\\+\\).*/\\1/p' "$marker" 2>/dev/null | head -1)"
     if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ]; then
         NOTE="$RUN_DIR/ABORTED-no-live-run.txt"
         echo "This run ended at the boot-time recovery, not at the end of its tests." > "$NOTE" 2>/dev/null
@@ -273,6 +274,16 @@ if [ -n "$marker" ] && [ -f "$marker" ]; then
             echo "recorded at:        $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$NOTE"
             echo "run marker:         $marker" >> "$NOTE"
             echo "marker payload:     $(tr -d '\\n' < "$marker" 2>/dev/null)" >> "$NOTE"
+            # How long the machine was actually out of the picture.  The marker
+            # carries the epoch of the last refresh a live run made, so the
+            # distance from that to this boot is the silence - stated, rather
+            # than left for a reader to subtract from two timestamps.  On
+            # 2026-12-11 a COSMIC machine asked for a reboot at 15:34:48 and did
+            # not boot again until Dec 14 09:59; nothing in the bundle said so.
+            if [ -n "$ALIVE_EPOCH" ]; then
+                echo "run last alive at:  $(date -u -d "@$ALIVE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "epoch $ALIVE_EPOCH")" >> "$NOTE"
+                echo "silent for:         $(( ( $(date +%s) - ALIVE_EPOCH ) / 60 )) minutes (marker refresh to this boot)" >> "$NOTE"
+            fi
             echo "" >> "$NOTE"
             echo 'The last item and its phase are in manifest.json (a status of unknown' >> "$NOTE"
             echo "means it was mid-flight); resume/completed.json lists what had finished." >> "$NOTE"

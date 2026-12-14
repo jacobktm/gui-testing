@@ -400,7 +400,20 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
                 self.dismiss_menus()
             if self.artifacts and item_id:
                 try:
-                    self.artifacts.save_text(item_id, "action", f"set profile {profile}\n", step="set")
+                    # Record the number that was clicked, not just the intent.
+                    # "set profile performance" cannot be audited: a row missed
+                    # because the layout moved and a row refused because the
+                    # product said no both leave that line, and the coordinates
+                    # lived only in a stderr log line that no bundle keeps.  The
+                    # six GUI profile rows of the 2026-12-11 COSMIC run failed on
+                    # a coordinate that sat below the High Performance row, and
+                    # nothing in the bundle showed where the click went.
+                    self.artifacts.save_text(
+                        item_id, "action",
+                        f"set profile {profile}: raw={raw_coords} adjusted={coords} "
+                        f"src={src} panel={dst}\n",
+                        step="set",
+                    )
                 except Exception:
                     pass
             return WorkflowResult(success=True, item_id=item_id, summary=f"profile {profile}", data={"profile": profile})
@@ -425,7 +438,14 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
                 self.driver.click_at(coords)
             if self.artifacts and item_id:
                 try:
-                    self.artifacts.save_text(item_id, "action", f"set graphics {mode}\n", step="set")
+                    # Same reason as the profile rows: the line has to say where
+                    # the click went, or a missed row and a refused row are
+                    # indistinguishable in the bundle.
+                    detail = ""
+                    if raw_coords:
+                        detail = f": raw={raw_coords} adjusted={coords} src={src} panel={dst}"
+                    missing = "" if raw_coords else " (no coordinate for this mode in this flavor)"
+                    self.artifacts.save_text(item_id, "action", f"set graphics {mode}{detail}{missing}\n", step="set")
                 except Exception:
                     pass
             return WorkflowResult(success=True, item_id=item_id, summary=f"graphics {mode}", data={"graphics": mode})

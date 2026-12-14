@@ -36,6 +36,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def image_size(path: str) -> tuple[int, int]:
+    """Pixels in a captured frame - which is not always the panel's click space."""
+    from PIL import Image
+
+    with Image.open(path) as image:
+        return image.size
+
+
 def changed_fraction(path_a: str, path_b: str, box: tuple[int, int, int, int]) -> float:
     """Fraction of pixels inside `box` that differ between two frames."""
     from PIL import Image, ImageChops
@@ -51,10 +59,19 @@ def changed_fraction(path_a: str, path_b: str, box: tuple[int, int, int, int]) -
 
 
 def menu_box(width: int, height: int, click: tuple[float, float]) -> tuple[int, int, int, int]:
-    """The region a menu opened from `click` would cover.
+    """The region a menu opened from `click` would cover, in **frame pixels**.
 
     Anchored at the click and extending down and to the left, because both
     desktops this harness drives hang their quick menus off a top-right tray.
+
+    ``width``/``height`` must be the dimensions of the frames being compared, not
+    the resolved display geometry: on a panel with a compositor scale the two
+    differ.  The COSMIC box of 2026-12-14 resolves 1920x1200 click space and
+    captures 3840x2400 frames, so a box built from the geometry sat in the empty
+    desktop to the left of the menu and measured 0.0000 changed - a false
+    "desktop cannot be driven" that aborted a run whose desktop was working.
+    Normalized click coordinates are fractions of the output, so scaling them by
+    the frame's own size is correct at any scale.
     """
     x0 = max(0, int((click[0] - 0.28) * width))
     y0 = max(0, int(click[1] * height))
@@ -111,6 +128,12 @@ def main(argv: list[str]) -> int:
     except ScreenshotError as exc:
         print(f"FAIL: cannot capture a frame: {exc}")
         return 1
+    frame_width, frame_height = image_size(before)
+    if (frame_width, frame_height) != (width, height):
+        # The compositor scales the output: the frames are bigger than the click
+        # space.  Anything measured on a frame has to be measured in frame pixels.
+        print(f"frames: {frame_width}x{frame_height} px "
+              f"= {width}x{height} click space at {frame_width / width:.1f}x scale")
 
     def tap(nx: float, ny: float) -> None:
         mouseto((nx, ny))
@@ -130,7 +153,7 @@ def main(argv: list[str]) -> int:
     time.sleep(1.5)
     after = capture(shot_dir / "gui-preflight-after.png").path
 
-    box = menu_box(width, height, target)
+    box = menu_box(frame_width, frame_height, target)
     fraction = changed_fraction(before, after, box)
     tap(0.5, 0.5)  # leave the desktop as found
 

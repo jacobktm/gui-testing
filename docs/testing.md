@@ -252,6 +252,46 @@ Artifacts are saved in `artifacts/<run-id>/` (run id like
 - `plan.json`, `reboot-marker`, `context.json` - what was collected, the pending
   reboot, and the machine/desktop the run recorded
 
+### Auditing a Finished Run
+
+A report says what the harness concluded. To check that each conclusion has
+evidence behind it, run the bundle through `scripts/audit_bundle.py` (read-only):
+
+```bash
+python3 scripts/audit_bundle.py artifacts/20261211T213624Z-7c6a51
+```
+
+It rebuilds each step from its artifacts - the command sequence, the value
+measured before a change and after it, the time gap a reboot leaves, and whether
+the GUI steps kept the frames and model answers they were decided on - and exits
+1 with a `FLAG:` line for anything whose evidence does not support its verdict.
+It looks for the ways a pass can be unearned:
+
+- a transition that never started from the mode it claims to start from;
+- a "the level moves" assertion that records only the level afterwards;
+- a change step with no command and no input-driven evidence;
+- a graphics-mode pair that finished faster than a boot is possible;
+- a GUI step decided on a number that only exists in the log, not the bundle;
+- a manifest row naming an artifact that is not on disk, or artifacts no row claims.
+
+Two findings from auditing the first complete 22.04 run, both now closed:
+
+- `brightness.balanced_max` and `brightness.battery_max` asserted the backlight
+  *drops* after a profile switch and recorded `brightness=7/19 (37%)` with no
+  starting value. A threshold on the level alone is also met by a level that never
+  moved, so a silently failed `brightness_up_to_max()` would have passed them. They
+  now read the level after setting it to maximum, **fail if it is not near maximum**,
+  and record `before=` next to `after=`.
+- The six GUI power-profile transitions were verified by a CLI readback
+  (`get_perf_profile() == target`) that was printed to the log and never written to
+  the bundle: the step directory held one line, `set profile battery`. The verdicts
+  were right - the log shows every readback matching its target - but the bundle
+  could not show it. The workflow now saves that readback as a `verify` artifact.
+
+Both are `NOTE`s rather than faults when they are structural: a roll-up row such as
+`gui.graphics_transitions` carries no frames itself because the twelve GUI halves
+keep theirs under the paired `cli.graphics_transition.*.gui` ids.
+
 ### Run with More Verbosity
 
 ```bash

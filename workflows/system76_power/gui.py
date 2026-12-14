@@ -155,6 +155,21 @@ class System76PowerGUIWorkflow(Workflow, GraphicsTransitionMixin):
         actual = handler.get_perf_profile()
         print(f"[transition_perf_profile] CLI profile after: {actual} (target={target})", file=sys.stderr, flush=True)
         verified = (actual == target)
+        # Keep the number that decided this in the bundle, not only in a log line.
+        # The GUI half of this step leaves frames; until now the CLI readback that
+        # `verified` is built from had no artifact at all, so the step's own
+        # directory held one line ("set profile battery") and its verdict could not
+        # be reviewed from the bundle.
+        if self.artifacts:
+            try:
+                self.artifacts.save_text(
+                    item_id, "verify",
+                    f"cli profile: before={source} after={actual} target={target} "
+                    f"verified={verified}\n",
+                    step="cli_readback",
+                )
+            except Exception:
+                pass
         # Also verify via GUI detection using UI workflow
         gui_verified = None
         detected = None

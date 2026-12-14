@@ -49,6 +49,28 @@ class TestBrightness:
         s.switch_perf_profile("performance")
         import time; time.sleep(1)
         b.brightness_up_to_max()
+        # Record and require the starting point.  The assertion below is "the
+        # switch to balanced lowers the backlight", and it is only that if the
+        # backlight was high when the switch happened: without this, a silently
+        # failed brightness_up_to_max() leaves the level already low and the test
+        # passes having demonstrated nothing.  The run of 2026-12-11 recorded
+        # only the after value (7/19), which cannot be audited either way.
+        at_max = b.current()
+        if at_max is None or max_b is None or at_max < max_b * 0.9:
+            if artifacts:
+                try:
+                    artifacts.save_text(
+                        "brightness.balanced_max", "verify",
+                        f"precondition failed: backlight={at_max}/{max_b} after setting maximum\n",
+                        step="check",
+                    )
+                except Exception:
+                    pass
+            pytest.fail(
+                f"backlight is not at maximum ({at_max}/{max_b}) before the profile switch, "
+                f"so reaching <= 60% afterwards would prove nothing: the drop cannot be "
+                f"attributed to the switch"
+            )
         s.switch_perf_profile("balanced")
         samples = _settle_and_sample(b)
         cur = samples[-1][1]
@@ -56,7 +78,7 @@ class TestBrightness:
             try:
                 artifacts.save_text(
                     "brightness.balanced_max", "verify",
-                    f"brightness={cur}/{max_b} ({(cur/max_b*100):.0f}%)\ntrajectory: {_trajectory(samples, max_b)}\n",
+                    f"before={at_max} after={cur}/{max_b} ({(cur/max_b*100):.0f}%)\ntrajectory: {_trajectory(samples, max_b)}\n",
                     step="check",
                 )
             except Exception:
@@ -80,6 +102,25 @@ class TestBrightness:
         s.switch_perf_profile("performance")
         import time; time.sleep(1)
         b.brightness_up_to_max()
+        # Same precondition as balanced_max: the level has to be high when the
+        # switch to battery happens, or "<= 20% after" is satisfied by a backlight
+        # that was already at the floor and the item proves nothing.
+        at_max = b.current()
+        if at_max is None or max_b is None or at_max < max_b * 0.9:
+            if artifacts:
+                try:
+                    artifacts.save_text(
+                        "brightness.battery_max", "verify",
+                        f"precondition failed: backlight={at_max}/{max_b} after setting maximum\n",
+                        step="check",
+                    )
+                except Exception:
+                    pass
+            pytest.fail(
+                f"backlight is not at maximum ({at_max}/{max_b}) before the profile switch, "
+                f"so reaching <= 20% afterwards would prove nothing: the drop cannot be "
+                f"attributed to the switch"
+            )
         s.switch_perf_profile("battery")
         samples = _settle_and_sample(b)
         cur = samples[-1][1]
@@ -87,7 +128,7 @@ class TestBrightness:
             try:
                 artifacts.save_text(
                     "brightness.battery_max", "verify",
-                    f"brightness={cur}/{max_b} ({(cur/max_b*100):.0f}%)\ntrajectory: {_trajectory(samples, max_b)}\n",
+                    f"before={at_max} after={cur}/{max_b} ({(cur/max_b*100):.0f}%)\ntrajectory: {_trajectory(samples, max_b)}\n",
                     step="check",
                 )
             except Exception:

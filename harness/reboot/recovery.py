@@ -291,10 +291,10 @@ if [ -n "$marker" ] && [ -f "$marker" ]; then
             # panicked: the machine hung with no diagnostic, which is what happened
             # to the COSMIC box on 2026-12-11 (3984 minutes) and again on Dec 14
             # (104 minutes) - both times inside the reboot its own test asked for.
-            PSTORE="$(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
-            PSTORE_SAVED="$(ls /var/lib/systemd/pstore 2>/dev/null | tr '\n' ' ')"
-            echo "pstore:             ${PSTORE:-(empty)}" >> "$NOTE"
-            echo "pstore saved:       ${PSTORE_SAVED:-(empty)}" >> "$NOTE"
+            PSTORE="$(ls /sys/fs/pstore 2>/dev/null | tr '\\n' ' ')"
+            PSTORE_SAVED="$(ls /var/lib/systemd/pstore 2>/dev/null | tr '\\n' ' ')"
+            echo "pstore:             ${{PSTORE:-(empty)}}" >> "$NOTE"
+            echo "pstore saved:       ${{PSTORE_SAVED:-(empty)}}" >> "$NOTE"
             echo "" >> "$NOTE"
             echo 'The last item and its phase are in manifest.json (a status of unknown' >> "$NOTE"
             echo "means it was mid-flight); resume/completed.json lists what had finished." >> "$NOTE"

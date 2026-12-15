@@ -4,17 +4,35 @@ Rebooting the machine and waiting for it to come back are generic workflow
 concerns: nothing here knows about any specific handler.  Callers only pass an
 artifact ``run_dir`` so a persistent marker can survive the reboot.
 
-Reboot strategy — no long command chains::
+Reboot strategy - no long command chains::
 
-    1. ``systemctl reboot``                          → polkit, no sudo needed
-       inside a graphical session (and always works when pytest is root).
-    2. ``sudo -n <privileged helper> reboot``        → kernel reboot(2) syscall
-       performed by the root-owned helper installed by ``pytest.sh``.  The
-       sudoers rule grants that one fixed command only, so nothing user-writable
-       is ever executed as root (see :mod:`harness.reboot.helper`).
-    3. ``sudo -n <privileged helper> reboot-graceful`` → orderly shutdown as root.
-    4. SysRq ``b``                                    → last resort, also via the
-       helper.
+    1. ``sudo -n <privileged helper> reboot-graceful`` → orderly shutdown as root:
+        systemd stops the display manager and the power daemon, the compositor
+        releases the GPU, and the initrd's ``systemd-shutdown`` runs.  Performed by
+        the root-owned helper installed by ``pytest.sh``; the sudoers rule grants
+        that one fixed command only, so nothing user-writable is ever executed as
+        root (see :mod:`harness.reboot.helper`).
+    2. ``systemctl reboot``                            → polkit, no sudo needed.
+    3. ``sudo -n <privileged helper> reboot``          → kernel reboot(2) syscall,
+        which skips step 1 entirely.  Kept because some setups need it, demoted
+        because it is the path that stopped coming back.
+    4. ``systemctl reboot --force``, ``reboot -f``     → the same abruptness.
+    5. SysRq ``b``                                     → last resort, also via the
+        helper.
+
+Steps 1-2 come first, and a request that systemd has already accepted is waited
+out rather than escalated - see :func:`shutdown_in_flight`.
+
+Why that ordering, from the machine's own records.  The run of 2026-12-11/14 on
+the COSMIC machine rebooted 30 times; 12 of those boots end with the initrd's
+``systemd-shutdown`` records and all 12 were back up inside 30 s.  The other 18
+end at the sudo line for the helper's raw ``reboot`` verb with not one further
+record - and four of them did not come back at all until someone forced the power
+off, after 9, 20, 103 and 3984 minutes.  An abrupt ``reboot(2)`` on a machine
+whose GPU mode was just changed is therefore not dependable in the way this file
+once assumed; it is a coin flip whose losing side costs hours of a run, leaves no
+trace on a ``loglevel=0`` panel, and gets here by a fallback that used to fire
+five seconds after an orderly shutdown that had merely not finished yet.
 """
 
 from __future__ import annotations
@@ -127,22 +145,93 @@ def _prepare_markers(run_dir: Path | None) -> dict:
 # state — required when the test semantics depend on a normal shutdown, e.g.
 # the brightness-preserved-across-reboot check).
 GRACEFUL_REBOOT_CMDS = [
-    ["systemctl", "reboot"],                            # polkit (no sudo)
     ["sudo", "-n", str(HELPER_PATH), "reboot-graceful"],  # orderly shutdown as root
+    ["systemctl", "reboot"],                              # polkit (no sudo)
     ["sudo", "-n", str(HELPER_PATH), "reboot"],           # force fallback
 ]
 
-# Reliable chain for graphics transitions (matches previous working behavior).
-# The kernel reboot(2) syscall through the privileged helper is the most
-# dependable; polkit and unprivileged attempts stay as lower-preference tries.
-RELIABLE_REBOOT_CMDS = [
+# Two halves of the escalation ladder.  ``ORDERLY_*`` lets systemd stop services
+# first, which is what a machine needs after its graphics mode was changed;
+# ``FORCE_*`` is the abrupt reboot(2) family, kept for the boxes where an orderly
+# shutdown is the thing that cannot finish.
+ORDERLY_REBOOT_CMDS = [
+    ["sudo", "-n", str(HELPER_PATH), "reboot-graceful"],
+    ["systemctl", "reboot"],
+]
+
+FORCE_REBOOT_CMDS = [
     ["sudo", "-n", str(HELPER_PATH), "reboot"],            # kernel reboot(2)
-    ["sudo", "-n", str(HELPER_PATH), "reboot-graceful"],   # orderly, as root
     ["systemctl", "reboot", "--force"],
     ["reboot", "-f"],
     ["reboot"],
-    ["systemctl", "reboot"],
 ]
+
+#: Order the ladder is tried in.  ``orderly`` (the default) is the shape the
+#: evidence supports; ``raw`` restores the pre-2026-12-15 order, which a run of
+#: 2026-12-11 on Pop!_OS 22.04 passed all 53 tests with, so a re-validation of
+#: that machine can be told to use it.  Anything unrecognised means orderly.
+REBOOT_METHOD_ENV = "GUI_TESTING_REBOOT_METHOD"
+
+
+def reboot_method() -> str:
+    """Which half of the ladder goes first: ``orderly`` or ``raw``."""
+    value = (os.environ.get(REBOOT_METHOD_ENV) or "").strip().lower()
+    return "raw" if value in ("raw", "force", "abrupt") else "orderly"
+
+
+def reboot_chain() -> list[list[str]]:
+    """The command ladder for this run, in the order it should be tried."""
+    if reboot_method() == "raw":
+        return [*FORCE_REBOOT_CMDS, *ORDERLY_REBOOT_CMDS]
+    return [*ORDERLY_REBOOT_CMDS, *FORCE_REBOOT_CMDS]
+
+
+def is_orderly_request(cmd: list[str]) -> bool:
+    """Whether *cmd* asks for a shutdown that systemd runs itself.
+
+    Such a request is only *accepted* immediately: the machine actually goes down
+    over the next minute or two while systemd works through its units.  That is
+    why the caller gives it :data:`ORDERLY_CONFIRM_SECS` rather than a few
+    seconds, and why :func:`shutdown_in_flight` matters - five seconds into an
+    orderly shutdown the old boot ID is still perfectly normal to see.
+    """
+    if "--force" in cmd or "-f" in cmd:
+        return False
+    if str(HELPER_PATH) in cmd:
+        # The helper is explicit: `reboot` is reboot(2), `reboot-graceful` is systemd.
+        return " ".join(cmd).endswith("reboot-graceful")
+    return " ".join(cmd) in ("systemctl reboot", "reboot")
+
+
+# A confirmed reboot is one where the boot ID changed.  How long to wait for
+# that before escalating depends entirely on the kind of request that was made.
+FORCE_CONFIRM_SECS = 5.0
+ORDERLY_CONFIRM_SECS = 150.0
+
+#: How long to wait for a shutdown systemd already owns to restart the machine.
+#: Generous on purpose: systemd gives each unit its own stop timeout, so several
+#: minutes of "still the same boot" is normal.  Past this point the shutdown has
+#: stalled, and the only lever that cannot collide with it is a hard reset.
+SHUTDOWN_WAIT_SECS = 300.0
+
+#: systemd writes this while a shutdown it owns is under way.
+SHUTDOWN_SCHEDULED_PATH = Path("/run/systemd/shutdown/scheduled")
+
+
+def shutdown_in_flight() -> bool:
+    """Whether systemd has taken ownership of bringing the machine down.
+
+    The bug this exists for is a collision the harness used to cause by itself:
+    it asked for an orderly reboot, waited five seconds, saw the old boot ID
+    still there - which is normal, systemd is still stopping units - and then
+    fired ``reboot(2)`` underneath that shutdown.  Whatever the GPU driver was
+    mid-way through doing, the kernel's device shutdown then ran without the
+    orderly sequence the request had asked for, which is precisely the shape the
+    four stalled boots have: no service-stop records, no initrd shutdown phase,
+    nothing after the sudo line.  Once systemd owns the shutdown, escalating can
+    only make the machine's state worse, so the caller waits instead.
+    """
+    return SHUTDOWN_SCHEDULED_PATH.exists()
 
 
 def mark_reboot_pending(run_dir: Path | None = None) -> dict:
@@ -182,15 +271,58 @@ def autologin_armed() -> tuple[bool, str]:
         return False, f"could not determine the autologin state: {exc}"
 
 
+def _confirm_boot(previous_boot_id: str | None, seconds: float) -> bool:
+    """Poll for a boot-ID change for up to *seconds*."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if _current_boot_id() not in (None, previous_boot_id):
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _finish_shutdown(previous_boot_id: str | None) -> bool:
+    """Wait out a shutdown systemd owns, and force only with a hard reset.
+
+    Called the moment a request turns out to have been *accepted*: systemd is
+    working through its units and the machine goes down shortly.  Issuing another
+    reboot command now - especially the raw ``reboot(2)`` - lands in the middle of
+    that and takes back over from systemd, which is the shape the stalled boots of
+    2026-12-11/14 have: an abrupt syscall running the kernel's device shutdown
+    while the orderly sequence the test asked for was half-done, on a machine whose
+    GPU mode had just been changed.  So nothing is issued here.  If the machine
+    still has not restarted after :data:`SHUTDOWN_WAIT_SECS`, the shutdown has
+    stalled, and SysRq ``b`` is the one remaining lever that cannot collide with a
+    device shutdown because it skips that stage outright.
+    """
+    print("  shutdown is in progress; waiting it out instead of issuing another reboot", flush=True)
+    if _confirm_boot(previous_boot_id, SHUTDOWN_WAIT_SECS):
+        return True
+    print(f"  shutdown was scheduled but the machine never restarted after "
+          f"{SHUTDOWN_WAIT_SECS:.0f}s; forcing a hard reset via SysRq", flush=True)
+    priv_sysrq("1")
+    priv_sysrq("b")
+    if _confirm_boot(previous_boot_id, FORCE_CONFIRM_SECS):
+        return True
+    print("  WARNING: a reboot was requested and the machine did not restart; it probably "
+          "stalled in the kernel's device shutdown and needs a power cycle", flush=True)
+    return False
+
+
 def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_session: bool = True) -> bool:
     """Reboot the system.
 
     Never returns normally if a reboot command succeeds — the kernel kills
     the process.  Returns only when every method failed.
 
-    ``graceful=True`` uses a normal systemd shutdown instead of an abrupt
-    reboot.  Use it when the test outcome depends on services receiving a
-    proper shutdown sequence (e.g. brightness preservation).
+    ``graceful=True`` asks for a normal systemd shutdown and nothing else: use it
+    when the test outcome depends on services receiving a proper shutdown
+    sequence (e.g. brightness preservation).  Otherwise the ladder in
+    :func:`reboot_chain` is walked, orderly requests first.
+
+    Each request gets the confirmation window its kind deserves, and a shutdown
+    systemd has already taken over is waited out instead of being escalated into
+    - see :func:`shutdown_in_flight`.
 
     ``require_session=True`` (the default) refuses to reboot at all unless the
     display manager is armed to log the GUI user back in, which is what lets a
@@ -215,6 +347,7 @@ def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_sessi
             return False
 
     state = _prepare_markers(run_dir)
+    previous_boot_id = state["boot_id_before"]
 
     if graceful:
         for cmd in GRACEFUL_REBOOT_CMDS:
@@ -222,24 +355,29 @@ def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_sessi
             result = _run(cmd)
             stderr = (result.stderr.strip() if result else "")
             print(f"    rc={result.returncode if result else None} stderr={stderr!r}", flush=True)
-            print("  Waiting 5s to see if reboot happens...", flush=True)
-            time.sleep(5)
-            if _current_boot_id() != state["boot_id_before"]:
+            accepted = result is not None and result.returncode == 0
+            window = ORDERLY_CONFIRM_SECS if (accepted and is_orderly_request(cmd)) else FORCE_CONFIRM_SECS
+            if _confirm_boot(previous_boot_id, window):
                 return True
+            if shutdown_in_flight():
+                return _finish_shutdown(previous_boot_id)
             print("  Reboot not confirmed; trying next method...", flush=True)
         print("  No graceful method confirmed; falling back to other methods", flush=True)
-    else:
-        for cmd in RELIABLE_REBOOT_CMDS:
-            print(f"  Trying reboot: {' '.join(cmd)}", flush=True)
-            result = _run(cmd)
-            stderr = (result.stderr.strip() if result else "")
-            print(f"    rc={result.returncode if result else None} stderr={stderr!r}", flush=True)
-            print("  Waiting 5s to see if reboot happens...", flush=True)
-            time.sleep(5)
-            if _current_boot_id() != state["boot_id_before"]:
-                return True
-            print("  Reboot not confirmed; trying next method...", flush=True)
-        print("  No standard method confirmed; trying kernel reboot(2) syscall", flush=True)
+
+    for cmd in reboot_chain():
+        print(f"  Trying reboot ({reboot_method()} first): {' '.join(cmd)}", flush=True)
+        result = _run(cmd)
+        stderr = (result.stderr.strip() if result else "")
+        print(f"    rc={result.returncode if result else None} stderr={stderr!r}", flush=True)
+        orderly = is_orderly_request(cmd) and result is not None and result.returncode == 0
+        window = ORDERLY_CONFIRM_SECS if orderly else FORCE_CONFIRM_SECS
+        print(f"  Waiting {window:.0f}s for the reboot to take "
+              f"({'orderly' if orderly else 'abrupt'} request)", flush=True)
+        if _confirm_boot(previous_boot_id, window):
+            return True
+        if shutdown_in_flight():
+            return _finish_shutdown(previous_boot_id)
+        print("  Reboot not confirmed; trying next method...", flush=True)
 
     # Pre-flight: enable SysRq so the last-resort method works, and flush state
     # to disk before an abrupt reboot.
@@ -250,22 +388,25 @@ def reboot(run_dir: Path | None = None, graceful: bool = False, *, require_sessi
     stderr = (result.stderr.strip() if result else "")
     print(f"    rc={result.returncode if result else None} stderr={stderr!r}", flush=True)
 
-    print("  Waiting 5s to see if reboot happens...", flush=True)
-    time.sleep(5)
+    if _confirm_boot(previous_boot_id, FORCE_CONFIRM_SECS):
+        return True
+    if shutdown_in_flight():
+        return _finish_shutdown(previous_boot_id)
 
-    if _current_boot_id() == state["boot_id_before"]:
-        # Still here → the syscall did not take.  Ask systemd for an orderly
-        # reboot as root before resorting to SysRq.
+    if _current_boot_id() == previous_boot_id:
+        # Still here, nothing scheduled → the syscall did not take.  Ask systemd for
+        # an orderly reboot as root before resorting to SysRq.
         print("  Reboot not confirmed; trying orderly reboot as root...", flush=True)
         result = _run(["sudo", "-n", str(HELPER_PATH), "reboot-graceful"])
         print(f"    rc={result.returncode if result else None} stderr={(result.stderr.strip() if result else '')!r}", flush=True)
-        time.sleep(5)
-        if _current_boot_id() == state["boot_id_before"]:
-            print("  Reboot not confirmed; forcing via SysRq...", flush=True)
-            priv_sysrq("b")
-            time.sleep(5)
-            if _current_boot_id() != state["boot_id_before"]:
-                return True
+        if _confirm_boot(previous_boot_id, ORDERLY_CONFIRM_SECS):
+            return True
+        if shutdown_in_flight():
+            return _finish_shutdown(previous_boot_id)
+        print("  Reboot not confirmed; forcing via SysRq...", flush=True)
+        priv_sysrq("b")
+        if _confirm_boot(previous_boot_id, FORCE_CONFIRM_SECS):
+            return True
     # If SysRq b worked we never get here; reaching the end means the boot ID
     # never changed, so honestly report that the machine did not reboot.
     print("  WARNING: every reboot method failed; the system did NOT reboot", flush=True)

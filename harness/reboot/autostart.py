@@ -201,6 +201,25 @@ if [ -n "$LAST_ACTIVE" ]; then
     fi
 fi
 
+# What the machine itself said before it went quiet, in the bundle next to
+# resume/outage.txt.  Reading it by hand is how the 2026-12-11 stall was finally
+# identified - four boots ended at the sudo line that asked for a reboot, with not
+# one further record in the journal - and that cost most of an hour of SSH and
+# journalctl after the fact.  The journal needs root to read a previous boot here,
+# so the read goes through the privileged helper's fixed `boot-log` views.  Written
+# on every resume, not only a slow one: a healthy boot is the comparison that
+# makes the stalled one legible.
+PREBOOT_FILE={quoted_run_dir}/resume/previous-boot.txt
+if sudo -n {quoted_helper} boot-log list > "$PREBOOT_FILE" 2>&1; then
+    for VIEW in previous previous-kernel pstore; do
+        printf '\n' >> "$PREBOOT_FILE"
+        sudo -n {quoted_helper} boot-log "$VIEW" >> "$PREBOOT_FILE" 2>&1 || true
+    done
+    echo "[resume] wrote resume/previous-boot.txt (this machine's own account of its last boot)" | tee -a "$LOG_FILE"
+else
+    echo "[resume] no account of the previous boot: the helper's boot-log read failed" | tee -a "$LOG_FILE"
+fi
+
 if [ -z "${{XDG_RUNTIME_DIR:-}}" ]; then
     XDG_RUNTIME_DIR="/run/user/$(id -u)"
     export XDG_RUNTIME_DIR

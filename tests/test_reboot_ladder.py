@@ -1,0 +1,255 @@
+"""How a reboot is asked for, and what happens when it does not take.
+
+These are the parts of the harness that decide whether a machine comes back.  On
+2026-12-11 and 2026-12-14 the COSMIC machine was asked for eighteen abrupt
+``reboot(2)`` calls and four never brought it back - the panel stayed black for 9,
+20, 103 and 3984 minutes until someone forced the power off - while all twelve of
+its boots that reached systemd's shutdown sequence were back inside 30 s.  The
+ladder and the stall detectors below exist because of that measurement, so this
+file pins the behaviour the measurement led to:
+
+* the orderly request goes first, and the abrupt family is a fallback, not the
+  opening move;
+* a shutdown systemd has already taken over is never issued another reboot - the
+  harness used to fire ``reboot(2)`` five seconds into a shutdown that had merely
+  not finished, which is the collision that wedged the box;
+* whatever reboot is asked for, the kernel is told to make a stall in its device
+  shutdown panic instead of hanging forever;
+* the journal read the resume wrapper files into the bundle is a fixed set of
+  commands, never caller-supplied text.
+
+Nothing here touches a machine: the sysctl writes go to a temporary tree, the
+reboot commands are recorded instead of run, and the boot ID is a fake.
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from harness.reboot import helper, system
+
+
+@pytest.fixture
+def fake_sysctl(monkeypatch):
+    """Point the helper's sysctl paths at a writable copy of the relevant knobs."""
+    root = Path(tempfile.mkdtemp(prefix="gui-testing-sysctl-"))
+    defaults = {
+        "kernel.panic": "0",
+        "kernel.panic_on_oops": "0",
+        "kernel.softlockup_panic": "0",
+        "kernel.hardlockup_panic": "0",
+        "kernel.nmi_watchdog": "0",
+        "kernel.hung_task_timeout_secs": "120",
+        "kernel.hung_task_panic": "0",
+        "kernel.printk": "4\t4\t1\t7",
+    }
+    for name, value in defaults.items():
+        path = root / Path(*name.split("."))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + "\n", encoding="utf-8")
+    monkeypatch.setattr(helper, "_sysctl_path",
+                        lambda name: root / Path(*name.split(".")))
+    return root
+
+
+class TestRebootLadder:
+    def test_orderly_request_is_issued_first(self, monkeypatch):
+        """A box that just changed GPU mode is rebooted the way it can survive."""
+        monkeypatch.delenv(system.REBOOT_METHOD_ENV, raising=False)
+        chain = system.reboot_chain()
+        assert chain, "no reboot commands at all"
+        assert system.is_orderly_request(chain[0]), (
+            f"the ladder opens with an abrupt request: {chain[0]}"
+        )
+
+    def test_method_override_restores_the_old_order(self, monkeypatch):
+        """Pop!_OS 22.04 passed 53/53 on the abrupt-first order; keep it reachable."""
+        monkeypatch.setenv(system.REBOOT_METHOD_ENV, "raw")
+        assert system.reboot_method() == "raw"
+        assert not system.is_orderly_request(system.reboot_chain()[0])
+        monkeypatch.setenv(system.REBOOT_METHOD_ENV, "whatever")
+        assert system.reboot_method() == "orderly", "a typo must not silently change the reboot kind"
+
+    @pytest.mark.parametrize(
+        "cmd,orderly",
+        [
+            (["sudo", "-n", "/usr/local/libexec/gui-testing-privileged", "reboot-graceful"], True),
+            (["systemctl", "reboot"], True),
+            (["reboot"], True),
+            (["sudo", "-n", "/usr/local/libexec/gui-testing-privileged", "reboot"], False),
+            (["systemctl", "reboot", "--force"], False),
+            (["reboot", "-f"], False),
+        ],
+    )
+    def test_commands_are_classified_by_what_they_actually_do(self, cmd, orderly, monkeypatch):
+        """A misclassified command gets the wrong confirmation window."""
+        monkeypatch.setattr(system, "HELPER_PATH", Path("/usr/local/libexec/gui-testing-privileged"))
+        assert system.is_orderly_request(cmd) is orderly
+
+    def test_an_in_flight_shutdown_is_never_issued_another_reboot(self, monkeypatch, tmp_path):
+        """The collision that stalled four boots: reboot(2) underneath a running shutdown.
+
+        Simulated: the orderly request is accepted, systemd takes the shutdown over,
+        and the boot ID has not changed when the first window closes.  The ladder
+        must wait, and must not reach the abrupt verbs.
+        """
+        scheduled = tmp_path / "scheduled"
+        monkeypatch.setattr(system, "SHUTDOWN_SCHEDULED_PATH", scheduled)
+        monkeypatch.setattr(system, "ORDERLY_CONFIRM_SECS", 0.2)
+        monkeypatch.setattr(system, "FORCE_CONFIRM_SECS", 0.1)
+        monkeypatch.setattr(system, "SHUTDOWN_WAIT_SECS", 0.3)
+
+        issued: list[list[str]] = []
+        sysrq: list[str] = []
+
+        def fake_run(cmd, timeout=30.0):
+            issued.append(list(cmd))
+            scheduled.touch()
+
+            class Accepted:
+                returncode = 0
+                stderr = ""
+                stdout = ""
+
+            return Accepted()
+
+        monkeypatch.setattr(system, "_run", fake_run)
+        monkeypatch.setattr(system, "_current_boot_id", lambda: "boot-1")
+        monkeypatch.setattr(system, "_prepare_markers",
+                            lambda run_dir: {"boot_id_before": "boot-1", "persistent_marker": None})
+        monkeypatch.setattr(system, "autologin_armed", lambda: (True, "armed"))
+        monkeypatch.setattr(system, "priv_sysrq", lambda value, **kw: sysrq.append(value) or True)
+
+        assert system.reboot(None, require_session=True) is False, (
+            "a machine that never restarted must not be reported as rebooted"
+        )
+        assert issued == [["sudo", "-n", str(system.HELPER_PATH), "reboot-graceful"]], (
+            f"the ladder issued more commands after systemd took the shutdown over: {issued}"
+        )
+        assert sysrq == ["1", "b"], (
+            "a stalled shutdown still needs the one lever that cannot collide with it (SysRq b)"
+        )
+
+    def test_escalation_still_reaches_the_abrupt_verbs(self, monkeypatch, tmp_path):
+        """A box that ignores systemctl must still come back on the raw path."""
+        monkeypatch.setattr(system, "SHUTDOWN_SCHEDULED_PATH", tmp_path / "scheduled")
+        monkeypatch.setattr(system, "ORDERLY_CONFIRM_SECS", 0.05)
+        monkeypatch.setattr(system, "FORCE_CONFIRM_SECS", 0.05)
+        monkeypatch.setattr(system, "SHUTDOWN_WAIT_SECS", 0.05)
+
+        issued: list[list[str]] = []
+        sysrq: list[str] = []
+
+        def fake_run(cmd, timeout=30.0):
+            issued.append(list(cmd))
+
+            class Refused:
+                returncode = 1
+                stderr = "no polkit"
+                stdout = ""
+
+            return Refused()
+
+        monkeypatch.setattr(system, "_run", fake_run)
+        monkeypatch.setattr(system, "_current_boot_id", lambda: "boot-1")
+        monkeypatch.setattr(system, "_prepare_markers",
+                            lambda run_dir: {"boot_id_before": "boot-1", "persistent_marker": None})
+        monkeypatch.setattr(system, "autologin_armed", lambda: (True, "armed"))
+        monkeypatch.setattr(system, "priv_sysrq", lambda value, **kw: sysrq.append(value) or True)
+
+        assert system.reboot(None, require_session=True) is False
+        raw = [c for c in issued if str(system.HELPER_PATH) in c and c[-1] == "reboot"]
+        assert raw, "the kernel reboot(2) fallback disappeared from the ladder"
+        assert "b" in sysrq, "SysRq b is still the last resort"
+
+
+class TestStallDetectors:
+    def test_a_stall_in_the_kernel_shutdown_path_panics(self, fake_sysctl):
+        """The default box is configured to hang silently: a stall must become a panic."""
+        notes = helper.arm_reboot_stall_detectors()
+        assert (fake_sysctl / "kernel/hung_task_panic").read_text().strip() == "1", (
+            f"a wedged task in the shutdown path would still only print a warning: {notes}"
+        )
+        assert (fake_sysctl / "kernel/panic").read_text().strip() != "0", (
+            "a panic on this box would sit at the panic screen forever"
+        )
+        # `quiet splash loglevel=0` is why nobody at the panel ever saw anything.
+        assert (fake_sysctl / "kernel/printk").read_text().strip() == helper.REBOOT_STALL_SYSCTLS["kernel.printk"]
+
+    def test_an_operators_panic_choice_is_respected(self, fake_sysctl):
+        """Only the distro default of 0 is replaced; -1 means 'keep it up for me'."""
+        (fake_sysctl / "kernel/panic").write_text("-1\n", encoding="utf-8")
+        helper.arm_reboot_stall_detectors()
+        assert (fake_sysctl / "kernel/panic").read_text().strip() == "-1"
+
+    def test_a_disabled_blocked_task_detector_gets_a_timeout(self, fake_sysctl):
+        (fake_sysctl / "kernel/hung_task_timeout_secs").write_text("0\n", encoding="utf-8")
+        helper.arm_reboot_stall_detectors()
+        assert (fake_sysctl / "kernel/hung_task_timeout_secs").read_text().strip() == helper.REBOOT_STALL_TASK_TIMEOUT
+
+
+class TestBootLog:
+    """The resume wrapper reads the previous boot through these fixed views."""
+
+    @pytest.fixture
+    def recorder(self, monkeypatch):
+        ran: list[list[str]] = []
+
+        class Completed:
+            returncode = 0
+            stdout = "fake journal"
+            stderr = ""
+
+        def fake_run(args, **kwargs):
+            ran.append(list(args))
+            return Completed()
+
+        monkeypatch.setattr(helper.subprocess, "run", fake_run)
+        return ran
+
+    @pytest.mark.parametrize(
+        "view,required",
+        [
+            ("list", ["journalctl", "--list-boots"]),
+            ("previous", ["journalctl", "-b", "-1"]),
+            ("previous-kernel", ["journalctl", "-b", "-1", "-k"]),
+            ("pstore", ["/sys/fs/pstore", "/var/lib/systemd/pstore"]),
+        ],
+    )
+    def test_each_view_names_its_own_fixed_command(self, view, required, recorder):
+        rc, _ = helper.dispatch("boot-log", [view])
+        assert rc == 0
+        joined = " ".join(recorder[-1]) if recorder else ""
+        for part in required:
+            assert part in joined, f"boot-log {view} ran {joined!r}"
+
+    def test_an_unknown_view_is_refused_and_never_reaches_a_command(self, recorder):
+        rc, message = helper.dispatch("boot-log", ["--output=json; rm -rf /"])
+        assert rc == 2
+        assert "expects one of" in message
+        assert not any("rm -rf" in " ".join(cmd) for cmd in recorder), (
+            "caller text reached a command line"
+        )
+
+    def test_every_declared_view_is_dispatched(self, recorder):
+        """A view added to the table without being reachable is a silent gap."""
+        for view in helper.BOOT_LOG_COMMANDS:
+            rc, _ = helper.dispatch("boot-log", [view])
+            assert rc == 0, f"boot-log view {view!r} is declared but not dispatchable"
+
+    def test_the_helper_cli_admits_boot_log(self, recorder, capsys):
+        """The resume wrapper calls `$HELPER boot-log <view>` through sudo.
+
+        That goes through :data:`helper.SERVER_ACTIONS`, not straight to
+        :func:`helper.dispatch`: a verb left out of that tuple is rejected by the
+        CLI while every unit test of the handler still passes.
+        """
+        from harness.reboot.__main__ import main as cli_main
+
+        assert "boot-log" in helper.SERVER_ACTIONS, "the CLI will not admit the verb"
+        rc = cli_main(["boot-log", "previous"])
+        assert rc == 0, f"helper CLI refused boot-log: {capsys.readouterr().err!r}"
+        assert any("journalctl" in " ".join(cmd) for cmd in recorder)

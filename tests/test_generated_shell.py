@@ -64,6 +64,11 @@ class TestGeneratedShell:
         for needle in ("run-active", "ABORTED-no-live-run.txt", "pstore",
                        "silent for"):
             assert needle in script, f"recovery script no longer mentions {needle!r}"
+        # The note has to carry the machine's own account of the boot that ended:
+        # on 2026-12-11 that account existed only in a journal nobody looked at for
+        # three days, and reading it afterwards took an SSH session and an hour.
+        for needle in ("journalctl -b -1", "last 15 records of the boot that ended"):
+            assert needle in script, f"recovery script no longer reads the previous boot ({needle!r})"
 
     def test_recover_script_arguments_take_effect(self):
         """The thresholds are parameters; prove the generated text follows them."""
@@ -92,6 +97,12 @@ class TestGeneratedShell:
         for needle in ("resume/outage.txt", "GUI_TESTING_RESUME_RUN", "-m pytest",
                        "run-active"):
             assert needle in script, f"resume wrapper no longer contains {needle!r}"
+        # A resumed run also files the previous boot's journal in the bundle, read
+        # through the helper because this box's journal needs root for that.  Without
+        # it, the difference between "the kernel stalled in device shutdown" and
+        # "something else froze first" has to be reconstructed by hand.
+        for needle in ("resume/previous-boot.txt", "boot-log"):
+            assert needle in script, f"resume wrapper no longer captures the previous boot ({needle!r})"
 
     def test_resume_script_quotes_a_run_dir_with_spaces(self):
         from harness.reboot.autostart import build_resume_script

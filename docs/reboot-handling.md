@@ -215,6 +215,74 @@ machine gets back exactly what it had before.
                                # idle/lock policy, run marker, safety net
 ```
 
+## Which reboot a test asks for
+
+`harness.reboot.system.reboot()` walks a ladder and stops as soon as the boot ID
+changes.  The order matters and was set by measurement, not preference
+(2026-12-11/14, Pop!_OS 24.04/COSMIC, 30 boots in one run):
+
+| how the boot ended | boots | came back |
+| --- | --- | --- |
+| reached systemd's shutdown sequence (initrd `systemd-shutdown` in the journal, one wtmp `system down` record each) | 12 | all within 30 s |
+| stopped at the sudo line for the helper's raw `reboot(2)` verb, no further journal record | 18 | **four never came back**: 9.1, 20.2, 103 and 3984 minutes of a black panel until someone forced the power off |
+
+So the ladder opens with an **orderly** request - the helper's `reboot-graceful`
+verb, then polkit `systemctl reboot` - and the abrupt `reboot(2)` family is the
+fallback it falls to.  An orderly request lets systemd stop the display manager and
+the power daemon, so the kernel's device shutdown is not run underneath a compositor
+still holding the GPU the test just switched.  `GUI_TESTING_REBOOT_METHOD=raw`
+restores the old abrupt-first order for re-validating a machine that passed with it
+(the 53/53 Pop!_OS 22.04 run of 2026-12-11 used it).
+
+**A shutdown that systemd has already taken over is never issued another reboot.**
+Each request gets the confirmation window its kind deserves: a few seconds for an
+abrupt one, `ORDERLY_CONFIRM_SECS` for an orderly request, because systemd works
+through its units for a minute or more and the old boot ID is normal during that.
+Once `/run/systemd/shutdown/scheduled` exists, the harness waits
+(`SHUTDOWN_WAIT_SECS`) instead of escalating.  It used to wait five seconds, see the
+boot ID unchanged - which was simply an orderly shutdown in progress - and then fire
+`reboot(2)` on top of it.  The stalled boots have exactly that shape: an abrupt
+syscall running the kernel's device shutdown while the orderly sequence the test had
+asked for was half-done.  If a scheduled shutdown still has not restarted the
+machine after its window, the only lever that cannot collide with it is SysRq `b`,
+which skips the device-shutdown stage outright, and the failure is reported as what
+it is: *a reboot was requested and the machine did not restart*.
+
+Whatever kind of reboot is asked for, the helper arms the stall detectors a moment
+before asking (`arm_reboot_stall_detectors`): `kernel.hung_task_panic=1`, a
+`kernel.hung_task_timeout_secs` of 120 if the box had it disabled, a
+`kernel.printk` that reaches a `loglevel=0` panel, and `kernel.panic=30` **only**
+where the machine's own value is the distro default of 0 - an operator's `-1` (keep
+it up for a debugger) is left alone.  These are written at reboot time rather than
+armed for the duration of a run, so there is nothing to put back: the box is going
+down either way.  Without them a stall in the shutdown path is both invisible and
+permanent, which is what turned four reboot requests into a four-day outage; with
+them it becomes a panic that `efi_pstore` records and `kernel.panic` restarts.
+
+Every one of those verbs also logs what it did to the journal
+(`logger -t gui-testing-reboot`), because a successful reboot verb cannot report
+anything to its caller - the kernel kills the process on the way down - and the
+journal of the boot that asked is then the only account of whether the kernel ever
+began restarting.
+
+Evidence the run files away:
+
+- `resume/outage.txt` - how long the machine was silent between boots (written when
+  it is 15 minutes or more).
+- `resume/previous-boot.txt` - the boot that ended, read through the helper's fixed
+  `boot-log` views (`--list-boots`, the previous boot's last 120 records, its last
+  60 kernel records, and both pstore locations).  Journal reads need root on these
+  boxes, which is why the views are a closed set of command lines rather than
+  arguments.
+- `ABORTED-no-live-run.txt` - the same journal tail, written by the recovery unit,
+  which runs as root and so can read it directly.
+
+`tests/test_reboot_ladder.py` pins all of this: the ladder's order, the
+classification of each command, the never-stack rule (simulated - recorded commands,
+fake boot ID, fake `/run/systemd/shutdown/scheduled`), the stall-detector writes
+against a temporary `/proc/sys`, and that `boot-log` never lets caller text reach a
+command line.
+
 ## Discrete GPU Power Toggles
 
 `test_graphics_power_query_set` unbinds the dGPU (`system76-power graphics

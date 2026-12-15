@@ -18,14 +18,16 @@ Two roles:
 
 * client side, running as the test user: :func:`priv_read`, :func:`priv_write`,
   :func:`priv_remove`, :func:`priv_sysrq`, :func:`priv_reboot`,
-  :func:`priv_reboot_graceful`, :func:`priv_cleanup`
+  :func:`priv_reboot_graceful`, :func:`priv_boot_log`, :func:`priv_cleanup`
 * server side, running as root when the wrapper executes the CLI:
   :func:`dispatch` and its :func:`cmd_*` handlers
 
 Every target path is hard-coded or allowlisted here, on purpose: the caller must
 not be able to choose an arbitrary file.  The sudoers file itself is only ever
 *removed* (see :func:`cmd_cleanup`), never written, so a compromised run cannot
-widen its own grant.
+widen its own grant.  The journal reads offered by :func:`cmd_boot_log` are the
+same shape on purpose: a name picks one of a few fixed command lines, and no
+caller-supplied text ever reaches argv.
 
 Standard library only: the wrapper runs the system interpreter, not the project
 virtualenv.
@@ -66,6 +68,7 @@ __all__ = [
     "linger_status",
     "priv_cleanup_sudoers",
     "priv_cleanup_unit",
+    "priv_boot_log",
     "priv_dm",
     "priv_kernel_guard",
     "priv_read",
@@ -122,7 +125,7 @@ SYSRQ_TARGETS = {
 # Subcommands handled here rather than by :mod:`harness.reboot.__main__`.
 SERVER_ACTIONS = (
     "read", "write", "remove", "sysrq", "reboot", "reboot-graceful",
-    "cleanup-unit", "dm", "kernel-guard", "linger", "keep-setup",
+    "cleanup-unit", "dm", "kernel-guard", "linger", "keep-setup", "boot-log",
 )
 
 #: Display-manager service units, in the order the harness tries them.
@@ -159,6 +162,37 @@ KERNEL_GUARD_SYSCTLS = {
 KERNEL_GUARD_OPTIONAL_SYSCTLS = {
     "kernel.nmi_watchdog": "1",
 }
+
+#: Written by the reboot verbs themselves, seconds before the machine is asked to
+#: restart, and never left behind - the box is going down either way, so unlike
+#: :data:`KERNEL_GUARD_SYSCTLS` these need no snapshot and no disarm.
+#:
+#: Why they are worth writing at all: on 2026-12-11 and 2026-12-14 the COSMIC
+#: machine was asked for eighteen raw ``reboot`` verbs and four of them never
+#: brought the machine back - the panel stayed black for 9, 20, 103 and 3984
+#: minutes until someone forced the power off.  Each of those boots ends the same
+#: way in the journal: the sudo line naming this verb, and then nothing at all,
+#: not one service-stop or kernel shutdown record.  Whatever stalled inside the
+#: kernel's device shutdown, the machine's defaults made it invisible and
+#: permanent - it boots ``quiet splash loglevel=0 systemd.show_status=false``, so
+#: the panel shows nothing; ``kernel.hung_task_panic=0`` means a task wedged in
+#: the shutdown path only prints a warning nobody is watching; and with
+#: ``kernel.panic=0`` even a panic would sit there forever.  Arming these turns
+#: the same stall into a panic that leaves an EFI pstore record and, when the run
+#: also armed :data:`KERNEL_GUARD_SYSCTLS`, restarts by itself in 30 s.
+REBOOT_STALL_SYSCTLS = {
+    "kernel.hung_task_panic": "1",
+    "kernel.printk": "7 4 1 7",
+}
+
+#: Fallback for boxes that ship the blocked-task detector switched off: a timeout
+#: of 0 disables it, which would leave nothing to panic.
+REBOOT_STALL_TASK_TIMEOUT = "120"
+
+#: Seconds to sit at a panic screen before restarting, for the case where the run
+#: never armed :data:`KERNEL_GUARD_SYSCTLS`.  Written only when the machine's own
+#: value is the distro default of 0, which means "sit here forever".
+REBOOT_STALL_PANIC_REBOOT = "30"
 
 #: Saved pre-run sysctl values, so ``kernel-guard off`` puts them back.
 KERNEL_GUARD_STATE = STATE_DIR / "kernel-guard.json"
@@ -707,8 +741,76 @@ def cmd_keep_setup(action: str) -> tuple[int, str]:
     return 0, f"keep-setup: {'ON' if flag.exists() else 'OFF'} ({flag})\n"
 
 
+def _journal_note(message: str) -> None:
+    """Put *message* in the journal as root, best effort.
+
+    The reboot verbs cannot report anything to their caller when they succeed -
+    the kernel kills the process on the way down - so the only account of what
+    they actually did is the journal of the boot that asked for it.  That is what
+    a later reader needs: on 2026-12-11 the gap in the middle of a run was
+    reconstructible only as "sudo ran the helper", with no way to tell from the
+    records whether the kernel had begun restarting at all.
+    """
+    try:
+        subprocess.run(
+            ["logger", "-t", "gui-testing-reboot", message],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def arm_reboot_stall_detectors() -> list[str]:
+    """Make a stall in the kernel's device shutdown loud and fatal.
+
+    Returns what changed, for :func:`_journal_note`.  Everything here is best
+    effort: a box that refuses ``kernel.hung_task_panic`` still gets the rest, and
+    nothing is required because the machine is about to restart regardless.
+    """
+    notes: list[str] = []
+    timeout_path = _sysctl_path("kernel.hung_task_timeout_secs")
+    try:
+        if timeout_path.read_text(encoding="utf-8").strip() in ("0", ""):
+            timeout_path.write_text(REBOOT_STALL_TASK_TIMEOUT, encoding="utf-8")
+            notes.append(f"kernel.hung_task_timeout_secs -> {REBOOT_STALL_TASK_TIMEOUT}")
+    except OSError as exc:
+        notes.append(f"kernel.hung_task_timeout_secs unchanged ({exc})")
+    # `kernel.panic=0` is the distro default and means "hang at the panic screen".
+    # Only that value is touched: an operator who set a nonzero timeout, or -1 to
+    # keep the box up for a debugger, gets their choice honoured.
+    panic_path = _sysctl_path("kernel.panic")
+    try:
+        if panic_path.read_text(encoding="utf-8").strip() == "0":
+            panic_path.write_text(REBOOT_STALL_PANIC_REBOOT, encoding="utf-8")
+            notes.append(f"kernel.panic -> {REBOOT_STALL_PANIC_REBOOT}")
+    except OSError as exc:
+        notes.append(f"kernel.panic unchanged ({exc})")
+    for name, value in REBOOT_STALL_SYSCTLS.items():
+        path = _sysctl_path(name)
+        try:
+            path.write_text(value, encoding="utf-8")
+            notes.append(f"{name} -> {value}")
+        except OSError as exc:
+            notes.append(f"{name} unchanged ({exc})")
+    return notes
+
+
 def cmd_reboot() -> tuple[int, str]:
-    """Force a reboot through the kernel reboot(2) syscall."""
+    """Force a reboot through the kernel reboot(2) syscall.
+
+    This skips systemd entirely: no service-stop timeouts, no display server
+    releasing the GPU, no initrd shutdown phase - the kernel goes straight to its
+    device shutdown, which is exactly where the COSMIC machine stalled four times.
+    It stays available because some setups need it and because it is the fastest
+    way for a wedged box to come back, but it is no longer what a run asks for
+    first (see :mod:`harness.reboot.system`), and it now arms the blocked-task
+    detector so that a stall ends as a panic instead of an unbounded outage.
+    """
+    notes = arm_reboot_stall_detectors()
+    _journal_note(
+        "requesting reboot(2) directly (no systemd shutdown sequence); "
+        + "; ".join(notes)
+    )
     os.sync()
     sys.stdout.flush()
     try:
@@ -724,7 +826,18 @@ def cmd_reboot() -> tuple[int, str]:
 
 
 def cmd_reboot_graceful() -> tuple[int, str]:
-    """Ask systemd for an orderly reboot (services get to save state)."""
+    """Ask systemd for an orderly reboot (services get to save state).
+
+    The preferred way to reboot a machine whose tests just changed which GPU is
+    driving the display: systemd stops the display manager and the power daemon
+    first, so the kernel's device shutdown is not run underneath a compositor
+    still holding the card.  The same stall detectors are armed here because the
+    last step of an orderly shutdown is the same reboot(2) - and unlike the raw
+    verb, an orderly shutdown *does* leave records behind, so a stall shows up as
+    the last service named in a "Stopping" line instead of as silence.
+    """
+    notes = arm_reboot_stall_detectors()
+    _journal_note("requesting an orderly reboot from systemd; " + "; ".join(notes))
     try:
         result = subprocess.run(
             ["systemctl", "reboot"], capture_output=True, text=True, timeout=30, check=False,
@@ -732,6 +845,43 @@ def cmd_reboot_graceful() -> tuple[int, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, f"systemctl reboot failed: {exc}\n"
     return (0, "") if result.returncode == 0 else (1, (result.stderr or "").strip() + "\n")
+
+
+#: Fixed, argument-free journal reads, so the resume wrapper can put the boot that
+#: just ended into the run bundle as evidence.  Only these command lines are
+#: reachable: the value selects an entry, it is never appended to a command.
+BOOT_LOG_COMMANDS = {
+    "list": ["journalctl", "--list-boots", "--no-pager", "-n", "12"],
+    "previous": [
+        "journalctl", "-b", "-1", "--no-pager", "-o", "short-precise", "-n", "120",
+    ],
+    "previous-kernel": [
+        "journalctl", "-b", "-1", "--no-pager", "-k", "-o", "short-precise", "-n", "60",
+    ],
+    "pstore": ["sh", "-c", "ls -la /sys/fs/pstore /var/lib/systemd/pstore 2>&1"],
+}
+
+
+def cmd_boot_log(which: str) -> tuple[int, str]:
+    """Read back the previous boot's records (this box's journal needs root).
+
+    Used by the resume wrapper: when a run comes back after the machine was
+    silent, the useful question is what the machine said before it went quiet.
+    Answering it by hand cost most of an hour on 2026-12-14; recorded in the
+    bundle next to ``resume/outage.txt`` it answers itself.
+    """
+    command = BOOT_LOG_COMMANDS.get(which)
+    if command is None:
+        return 2, f"boot-log expects one of: {', '.join(sorted(BOOT_LOG_COMMANDS))}\n"
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, f"{which}: {exc}\n"
+    body = result.stdout or result.stderr or ""
+    header = f"$ {' '.join(command)}\n"
+    return (0, header + body) if result.returncode == 0 else (1, header + body)
 
 
 def dispatch(action: str, args: Sequence[str], *, stdin_text: str | None = None) -> tuple[int, str]:
@@ -758,6 +908,8 @@ def dispatch(action: str, args: Sequence[str], *, stdin_text: str | None = None)
         return cmd_linger(args[0], args[1] if len(args) > 1 else None)
     if action == "keep-setup":
         return cmd_keep_setup(args[0] if args else "status")
+    if action == "boot-log":
+        return cmd_boot_log(args[0] if args else "previous")
     if action == "reboot":
         return cmd_reboot()
     if action == "reboot-graceful":
@@ -855,6 +1007,15 @@ def priv_reboot(*, timeout: float = 60.0) -> bool:
 
 def priv_reboot_graceful(*, timeout: float = 60.0) -> bool:
     return _invoke(["reboot-graceful"], timeout=timeout, password=False) is not None
+
+
+def priv_boot_log(which: str = "previous", *, timeout: float = 60.0) -> str | None:
+    """Read one of the fixed journal views back as root.
+
+    ``None`` means it could not be read - no helper, or no passwordless sudo -
+    which is a gap in the evidence, never a reason to fail a test.
+    """
+    return _invoke(["boot-log", which], timeout=timeout, password=False)
 
 
 def priv_cleanup_sudoers(*, timeout: float = 20.0) -> bool:

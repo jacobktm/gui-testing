@@ -285,19 +285,38 @@ if [ -n "$marker" ] && [ -f "$marker" ]; then
                 echo "silent for:         $(( ( $(date +%s) - ALIVE_EPOCH ) / 60 )) minutes (marker refresh to this boot)" >> "$NOTE"
             fi
             # Did the previous boot leave anything logged about why it stopped?  A
-            # panic writes a ramoops record that survives it, and systemd-pstore
+            # panic writes a pstore record that survives it, and systemd-pstore
             # moves that record out of /sys/fs/pstore into /var/lib/systemd/pstore
             # on the next boot, so look in both.  Empty in both places says nothing
             # panicked: the machine hung with no diagnostic, which is what happened
             # to the COSMIC box on 2026-12-11 (3984 minutes) and again on Dec 14
-            # (104 minutes) - both times inside the reboot its own test asked for.
+            # (103 minutes) - both times inside the reboot its own test asked for,
+            # on the abrupt reboot(2) path, on a machine booted `loglevel=0` with
+            # every panic-on-lockup sysctl at its default of 0.  A run that armed
+            # the kernel guard and used the current helper arms the blocked-task
+            # panic itself a moment before asking for any reboot, so on such a box
+            # an empty pstore means the stall was not a wedged task, not that
+            # nothing happened.
             PSTORE="$(ls /sys/fs/pstore 2>/dev/null | tr '\\n' ' ')"
             PSTORE_SAVED="$(ls /var/lib/systemd/pstore 2>/dev/null | tr '\\n' ' ')"
             echo "pstore:             ${{PSTORE:-(empty)}}" >> "$NOTE"
             echo "pstore saved:       ${{PSTORE_SAVED:-(empty)}}" >> "$NOTE"
+            # The machine's own last words.  This unit runs as root, so it can read
+            # the previous boot's journal that the run's own user cannot: whether
+            # the boot that ended reached systemd's shutdown sequence at all is the
+            # difference between "the kernel stalled bringing itself down" and
+            # "something else froze first", and it used to take an SSH session and
+            # an hour to find out.
+            echo "" >> "$NOTE"
+            echo "--- last 15 records of the boot that ended, from the journal ---" >> "$NOTE"
+            journalctl -b -1 --no-pager -o short-precise -n 15 >> "$NOTE" 2>&1 || echo "journalctl could not read the previous boot" >> "$NOTE"
+            echo "--- last 10 kernel records of that boot ---" >> "$NOTE"
+            journalctl -b -1 --no-pager -k -o short-precise -n 10 >> "$NOTE" 2>&1 || true
             echo "" >> "$NOTE"
             echo 'The last item and its phase are in manifest.json (a status of unknown' >> "$NOTE"
             echo "means it was mid-flight); resume/completed.json lists what had finished." >> "$NOTE"
+            echo 'A resumed run also writes resume/previous-boot.txt with the same journal' >> "$NOTE"
+            echo "views, and resume/outage.txt with how long the machine was silent." >> "$NOTE"
         else
             echo "gui-testing-recover: could not write a note in $RUN_DIR"
         fi

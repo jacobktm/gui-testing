@@ -240,15 +240,32 @@ in the middle of a run. Reconstructing it from the machine, not from memory:
   15:34:48. Not the `hybrid->integrated` pair it is easy to misremember - that
   transition happened later and passed.
 - Boot `c5a4acbe…` ends there. Its journal has **no shutdown sequence** after the
-  sudo line, and `last -x` records **no `system down` record** for that boot,
-  unlike every clean reboot on this machine, which always writes one. `/sys/fs/pstore`
-  is empty, so there is no panic record either - even though the run had
-  `kernel.panic=30` and `panic_on_oops=1` armed, which would have rebooted the box
-  within 30 s of a panic.
-- So the machine hung in the reboot path itself - after the mode switch to hybrid
-  had already written its configuration and regenerated the initramfs - and stayed
-  hung until someone powered it on. Nothing the harness does on the next boot can
-  shorten that; it is below the point where any code runs.
+  sudo line, and `last -x` records **no `system down` record** for that boot.
+  Neither of those is by itself proof of a hang, and the first draft of this section
+  read them that way: the run's own log shows every reboot of this run went through
+  `sudo -n … gui-testing-privileged reboot`, the helper's raw `reboot(2)` verb,
+  which never gives systemd or logind the chance to stop services or write a wtmp
+  record. Counting over the 30 boots in the window: **12 end with the initrd's
+  `systemd-shutdown` records and exactly 12 `system down` wtmp records exist**, one
+  per orderly boot; the other 18 stop at the sudo line.
+- What separates the four lost boots from the fourteen abrupt ones that worked is
+  only that they did not come back: **9.1, 20.2, 103 and 3984 minutes** of silence
+  after the reboot was requested, each ended by someone forcing the power off. All
+  four are abrupt-path boots. All twelve orderly boots were up again inside 30 s.
+- Nothing was armed on that box, which the earlier version of this section assumed
+  wrongly. The run's log carries no kernel-guard line at all - the guard postdates
+  the run - and the machine's defaults still read `kernel.panic=0`,
+  `panic_on_oops=0`, `softlockup_panic=0`, `hardlockup_panic=0`, `nmi_watchdog=0`,
+  `hung_task_panic=0` with `hung_task_timeout_secs=120`. `efi_pstore` *is*
+  registered as the pstore backend, so a panic would have been saved and, with a
+  nonzero `kernel.panic`, would have rebooted the box by itself. A stall writes
+  nothing to pstore, and the box boots
+  `quiet splash loglevel=0 systemd.show_status=false`, so the panel showed nothing
+  either: to whoever stood in front of it, the machine was simply black.
+- So the machine hung inside the kernel's device shutdown - after the mode switch to
+  hybrid had already written its configuration and regenerated the initramfs - and
+  stayed hung until someone powered it on. Nothing the harness does *after* the
+  reboot can shorten that, because it is below the point where any of its code runs.
 - The run did survive it: the boot on Dec 14 resumed at attempt 12 with 18 items
   complete, finished `nvidia->hybrid`, continued through `hybrid->integrated` and
   the rest of the suite, and wrote its report.
@@ -256,11 +273,13 @@ in the middle of a run. Reconstructing it from the machine, not from memory:
 The framework's part in this is now recorded rather than remembered: the boot-time
 recovery writes `ABORTED-no-live-run.txt` into the bundle of a run whose machine
 never came back, and that note states when the live run last refreshed its marker,
-for how many minutes the machine was silent, and whether either pstore location
+for how many minutes the machine was silent, whether either pstore location
 (`/sys/fs/pstore`, and `/var/lib/systemd/pstore` where systemd parks a record on
-the next boot) holds anything from the boot that ended.  Both empty is itself the
-finding: nothing panicked, so the machine hung below the point where any diagnostic
-is written.
+the next boot) holds anything, and the last 15 journal records plus the last 10
+kernel records of the boot that ended.  That last part is the useful one: whether a
+boot reached systemd's shutdown sequence at all is the difference between "the
+kernel stalled bringing itself down" and "something else froze first", and finding
+it out by hand cost most of an hour of SSH and `journalctl`.
 
 This run *did* resume, so that note was not written - the gap was simply invisible.
 The resume wrapper now compares this boot against the newest file in the bundle and
@@ -271,6 +290,12 @@ minutes that no outage note explains. On that bundle the pair the check finds is
 to `2026-12-14T16:59:06Z items/cli.graphics_transition.nvidia_to_hybrid/action/003-command.json`:
 3984 minutes, inside one item, which a reviewer should not have to notice by
 subtracting timestamps by hand.
+
+What the harness changed because of all of this - which reboot a test asks for, the
+rule that a shutdown already taken over by systemd is never issued another reboot,
+the stall detectors armed moments before every reboot, and the journal evidence a
+resumed run files in its own bundle - is in
+[Reboot Handling](reboot-handling.md), under "Which reboot a test asks for".
 
 ## What COSMIC's power-menu rows actually occupy
 

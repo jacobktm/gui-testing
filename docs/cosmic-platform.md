@@ -270,6 +270,28 @@ in the middle of a run. Reconstructing it from the machine, not from memory:
   complete, finished `nvidia->hybrid`, continued through `hybrid->integrated` and
   the rest of the suite, and wrote its report.
 
+All four stalls sit in the transition matrix, and joining the run's own artifacts
+(each one stamps its UTC time, item id and command) to the journal's per-boot last
+record names the mode change in flight:
+
+| transition asked for | reboot requested | silent |
+| --- | --- | --- |
+| `nvidia -> integrated` | 2026-12-11T21:50:03Z | 9 min |
+| `compute -> nvidia` | 2026-12-11T22:13:29Z | 20 min |
+| `nvidia -> hybrid` | 2026-12-11T22:34:38Z | 3984 min |
+| `hybrid -> integrated` | 2026-12-14T16:59:45Z | 103 min |
+
+Eight other transition reboots in the same run came back in about 30 s:
+`integrated->nvidia`, `integrated->hybrid`, `hybrid->compute`,
+`compute->integrated`, `integrated->compute`, `compute->hybrid`, `hybrid->nvidia`,
+`nvidia->compute`.  In every stalled case the mode change itself had already
+succeeded - the artifact right before the silence is
+`system76-power graphics <target> -> rc=0` - so the machine died on the way down,
+not on the way to applying the mode.  What the four have in common is that they end
+with the dGPU's binding changed underneath a session that was still using it (it
+either loses the display or gains it); that is an observation from four samples, not
+a diagnosis, and the transition matrix keeps walking every combination regardless.
+
 The framework's part in this is now recorded rather than remembered: the boot-time
 recovery writes `ABORTED-no-live-run.txt` into the bundle of a run whose machine
 never came back, and that note states when the live run last refreshed its marker,

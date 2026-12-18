@@ -137,6 +137,42 @@ fault.
 
 OpenCV detects UI elements (buttons, clickable regions, etc.) and assigns numeric IDs.
 
+#### What segmentation actually offers (measured)
+
+Those IDs are only useful if the real element is among them, and on a Pop!_OS 22.04
+desktop it was not. Measured against two boxes whose clickability was established by
+clicking them and seeing the effect in the next screenshot:
+
+| dilation | candidates offered | proven elements among them |
+| --- | --- | --- |
+| 7x7 kernel, 2 iterations (what this module does) | 66 | **0 of 2** (best IoU 0.0) |
+| 7x7, 1 iteration | 831 | 2 of 2 (IoU 0.76, 0.64) |
+| 3x3, 1 iteration | 735 | 2 of 2 (**IoU 1.0**) |
+| 3x3, 1 iteration, area cap 2000 px | 439 | 2 of 2 (IoU 1.0) |
+
+The chain that produces the zero: the 7x7 dilation run twice welds a window and its
+chrome into one outline, `RETR_EXTERNAL` then reports that outline and nothing inside
+it, and the `max_ratio < 0.9` filter discards the weld. Chrome is deleted twice, and
+`RETR_EXTERNAL` alone is not the culprit - switching to `RETR_LIST`/`RETR_TREE` gives
+more boxes (524) and still nothing in the chrome, while halving the dilation with
+`RETR_EXTERNAL` untouched goes from 0/2 to 2/2.
+
+`generate_set_of_mark()` now exposes `dilate_kernel`, `dilate_iterations`,
+`contour_mode` and `max_area`. The defaults are unchanged, because they are what the
+existing suite was written and verified against; changing them is a suite-visible
+decision that needs a run against the green 22.04 results, not a guess.
+
+Two related measurements, both from `~/ui_detect_eval` on the test box:
+
+* **density, not font size, is what makes the numbers unreadable.** Sampling 30 marks
+  and OCR-ing them back off the annotated frame: 4/30 read back at the harness's 0.4
+  font scale (12 px digits) and 4/30 at 1.2 (33 px digits). A control render on a blank
+  patch reads correctly at every scale, so the failure is clutter. Cropping first is the
+  fix: the top bar alone yields **10** candidates and both proven elements at IoU 1.0; a
+  400x40 corner yields 4.
+* **the prompt in step 3 below is not the prompt in the code.** The shipped prompt asks
+  which element is "currently selected or highlighted" and never mentions the target.
+
 ### 2. Annotation
 
 The annotated image shows numbered boxes/labels over detected elements.
@@ -153,6 +189,29 @@ Answer with just the number.
 ### 4. Coordinate Extraction
 
 The center of the selected element's bounding box is converted to normalized coordinates (0-1) and returned.
+
+### 5. Proving a click landed (measured on 22.04)
+
+A screenshot can prove a click, but only with the right comparison, and it cannot show
+the pointer:
+
+| measurement | result |
+| --- | --- |
+| two captures with nothing between them | 0 px different - capturing does not perturb the screen |
+| top-bar clock, 3 s apart | 114 px |
+| a notification banner appearing | **32,004 px**, in `[748,36,424,76]` |
+| the mouse cursor, park-then-move captures | absent - 34 px and 20 px differences, no sprite |
+
+So "the screenshot changed" is not an effect check: a banner is 32,000 px, bigger than
+some real effects. What works is **a changed region that contains the point the click
+was aimed at**. Two clicks verified that way end to end with `dotool` as the only input
+tool: aim `[52,17]` → 172,708 px changed, largest box `[4,52,340,1036]` (the overview
+opened), changed box at the aim `[3,3,99,26]`; aim `[1866,16]` → 95,049 px changed, menu
+panel `[1591,38,323,289]`, changed box at the aim `[1817,3,100,26]`.
+
+Practical form for a test: capture, act, capture with the pointer parked away from the
+target, then assert that a changed blob overlaps the aim rectangle. Effect assertions
+should name a rectangle, never the whole frame.
 
 ## Usage Patterns
 

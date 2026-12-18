@@ -31,6 +31,10 @@ def generate_set_of_mark(
     output_path: str | Path | None = None,
     min_size: int = 10,
     max_ratio: float = 0.9,
+    dilate_kernel: int = 7,
+    dilate_iterations: int = 2,
+    contour_mode: str = "external",
+    max_area: int = 0,
 ) -> tuple[str, dict[int, tuple]]:
     """Detect UI elements via OpenCV and annotate with numbered IDs.
 
@@ -38,6 +42,20 @@ def generate_set_of_mark(
     ID -> (center_x, center_y, ocr_label, [x, y, w, h]) in pixel coordinates.
     The bounding box is kept because a wrong selection can only be diagnosed
     afterwards against the candidate geometry that was offered.
+
+    The defaults reproduce what this function has always done, and the measured
+    consequence of them is worth stating where they are set (see
+    docs/gui-automation.md, "what segmentation actually offers"): on a 1920x1200
+    Pop!_OS 22.04 frame this configuration produces 66 candidates and **zero** of
+    them inside the top bar or any other UI chrome, because a 7x7 dilation run
+    twice welds a window's chrome to its surroundings and `RETR_EXTERNAL` then
+    reports only the welded outline.  Widening the contour mode alone gives 524
+    candidates and still nothing in the chrome, so the dilation is the limiter.
+    One pass of a 3x3 kernel with `RETR_LIST` gives 578 candidates with 12 inside
+    the top bar, and two of those were proven clickable by a click oracle (the
+    left label opened the overview; the far-right icon opened a 323x289 menu).
+    Those values are not the defaults here because changing them changes what the
+    existing suite sees; the knobs exist so a comparison can be run and measured.
     """
     if not HAS_CV2:
         raise RuntimeError("opencv-python not installed")
@@ -50,15 +68,24 @@ def generate_set_of_mark(
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, threshold1=50, threshold2=150)
     # Larger kernel to group checkmark + adjacent text into one bounding box.
-    kernel = np.ones((7, 7), np.uint8)
-    dilated = cv2.dilate(edges, kernel, iterations=2)
-    contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    kernel = np.ones((dilate_kernel, dilate_kernel), np.uint8)
+    dilated = cv2.dilate(edges, kernel, iterations=dilate_iterations)
+    contours, _ = cv2.findContours(
+        dilated,
+        {"external": cv2.RETR_EXTERNAL, "list": cv2.RETR_LIST,
+         "tree": cv2.RETR_TREE}[contour_mode],
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
 
     # Gather valid bounding boxes.
     ui_rects = []
     for cnt in contours:
         x, y, bw, bh = cv2.boundingRect(cnt)
         if min_size < bw < (w * max_ratio) and min_size < bh < (h * max_ratio):
+            if max_area and bw * bh > max_area:
+                # A cap on area is what keeps the offered set small enough to choose
+                # from: unbounded, the largest candidates are whole windows.
+                continue
             ui_rects.append([x, y, bw, bh])
 
     occupied = list(ui_rects)

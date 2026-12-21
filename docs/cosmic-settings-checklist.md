@@ -232,6 +232,64 @@ control must assert on the daemon.
 Both are the same lesson the calculator runs taught in a different guise - `landed` is necessary and
 not sufficient - now quantified on a settings page.
 
+## Issue regression probes
+
+cosmic-settings has ~71 open issues plus a long closed list, and one label the maintainers use -
+`needs-testing` - that says "please lock this in".  Probes below are written against **an issue's
+own steps**, so they are red while the bug is present and green once it is fixed.  Four have been
+run on the 24.04 COSMIC box (`10.17.90.120`, `cosmic-settings 1.12.0`); the rest are the map.
+
+| issue | what it reports | the probe | witness | measured / expected |
+| --- | --- | --- | --- | --- |
+| [2006](https://github.com/pop-os/cosmic-settings/issues/2006) `bug`, `needs-testing` (closed) | pressing a digit with a shortcut selected crashed the app | sidebar `Input devices` → row `Keyboard` → row `View and customize shortcuts` → category `System` → a shortcut row → press `1` | `pgrep -x cosmic-settings` before and after, plus the page still having words | **green**: 1→1 process, 65 words after, 47,857 px changed by the key. The frame after the press shows a **`Replace`** conflict popover, which is the proof the recorder was live - the state the crash needed |
+| [1573](https://github.com/pop-os/cosmic-settings/issues/1573) (closed) | no default selection visible for Click Behavior / Scrolling | `Input devices` → `Touchpad`, then count filled radio marks per group band | one filled 16x16 accent disc per radio group (an unselected radio draws no accent at all) | **green**: one disc in each band, `[2720,612]` and `[2720,909]`, area 176 each |
+| [1102](https://github.com/pop-os/cosmic-settings/issues/1102) (closed) | the Displays page showed no connected monitors at all | `Displays`, then compare tiles to `cosmic-randr list` | tiles/tabs on the page vs the compositor's enabled outputs | **green**: 2 tiles for 2 enabled outputs. Observation, not an assertion: the built-in's tab reads `18.0" laptop display` with no `eDP-1` in its text |
+| [889](https://github.com/pop-os/cosmic-settings/issues/889) (closed) | display tiles should be numbered from 1, and screens identifiable | same page, read the tile digits | OCR of the digits inside the tiles | **not yet witnessed**. The tiles visibly show `1` and `2` in the capture, but the OCR pass returned no digit tokens there, so this build looks fixed while the probe cannot say so |
+
+### The accent rule, which the probes nearly got wrong
+
+The first version of the radio check looked for cyan pixels.  That is wrong twice over: the accent
+is a **user setting** (issue [2357](https://github.com/pop-os/cosmic-settings/issues/2357) is about
+it resetting), and a witness that breaks on a theme change fails *silently* - it reports "nothing is
+selected" for a page that is drawing correctly.  So `accent.py`:
+
+* `configured_accent()` asks the config.  Measured on this box: **no accent key is written at all**
+  (8 keys exist under `~/.config/cosmic`, none theme-related), so the answer is `stored: false` - the
+  default is in effect.  Which key the Appearance accent control writes is still unlocated; the act-then-diff probe on that page is how it gets pinned, and that probe is also the 2357 test.
+* `dominant_accent()` asks the frame: the modal saturated hue inside a UI box *is* the accent in
+  use (measured `rgb(60,123,134)`, hue bin 94).
+* `accent_marks()` matches by **hue, not colour distance** - COSMIC draws switches with a gradient,
+  so one switch is not one RGB, and a colour tolerance that works on cyan clips bars on another
+  theme.  A filled radio is then a disc (16x16, ≥55% fill, ≥60 px); an on switch is a bar
+  (48x24); a window border is neither, which is what the first version got wrong.
+* every run logs `describe()` - the colour and whether it was derived - so a reader can see what a
+  check assumed instead of having to trust it.
+
+`fixtures/touchpad_radio_groups*.png` pin this: the same measured page, one copy with its hue
+shifted to a red accent, and the same two discs are found in both.
+
+### Probes worth writing next, by issue
+
+| issue | the test in one line | verdict for the harness |
+| --- | --- | --- |
+| [2178](https://github.com/pop-os/cosmic-settings/issues/2178) open | set 24-hour time, change region, the panel clock must still be 24-hour | **automatable, expected red now**: `CosmicAppletTime/v1/military_time` + panel-band OCR, which already reads `Dec 21, 1:53PM` on both outputs |
+| [2357](https://github.com/pop-os/cosmic-settings/issues/2357) open | set an accent, click the neighbouring appearance controls, the accent must survive | **automatable, expected red**, and it is also how the accent config key gets located |
+| [2330](https://github.com/pop-os/cosmic-settings/issues/2330) open | the accent swatch list must not contain duplicate colours | **automatable**: enumerate swatches by shape, dedupe by colour |
+| [2352](https://github.com/pop-os/cosmic-settings/issues/2352) open | adding a startup app must not blank the page | **automatable**: word count in the content box after the add; a blank page is a low word count, which is exactly what OCR measures |
+| [2331](https://github.com/pop-os/cosmic-settings/issues/2331) open | the display rectangle must survive the smallest resolution | **automatable**, and it is a drag/dropdown test: `cosmic-randr mode` state + the tile still present |
+| [2350](https://github.com/pop-os/cosmic-settings/issues/2350) open | the Sound page must show the Input section | **automatable canary**: the page's words must contain the input section whenever `pactl list sources` is non-empty |
+| [2324](https://github.com/pop-os/cosmic-settings/issues/2324) open | changing a special-character option must not switch the keyboard layout back to the primary | **automatable**: two layouts configured, then `CosmicComp/v1/xkb_config` before and after |
+| [2301](https://github.com/pop-os/cosmic-settings/issues/2301), [2239](https://github.com/pop-os/cosmic-settings/issues/2239), [2287](https://github.com/pop-os/cosmic-settings/issues/2287) closed | search + navbar toggle, navbar toggle with a sidebar open, absurd window size | **automatable crash family**: the steps, then process-alive plus content-word-count witnesses. 2287 needs the drag/resize verb |
+| [2316](https://github.com/pop-os/cosmic-settings/issues/2316) closed | an already-added startup app must not appear in the Add list | **automatable**: add one, reopen the picker, the app's name must not be in the list |
+| [1628](https://github.com/pop-os/cosmic-settings/issues/1628) closed | typing special characters into a field must work | **automatable**: type into the hostname/device-name field, then OCR the field and `hostnamectl --static` |
+| [2179](https://github.com/pop-os/cosmic-settings/issues/2179) closed | a "show day of week" toggle must take effect in the panel clock | **automatable**: config key + panel-band OCR (the band already reads `Dec 21, 1:53PM`) |
+| [2283](https://github.com/pop-os/cosmic-settings/issues/2283) closed | the icon-theme row must show the theme that is actually set | **automatable**: the row's text vs the configured icon theme |
+| [1660](https://github.com/pop-os/cosmic-settings/issues/1660) closed | volume must not reset to 100% at every boot | **automatable with the reboot ladder**: `wpctl get-volume` before reboot, after boot, assert preserved |
+| [1434](https://github.com/pop-os/cosmic-settings/issues/1434) `needs-testing` open | the Panel page's `Show on display` must not be empty after a monitor goes away | **automatable with care**: `cosmic-randr disable HDMI-A-1` instead of a cable pull, then read the dropdown, then re-enable. Needs the recovery path written down first, because disabling an output changes the click geometry under the harness |
+| [1408](https://github.com/pop-os/cosmic-settings/issues/1408) `needs-testing` open | the "confirm monitor change" dialog must be clickable | **automatable**: `cosmic-randr mode` to trigger it, then find and click `Confirm`, witness = the mode stuck |
+| [773](https://github.com/pop-os/cosmic-settings/issues/773) `needs-testing` closed | cosmic-settings must not eat CPU when bluetoothd cannot start | **automatable but invasive**: mask `bluetoothd`, open the Bluetooth page, sample CPU. Reversible with `systemctl unmask` |
+| [636](https://github.com/pop-os/cosmic-settings/issues/636) closed | Mouse primary-button swap must work as expected | **partial**: the setting and its key are readable; the behaviour needs a real mouse |
+
 ## Harness gaps to close before writing tests
 
 1. **Per-step geometry re-read. Closed** by `settings_app.open_settings()`: the layout comes from
@@ -240,9 +298,11 @@ not sufficient - now quantified on a settings page.
 2. **Focus is part of the state. Closed** in behaviour: `layout.to_norm` returns `reachable=False`
    and `click_frame` refuses to send, logging why.  Still to do: an explicit focus step (click the
    target window first) for anything that has to run on the non-focused output.
-3. **Act-then-diff for config keys.** Several items' witnesses are config files that only exist once
-   changed, so the harness needs a snapshot/compare helper: snapshot `~/.config/cosmic`, act, diff,
-   and record the key that appeared as the evidence.
+3. **Act-then-diff for config keys. Closed** by `settings_control.snapshot_config()` /
+   `diff_config()`: snapshot `~/.config/cosmic` and `~/.local/state/cosmic`, act, diff, and record
+   the key that appeared.  Measured so far: power mode writes **no** key (it is daemon state), and no
+   accent key exists on a box where the accent was never changed - which is why the diff has to be
+   reported even when it is empty.
 4. **Per-output panel and dock bands.** Applet witnesses need the band of *each* output, derived
    from `cosmic-randr`, not a fixed pixel strip - the same class of bug as the old hard-coded
    `1920` width in the side project.
@@ -253,3 +313,21 @@ not sufficient - now quantified on a settings page.
    is demonstrated with a witness.
 7. **Lock-screen capture** must be measured before the lock-screen half of the 24-hour item can be
    claimed.
+8. **Never assume a colour.** The accent is a user setting, so a check that looks for cyan fails
+   silently on another theme - it reports "nothing is selected" for a page drawing correctly.
+   `accent.py` reads the configured accent when one is written and otherwise derives the modal
+   saturated hue from the frame, matches marks by **hue** rather than colour distance (COSMIC
+   gradients switches, so one switch is not one RGB), and logs the colour it used.  Pinned by two
+   fixtures of the same measured page in two accent colours.
+9. **A section heading is not a control.** COSMIC settings pages put a bold heading above a
+   container whose rows carry chevrons; clicking the heading changes ~100 px of hover and nothing
+   else.  Navigation must target the row's own words (`View and customize shortcuts`, not
+   `Keyboard shortcuts`), aim across the row's middle, and record the frame delta of each hop so a
+   dead click is visible in the evidence instead of being carried forward as progress.
+10. **A regression probe has to be able to fail on the buggy build.**  The 2006 probe reaches the
+    shortcuts page, selects a row and presses a digit, and the app survives - but "survives" is only
+    a regression test if the same steps crashed the affected build.  The frame after the press shows
+    the `Replace` conflict popover, which is the evidence the key-binding recorder was live, the
+    state the issue says the crash needed.  Confirming the probe really is red on a buggy
+    `cosmic-settings` needs an older package, and that is the one thing these probes cannot show on
+    a fixed box.

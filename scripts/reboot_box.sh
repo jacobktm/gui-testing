@@ -29,6 +29,7 @@ set -u
 
 ABRUPT=0 CHECK=0 ALLOW_DEV=0 PASS=""
 ACTION="reboot"
+PRIV_HELPER=/usr/local/libexec/gui-testing-privileged
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -78,35 +79,53 @@ try() {
 }
 
 run_as_root() {
-  # $1 = description, rest = the command to run as root
+  # $1 = description, rest = the command to run as root.  The description names the route
+  # actually taken, because a log line that says "sudo -n" next to a call that used -S is how
+  # a run record starts lying about what happened.
   local what=$1; shift
   if [ -n "$PASS" ]; then
-    printf '%s\n' "$PASS" | try "$what" sudo -S -p '' "$@"
+    printf '%s\n' "$PASS" | try "$what (password on stdin)" sudo -S -p '' "$@"
   else
-    try "$what" sudo -n "$@"
+    try "$what (sudoers grant)" sudo -n "$@"
   fi
+}
+
+reboot_via_helper() {
+  # The helper's verbs are reboot and reboot-graceful, so this rung only applies to a reboot;
+  # a poweroff falls through to the ordinary rungs rather than being fed a bad verb.
+  if [ "$ACTION" != "reboot" ]; then
+    return 1
+  fi
+  run_as_root "sudo -n $PRIV_HELPER $ACTION" "$PRIV_HELPER" "$ACTION"
 }
 
 # 1: logind/polkit, no password.
 if try "systemctl $ACTION" systemctl "$ACTION"; then
   echo "reboot requested through logind"
 else
-  # 2: an armed sudoers grant, no password.
-  if ! run_as_root "sudo -n systemctl $ACTION" systemctl "$ACTION"; then
-    # 3: the password, graceful.
-    if have_password; then
-      if ! run_as_root "sudo -S systemctl $ACTION" systemctl "$ACTION"; then
-        if [ "$ABRUPT" = 1 ]; then
-          run_as_root "sudo -S reboot -f" reboot -f
-        else
-          echo "graceful rungs failed; re-run with --abrupt for kernel reboot(2)" >&2
-          unset PASS
-          exit 1
+  # 2: the framework's own whitelisted helper, which every box with an armed run grants
+  # passwordless.  Its verbs do the graceful shutdown and the raw reboot(2) respectively.
+  if ! reboot_via_helper; then
+    # 3: an armed sudoers rule for systemctl, no password.
+    if ! run_as_root "sudo systemctl $ACTION" systemctl "$ACTION"; then
+      # 4: the password, graceful.
+      if have_password; then
+        if ! run_as_root "sudo systemctl $ACTION" systemctl "$ACTION"; then
+          # 5: kernel reboot(2) through the helper, then the raw tool - only when asked for.
+          if [ "$ABRUPT" = 1 ]; then
+            if ! run_as_root "sudo -n $PRIV_HELPER reboot" "$PRIV_HELPER" reboot; then
+              run_as_root "sudo reboot -f" reboot -f
+            fi
+          else
+            echo "graceful rungs failed; re-run with --abrupt for kernel reboot(2)" >&2
+            unset PASS
+            exit 1
+          fi
         fi
+      else
+        echo "no password supplied (--pass-stdin or REBOOT_PASS_B64) and no sudoers grant" >&2
+        exit 1
       fi
-    else
-      echo "no password supplied (--pass-stdin or REBOOT_PASS_B64) and no sudoers grant" >&2
-      exit 1
     fi
   fi
 fi

@@ -45,6 +45,44 @@ profiles (CLI and GUI, including the six GUI menu-row transitions), brightness, 
 12 CLI transitions, idle protection, and the harness's own self-tests. 13 items are
 capability skips, chiefly the 12 GUI graphics-mode transitions COSMIC has no panel for.
 
+## Pop!_OS 26.04 - full destructive run, and one transition finding
+
+Run `20261221T182038Z-004ef6` on `10.17.91.235`, same arming as the 24.04 box:
+
+```
+Run status: failed
+Pytest summary:  passed 67   failed 4   skipped 13   not_run 0   total 84
+items: 42   manifest rows: 42   statuses: {'passed': 37, 'failed': 5}
+evidence files named: 196   missing: 0   flagged: 4
+artifact span: 2026-12-21T18:21:09Z .. 2026-12-21T19:03:59Z (0.71 h)   boots: 13
+```
+
+So the reboot machinery holds on 26.04 too: 13 boots, `not_run: 0`, and the resume unit
+brought the run back on every one of them.
+
+The five failed items are two things, and the second is new to 26.04:
+
+```
+cli.graphics_power                            the wedge described above
+cli.graphics_transition.pre_power             the pre-check item of the same path
+cli.graphics_transition.hybrid_to_integrated    declared hybrid->integrated   before=hybrid  after=compute
+cli.graphics_transition.nvidia_to_integrated    declared nvidia->integrated   before=nvidia   after=compute
+cli.graphics_transition.compute_to_integrated   declared compute->integrated  before=compute  after=compute
+```
+
+`system76-power graphics integrated` does not produce `integrated` on this machine: every
+request for integrated mode left the box in **compute** mode, which `audit_bundle.py` named
+for itself ("claims a hybrid->integrated transition but measured 'compute'").  On 24.04 all
+twelve CLI transitions passed, so this is a 26.04 difference rather than a harness difference,
+and it is the reason `pre_power` - the item that parks the box in a known mode before the
+wedge test - also failed.  The three failures are the same shape as each other, and the
+bundle carries the before/after mode for each.
+
+The four audit flags are all on the same theme (three `integrated_to_*` items that started in
+`compute` because the previous transition had not landed where it claimed, plus one change
+item with no command recorded), which is what the flags are for: the run's own verdicts say
+"failed", and the flags say *why the sequence around them is untrustworthy*.
+
 ## Watching a multi-boot run (an operational lesson, recorded because I got it wrong)
 
 A resumed boot runs pytest from the resume unit, so **the log the launch wrote goes

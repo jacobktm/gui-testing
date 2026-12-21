@@ -129,6 +129,19 @@ fi
 # ==============================================================================
 if [ ! -x /usr/local/bin/dotool ] || [ "$UPDATE_MODE" == true ]; then
     echo "Building dotool $DOTOOL_TAG from source..."
+    # dotool is a Go program, and a fresh Pop!_OS box ships no Go toolchain.
+    # Measured on Pop!_OS 26.04: the clone and ./build.sh ran, then died at
+    # "./build.sh: 14: go: not found" / "dotool build failed.", so first-time setup
+    # stopped there and left no dotool at all - every later GUI step then fails with a
+    # symptom that points somewhere else entirely.  Install the toolchain here rather
+    # than adding Go to REQUIRED_PKGS, so a box that already has dotool never pays for it.
+    if ! command -v go >/dev/null 2>&1; then
+        echo "No Go toolchain; installing golang-go so dotool can be built..."
+        sudo apt-get install -y golang-go || {
+            echo "Could not install golang-go. Install a Go toolchain and re-run setup.sh." >&2
+            exit 1
+        }
+    fi
     DOTOOL_BUILD_DIR=$(mktemp -d)
     git clone --depth 1 --branch "$DOTOOL_TAG" \
         https://git.sr.ht/~geb/dotool "$DOTOOL_BUILD_DIR/dotool"

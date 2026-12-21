@@ -73,12 +73,75 @@ product defect.
 
 ## Pop!_OS 26.04
 
-26.04 ships the same COSMIC shell as 24.04 (operator report), so it needs no
-dedicated flavor: `pop-26.04` resolves to `PopOSBaseFlavor` (`matches = ["pop-"]`),
-which is deliberately kept aligned with the most recent release. The capability
-that decides coverage here - no GUI graphics mode - is the same, so a 26.04 run
-should skip exactly the same 12 items. Add a `popos/pop26.py` only when that
-release actually differs in the desktop.
+26.04 ships the same COSMIC shell as 24.04, and that is now measured rather than
+reported: the session's own environment says `XDG_CURRENT_DESKTOP=COSMIC` and
+`XDG_SESSION_TYPE=wayland`, `cosmic-session` owns the display, and the kernel is
+7.2.15 with Python 3.14.4 as the system interpreter. So it needs no dedicated
+flavor: `pop-26.04` resolves to `PopOSBaseFlavor` (`matches = ["pop-"]`), which is
+deliberately kept aligned with the most recent release - and the preflight on that
+machine prints `platform: os_id=pop-26.04 flavor=popos`, which is that resolution
+being exercised rather than asserted. The capability that decides coverage here
+(no GUI graphics mode) is the same, so a 26.04 run should skip exactly the same 12
+items. Add a `popos/pop26.py` only when that release actually differs in the
+desktop.
+
+The first preflight on a 26.04 System76 machine (2026-12-21) measured:
+
+```
+frames: 2560x1600 px = 1707x1067 click space at 1.5x scale
+platform: os_id=pop-26.04 flavor=popos coord_source=(1707, 1067) open_clicks=[(0.955, 0.014)]
+clicked (0.955, 0.014); changed fraction in (1727, 22, 2560, 694): 0.2329
+OK: the desktop responds to the harness
+```
+
+so the fractional-scale coordinate chain (frame pixels vs click space) and the
+dotool click path both work on COSMIC/26.04, as they did on 24.04. The machine is
+hybrid (`system76-power graphics` → `hybrid`), so the 12 CLI transitions apply to
+it and the 12 GUI ones are the expected skips.
+
+Two 26.04-specific traps were found on the way there, and both are silent:
+
+**`cosmic-screenshot` needs the session bus, not just `$WAYLAND_DISPLAY`.** It
+sends the capture through the screenshot portal, i.e. over D-Bus. Driven from ssh
+with `WAYLAND_DISPLAY` exported but no `DBUS_SESSION_BUS_ADDRESS`, it does not fail
+and does not explain itself: it waits until the capture timeout, which reads as
+"the desktop is unresponsive". The socket is at `$XDG_RUNTIME_DIR/bus`, so
+`harness.display.wayland` now derives that variable when it is missing and the
+socket exists, and the preflight went from `FAIL: cannot capture a frame:
+screenshot command timed out after 10.0s` to OK with no other change. The tool's
+own flags are the ones the harness already passes (`--interactive=false
+--notify=false`; note the `=`, because clap treats `--interactive false` as an
+unexpected argument), and the frame lands in `~/Pictures` as
+`Screenshot_<date>_<time>.png` - 0.47 s for a 3.6 MB frame.
+
+**`sudo` on 26.04 is `sudo-rs` 0.2.13, and its rules are not the ones from 22.04.**
+Measured on that machine:
+
+| form | result |
+| --- | --- |
+| bare `sudo` over ssh, no tty | `sudo: A terminal is required to authenticate` |
+| `printf pw \| sudo -S id -u` | works |
+| `sudo -A` with `SSH_ASKPASS` set | not used; sudo-rs wants `SUDO_ASKPASS` |
+| `sudo -A` with `SUDO_ASKPASS` set | works |
+| `sudo -S -v` then `sudo -n true` | **does not carry**: `interactive authentication is required` |
+| `sudo -n /usr/local/libexec/gui-testing-privileged kernel-guard status` | works |
+
+The last two rows are the ones that matter to this harness. A credential cannot be
+cached once and reused, so anything that expects `sudo -n` to inherit an earlier
+authentication fails; but a `NOPASSWD` sudoers rule works with no terminal at all.
+That is exactly what `./pytest.sh --setup-only` installs, which is why the
+framework's privileged helper - and not a raw `sudo` - is the right way to arm a
+26.04 box. Arming it is the one step that still needs the credential, and it must
+be supplied per call (`ssh -tt`, or `sudo -S` with the password on stdin).
+
+Two smaller notes from the same first setup. dotool 1.6 is a Go program, and a
+fresh 26.04 box has no Go toolchain, so `setup.sh` died at `./build.sh: 14: go: not
+found` and left no dotool behind; it now installs `golang-go` when it is about to
+build dotool. And the udev rule's effect was already visible on that box:
+`/dev/uinput` carried an ACL entry for the user (`user:system76:rw-`), so dotool
+could write it before `setup.sh` added the user to the `input` group - which is
+worth knowing, because the group change needs a fresh login and its absence is not
+always the reason input works or does not.
 
 ## Turning the discrete GPU off wedges the power daemon
 

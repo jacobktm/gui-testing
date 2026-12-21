@@ -50,8 +50,9 @@ for HOST in "${HOSTS[@]}"; do
   echo "before: $before"
 
   if [ -n "$PASSWORD" ]; then
-    printf '%s\n' "$PASSWORD" | timeout 120 ssh -t -o ConnectTimeout=8 "$USER_NAME@$HOST" \
-      "bash ~/reboot_box.sh --pass-stdin ${ARGS[*]:-}" </dev/null 2>&1 | tail -12
+    # No -t: the password is piped on stdin, and a tty would take that channel instead.
+    printf '%s\n' "$PASSWORD" | timeout 120 ssh -o ConnectTimeout=8 "$USER_NAME@$HOST" \
+      "bash ~/reboot_box.sh --pass-stdin ${ARGS[*]:-}" 2>&1 | tail -12
   else
     timeout 60 ssh -o ConnectTimeout=8 "$USER_NAME@$HOST" \
       "bash ~/reboot_box.sh ${ARGS[*]:-}" 2>&1 | tail -12

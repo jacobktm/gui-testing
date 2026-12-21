@@ -80,7 +80,25 @@ def ensure_wayland_display(*, force: bool = False) -> tuple[str | None, str]:
 
     current = os.environ.get("WAYLAND_DISPLAY", "").strip()
     rd = runtime_dir()
+
+    def ensure_session_bus(runtime: str | None) -> None:
+        """Give subprocesses the session bus, which COSMIC's screenshot needs.
+
+        Measured on Pop!_OS 26.04: `cosmic-screenshot --interactive=false --notify=false`
+        reaches the compositor through the screenshot portal, i.e. over the D-Bus session
+        bus, not only over Wayland.  Driven from ssh there is no DBUS_SESSION_BUS_ADDRESS in
+        the environment, and the command does not fail or explain itself - it waits until the
+        capture timeout, which reads as "the desktop is unresponsive".  The socket sits at
+        $XDG_RUNTIME_DIR/bus, so it can be derived rather than guessed.
+        """
+        if not runtime or os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            return
+        bus = os.path.join(runtime, "bus")
+        if os.path.exists(bus):
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
     if current and rd and os.path.exists(os.path.join(rd, current)):
+        ensure_session_bus(rd)
         _resolved, _resolved_note = current, "inherited from the environment"
         return _resolved, _resolved_note
 
@@ -93,6 +111,7 @@ def ensure_wayland_display(*, force: bool = False) -> tuple[str | None, str]:
     os.environ["WAYLAND_DISPLAY"] = chosen
     if rd and not os.environ.get("XDG_RUNTIME_DIR"):
         os.environ["XDG_RUNTIME_DIR"] = rd
+    ensure_session_bus(rd)
     _resolved_note = (
         f"was {current!r}, found {chosen} in {rd}"
         + (f" (candidates: {', '.join(candidates)})" if len(candidates) > 1 else "")

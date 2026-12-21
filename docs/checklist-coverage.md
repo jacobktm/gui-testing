@@ -104,6 +104,34 @@ A capability skip is a normal outcome, not a soft failure: on Pop!_OS 24.04 the
 12 GUI transitions skip on purpose, and a run that reported them as unresolved
 would look like it had verified nothing.
 
+## Target status: what has actually been run, where
+
+Coverage claims are only as good as the machine they were measured on, so this is the
+running record per release, with the artifact that backs each line.
+
+| target | status | evidence |
+| --- | --- | --- |
+| Pop!_OS 22.04 (GNOME, X11) | **run, complete** | run `20261211T213624Z-7c6a51`: 53/53 items with a verdict, 0 unresolved, bundle audited by `scripts/audit_bundle.py` |
+| Pop!_OS 24.04 (COSMIC) | **partly measured, suite not yet run** | capability facts measured (no AT-SPI for COSMIC surfaces, `PlatformOS.supports_graphics_switching() == False` on switchable hardware, no pointer readback, click surface != frame size); the 53-item suite still has to run against a logged-in session |
+| Pop!_OS 26.04 | **never run** | nothing - no machine has been available |
+
+The commands queued for the first 26.04 box, in order, all from this repository:
+
+```bash
+./pytest.sh --setup-only          # over ssh -tt, so the GUI session is reachable
+sudo /usr/local/libexec/gui-testing-privileged kernel-guard status
+python3 scripts/gui_preflight.py  # session, surface size, click surface, AT-SPI presence
+python3 scripts/measure_menu_rows.py --y0 0.12 --y1 0.21 --step 0.045
+./pytest.sh                       # expect 41 run / 12 [SKIPPED] on a COSMIC desktop
+python3 scripts/audit_bundle.py <run-dir>
+```
+
+The expectation of 41 run / 12 skipped is a *claim to be checked*, not a result: it follows
+from the 24.04 capability measurements, and 26.04 may differ. The first 26.04 run's job is
+to report which of those assumptions carried over - most likely candidates for change are the
+window-management verbs (`wmctrl` is replaced by `cosmic-tool` on COSMIC) and the settings
+app's accessibility tree.
+
 ## Tests that exist to make the others trustworthy
 
 These do not correspond to a checklist item, and are the reason a green run means

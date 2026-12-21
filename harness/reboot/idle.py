@@ -329,6 +329,28 @@ GNOME_READBACK: list[tuple[str, str, str]] = [
 ]
 
 
+def _is_dev_workstation() -> bool:
+    """True when this machine looks like the workstation the harness is written on.
+
+    The standing rule for this project is that framework code is not exercised on the
+    developer's own machine - a run here would change brightness, power profiles, idle
+    settings and, for the reboot items, the machine itself.  The rule needs a test that is
+    measurable rather than remembered, so it uses the same signal scripts/reboot_box.sh
+    uses: a global 192.168.* address, which is the workstation's network and never a lab
+    test box (those are 10.17.*).  Set GUI_TESTING_ALLOW_LOCAL=1 to override.
+    """
+    if os.environ.get("GUI_TESTING_ALLOW_LOCAL") == "1":
+        return False
+    try:
+        result = _run(["ip", "-4", "addr", "show", "scope", "global"])
+    except Exception:  # noqa: BLE001 - a failed probe must not decide this alone
+        return False
+    if result is None or result.returncode != 0:
+        return False
+    return any(line.lstrip().startswith("inet 192.168.")
+               for line in (result.stdout or "").splitlines())
+
+
 def disable_idle() -> dict:
     """Disable idle blanking, screen locking and idle suspend.
 
@@ -348,6 +370,19 @@ def disable_idle() -> dict:
     actual values rather than just a count.
     """
     report: dict = {"backend": None, "applied": [], "values": {}, "readback_ok": None, "errors": []}
+
+    if _is_dev_workstation():
+        # Measured consequence of not having this: a narrow unit test run on the development
+        # workstation still reached this fixture, reported "applied 3 COSMIC idle setting(s)"
+        # against the developer's own desktop, and restored them on teardown.  A run should
+        # only change a machine that was built to be changed.
+        report["refused"] = "development workstation (a global 192.168.* address)"
+        report["errors"].append(
+            "idle settings were NOT changed: this machine looks like the workstation the "
+            "harness is written on, not a lab test box. Run on a test box, or set "
+            "GUI_TESTING_ALLOW_LOCAL=1 if this really is the machine to test on.")
+        _log(report["errors"][-1])
+        return report
 
     desktop = _desktop_kind()
     report["backend"] = desktop

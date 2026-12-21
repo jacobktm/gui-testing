@@ -226,6 +226,55 @@ def power_daemon_state(timeout: float = 10.0) -> dict:
         return {"ActiveState": "unknown", "error": f"{type(exc).__name__}: {exc}"}
 
 
+#: Units worth naming when something is stuck: the daemon, the harness's own display-manager
+#: restore, and the greeter that a graphics transition stops.
+JOB_QUEUE_UNITS = (
+    "com.system76.PowerDaemon.service",
+    "gui-testing-dm-restore.service",
+    "cosmic-greeter.service",
+    "gdm.service",
+    "gpu-manager.service",
+)
+
+
+def systemd_job_queue(units=JOB_QUEUE_UNITS, timeout: float = 10.0) -> list:
+    """What systemd admits it is still working on, for the units a run cares about.
+
+    A restart that times out does not leave "the service is not running"; it leaves a
+    **pending job**, and no unit property shows that.  Measured on Pop!_OS 26.04 after a
+    ``systemctl restart`` of the power daemon timed out:
+
+    ```
+    13553 com.system76.PowerDaemon.service   start   running
+    14498 gui-testing-dm-restore.service     start   running
+    14652 cosmic-greeter.service             start   waiting
+    14808 gpu-manager.service                start   running
+    ```
+
+    which is the difference between a slow test and a run that has quietly lost the desktop:
+    the harness's own restore unit and the greeter were queued behind the daemon, the
+    greeter had already been stopped, and every ``system76-power`` poll kept returning in
+    seconds against a unit with a job outstanding.  One line in the bundle would have named
+    it.  Unprivileged (``systemctl list-jobs`` needs no root) and never raises.
+    """
+    try:
+        result = subprocess.run(
+            ["systemctl", "list-jobs", "--no-legend", "--no-pager"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        rows = []
+        for line in (result.stdout or "").splitlines():
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            job_id, unit, job_type, state = fields[0], fields[1], fields[2], fields[3]
+            if unit in units:
+                rows.append({"job": job_id, "unit": unit, "type": job_type, "state": state})
+        return rows
+    except Exception:  # noqa: BLE001 - diagnostics must not create failures
+        return []
+
+
 class GraphicsSwitchingUnsupported(RuntimeError):
     """The CLI reports graphics switching is unavailable on this system.
 
@@ -549,6 +598,19 @@ class System76Power:
         time.sleep(3)
         outcome["after"] = power_daemon_state()
         outcome["recovered"] = outcome["after"].get("ActiveState") == "active"
+        if not outcome["recovered"]:
+            # A restart that timed out usually leaves a *queued job* rather than a stopped
+            # unit, and the queue is what takes the desktop away: on Pop!_OS 26.04 the
+            # harness's own gui-testing-dm-restore.service and cosmic-greeter were both
+            # behind the wedged daemon.  Naming that in the bundle is what distinguishes "the
+            # daemon is slow" from "this run has lost the surface every later GUI item needs",
+            # and the second answer is a reboot, not another poll.
+            outcome["job_queue"] = systemd_job_queue()
+            if outcome["job_queue"]:
+                outcome["recovery_hint"] = (
+                    "systemd has jobs queued behind com.system76.PowerDaemon; further polls "
+                    "cannot settle. Reboot and let the resume unit continue the run."
+                )
         self._log({"type": "power_daemon_restart", **outcome})
         return outcome
 

@@ -71,6 +71,60 @@ harness is wrong. If it runs them, the harness is worse than wrong: it would be
 clicking positions on a desktop that has no such menu and calling the result a
 product defect.
 
+## A wedged power daemon blocks systemd's job queue, not just its own socket
+
+Measured on the first 26.04 run (2026-12-21), in `cli.graphics_power`, whose bundle is
+the evidence: `action/001-command_timeout.json`, `002-graphics_power_set_timeout.json`,
+`003-power_daemon_restart.json`, `diagnose/001-power_off.json`, verdict `[FAILED]`.
+The behaviour is the same wedge already recorded for 24.04 - `graphics power off` does
+not return - but 26.04 shows what the wedge actually costs, in systemd's own words:
+
+```
+10:12:09 system76-power[12708]: [INFO] Enabling graphics power
+10:12:09 system76-power[12708]: unable to create system service for org.freedesktop.UPower.PowerProfiles
+10:12:09                        Caused by: name already taken on the bus
+10:12:09 com.system76.PowerDaemon.service: Main process exited, code=exited, status=1/FAILURE
+10:13:40 com.system76.PowerDaemon.service: State 'stop-sigterm' timed out. Killing.
+10:13:40 com.system76.PowerDaemon.service: Killing process 8935 (system76-power) with signal SIGKILL.
+10:15:10 com.system76.PowerDaemon.service: Processes still around after SIGKILL. Ignoring.
+10:15:59 com.system76.PowerDaemon.service: Killed unit cgroup ... with SIGKILL
+```
+
+Read in order: the wedged old daemon kept its D-Bus name, so the *replacement* the
+harness asked for exited immediately with `name already taken on the bus`; the old one
+then ignored SIGTERM for the full 90 s stop timeout, and was still present after
+SIGKILL - a task stuck in the kernel, which is what "does not return" means here.
+
+The part that took the run down was not the daemon. While that unit was being torn
+down, `systemctl list-jobs` showed
+
+```
+13553 com.system76.PowerDaemon.service   start   running
+14498 gui-testing-dm-restore.service     start   running
+14652 cosmic-greeter.service             start   waiting
+14808 gpu-manager.service                start   running
+```
+
+so the harness's own display-manager restore unit and `cosmic-greeter` were queued
+behind the daemon. `cosmic-greeter` had been stopped at 09:59:22 as part of the
+graphics path and never came back: the session was gone, and for ~15 minutes the
+harness kept issuing bounded `system76-power profile` polls (each returning in
+seconds) against a daemon whose unit had a pending job. Bounded calls, unbounded
+situation.
+
+Two things follow, and neither is a polling-interval tweak:
+
+- a daemon restart that times out leaves a *pending job*, which is a different state
+  from "the daemon is not running"; the harness should read `systemctl list-jobs` when
+  a restart times out and record it, because that single line turns a 15-minute
+  mystery into a named blocker;
+- when the display manager's restore is queued behind the thing being restarted, the
+  run has lost the surface every later GUI item needs. Continuing to poll the daemon
+  cannot fix that; the honest move is to stop, reboot (which is the harness's normal
+  recovery on these boxes), and let the resume unit pick the run up - which is exactly
+  what happened when the box was rebooted by hand: it came back with a session and
+  `No jobs running`.
+
 ## Pop!_OS 26.04
 
 26.04 ships the same COSMIC shell as 24.04, and that is now measured rather than

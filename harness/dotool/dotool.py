@@ -41,6 +41,37 @@ def _ensure_process(dtproc=None):
     return proc, True
 
 
+#: How long a dotool may take to exit after its stdin is closed.  dotool exits at EOF; if it
+#: does not, it is stuck (a task blocked in the driver during a device change), and the only
+#: useful move is to stop waiting on it.
+DOTOOL_EXIT_TIMEOUT = 15.0
+
+
+def _finish(proc, timeout=DOTOOL_EXIT_TIMEOUT):
+    """Close stdin and reap dotool, killing it if it will not exit.
+
+    Every dotool call ends here rather than at a bare ``proc.wait()``, because an unbounded
+    wait inside a test harness is indistinguishable from a hung test.  Measured on a
+    Pop!_OS 26.04 run: a dotool left over from a brightness step sat alive for 15 minutes
+    with its stdin pipe open and its CPU time frozen at 0, while the pytest process sat in
+    ``wait()`` behind it and the bundle recorded nothing.
+
+    Returns the exit status, or None when the process had to be killed.
+    """
+    try:
+        proc.stdin.close()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:  # pragma: no cover - a process that will not die
+            return None
+
+
 def _dotool_send(commands: str, dtproc=None):
     proc, own = _ensure_process(dtproc)
     try:
@@ -50,8 +81,7 @@ def _dotool_send(commands: str, dtproc=None):
         proc.stdin.flush()
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -92,8 +122,7 @@ def type_text(text: str, delay: float = 0.05, dtproc=None):
                 time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -126,8 +155,7 @@ def drag_and_drop(
         mouse_up("left", dtproc=proc)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -139,8 +167,7 @@ def mouseto(dest: tuple[float, float] = (0.0, 0.0), dtproc=None, delay: float = 
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -152,8 +179,7 @@ def click(button: str = "left", dtproc=None, delay: float = 0.05):
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -177,8 +203,7 @@ def mouse_down(button: str = "left", dtproc=None, delay: float = 0.05):
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -190,8 +215,7 @@ def mouse_up(button: str = "left", dtproc=None, delay: float = 0.05):
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -204,8 +228,7 @@ def brightness_up(dtproc=None, delay: float = 0.05):
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc
 
 
@@ -218,6 +241,5 @@ def brightness_down(dtproc=None, delay: float = 0.05):
         time.sleep(delay)
     finally:
         if own:
-            proc.stdin.close()
-            proc.wait()
+            _finish(proc)
     return proc

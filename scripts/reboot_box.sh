@@ -91,12 +91,18 @@ run_as_root() {
 }
 
 reboot_via_helper() {
-  # The helper's verbs are reboot and reboot-graceful, so this rung only applies to a reboot;
-  # a poweroff falls through to the ordinary rungs rather than being fed a bad verb.
+  # The helper's two verbs are not interchangeable: `reboot-graceful` is an orderly shutdown
+  # and `reboot` is the raw reboot(2) syscall.  ACTION is what the caller asked for; the verb
+  # is chosen by how abrupt they asked for it, and a poweroff falls through to the ordinary
+  # rungs rather than being fed a bad verb.
   if [ "$ACTION" != "reboot" ]; then
     return 1
   fi
-  run_as_root "sudo -n $PRIV_HELPER $ACTION" "$PRIV_HELPER" "$ACTION"
+  local verb=reboot-graceful
+  if [ "$ABRUPT" = 1 ]; then
+    verb=reboot
+  fi
+  run_as_root "sudo -n $PRIV_HELPER $verb" "$PRIV_HELPER" "$verb"
 }
 
 # 1: logind/polkit, no password.

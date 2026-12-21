@@ -112,8 +112,13 @@ running record per release, with the artifact that backs each line.
 | target | status | evidence |
 | --- | --- | --- |
 | Pop!_OS 22.04 (GNOME, X11) | **run, complete** | run `20261211T213624Z-7c6a51`: 53/53 items with a verdict, 0 unresolved, bundle audited by `scripts/audit_bundle.py` |
-| Pop!_OS 24.04 (COSMIC) | **partly measured, suite not yet run** | capability facts measured (no AT-SPI for COSMIC surfaces, `PlatformOS.supports_graphics_switching() == False` on switchable hardware, no pointer readback, click surface != frame size); the 53-item suite still has to run against a logged-in session |
-| Pop!_OS 26.04 | **never run** | nothing - no machine has been available |
+| Pop!_OS 24.04 (COSMIC) | **run, complete** | run `20261221T171445Z-ac3976`: 41 items - 39 passed, 2 failed (`cli.graphics_power`, `cli.graphics_transition.pre_power`, one product fault: `graphics power off` wedges the daemon and leaves kernel workers in D state); 78 tests with `not_run: 0` across **15 boots**; audit reports 196 evidence files, 0 missing, 0 flagged. See `docs/run-record-2026-12-21.md` |
+| Pop!_OS 26.04 (COSMIC) | **reached and measured, suite not yet completed** | preflight OK (`os_id=pop-26.04 flavor=popos`, 2560x1600 frame vs 1707x1067 click space at 1.5x, click changed 0.2329); a non-destructive pass reached 51 passed / 1 failed / 26 skipped and stopped at the same power-daemon wedge, which also queued `cosmic-greeter` behind the daemon. The box is armed (sudoers grant, autologin, kernel guard) and returns from a reboot with a session by itself |
+
+The 26.04 failure is the same fault as the 24.04 one, so the two runs corroborate
+each other rather than adding a second problem: `docs/cosmic-platform.md` carries the
+journald sequence for both, including the `systemctl list-jobs` output that shows the
+harness's own display-manager restore unit queued behind the wedged daemon.
 
 The commands queued for the first 26.04 box, in order, all from this repository:
 

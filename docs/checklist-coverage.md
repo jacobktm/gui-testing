@@ -158,3 +158,17 @@ each item with its status and the paths of that evidence; `test_report.txt` is t
 human-readable version written at the end. `resume/pytest-output.log` is the
 run's full output across every boot. See
 [Testing Guide](testing.md#view-artifacts).
+
+## New target: the COSMIC Settings regression checklist
+
+<https://github.com/pop-os/cosmic-settings/blob/master/TESTING.md> - 36 checkboxes in 14
+subsections.  The item-by-item map, with the witness for each and the verdicts (28 automatable on
+this box, 3 partial, 3 blocked on a device, 1 needing a detached runner, 1 needing one measurement),
+is in [COSMIC Settings checklist](cosmic-settings-checklist.md).  It has no `tests/` yet: the
+driving primitives are proven outside the framework first, and one checkbox - power mode - is
+already green there, witnessed by `system76-power profile` and `net.hadess.PowerProfiles`.
+
+Two things this target needs that the system76-power work did not: there is **no accessibility tree
+on COSMIC** (no AT-SPI name on the session bus, `at-spi-dbus-bus.service` inactive), so the loop is
+screenshot + OCR/detection + `dotool`; and clicks must be converted **per output**, because
+`mouseto` normalises to the focused display while a screenshot is the whole layout.

@@ -52,6 +52,26 @@ def content_box(window: Sequence[int]) -> list[int]:
     return [x + sidebar, y + HEADER_BAND, width - sidebar, max(60, height - HEADER_BAND)]
 
 
+def crop_box(frame, box: Sequence[int]):
+    """Crop a frame to [x, y, width, height], clamped to the frame.
+
+    Boxes in this harness come from measurements that can be a pixel or two off the frame's edge - a
+    maximized window reported at the full output size, an output at the right of a multi-monitor frame -
+    and numpy turns a slice that runs past the end into an empty array, which then fails somewhere far
+    away as a shape error or an all-black OCR read.  So the clamp happens here, once, and a box that is
+    entirely outside the frame returns None rather than an empty crop.
+    """
+    if frame is None or len(box) != 4:
+        return None
+    x, y, width, height = (int(value) for value in box)
+    frame_height, frame_width = frame.shape[:2]
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(frame_width, x + width), min(frame_height, y + height)
+    if right - left < 1 or bottom - top < 1:
+        return None
+    return frame[top:bottom, left:right]
+
+
 def row_band(box: Sequence[int], indicator: int = 4) -> list[int]:
     """A control's row, widened for the indicator that sits before its label.
 

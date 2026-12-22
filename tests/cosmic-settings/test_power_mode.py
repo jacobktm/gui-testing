@@ -15,6 +15,12 @@ partly covered instead of pretending otherwise.
 Radio-group note, measured in runs/ctl2: clicking *High performance* repaints the *Balanced* ring
 (416 px), because the previously selected option is what visibly changes.  `group=` exists so that
 repaint is attributed to the right control rather than read as a missed click.
+
+Witness scoping, measured on 10.17.91.235 (26.04, 2026-12-22): the first version of this test compared
+the whole `system76-power profile` answer and failed its revert assertion, because a profile change on
+that machine also moved the backlight (`amdgpu_bl1` 100% -> 37%) while `Power Profile: Balanced` came
+back correctly.  The profile claim and the brightness claim are different checklist items, so the
+witness asks for the profile line and the backlight is recorded next to it.
 """
 from __future__ import annotations
 
@@ -25,7 +31,13 @@ from harness.cosmic.state import run_witness
 pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
 
 ITEM = "power.mode_applies_and_shows_in_applet"
-PROFILE = "system76-power profile"
+#: `system76-power profile` prints the profile *and* the backlight levels, and a profile change on
+#: System76 firmware moves the backlight with it - measured on 26.04, where the revert restored
+#: `Power Profile: Balanced` but left `amdgpu_bl1: 24542/65535 = 37%` after a before-state of 100%.
+#: Comparing the whole answer conflates the two checklist items, so the witness asks for the profile
+#: line alone.  The brightness half is covered by system76-power's own brightness items.
+PROFILE = "system76-power profile | sed -n 's/^Power Profile: //p'"
+BRIGHTNESS = "system76-power profile | grep -E 'Backlight' | head -1"
 
 
 def test_power_mode_change_is_witnessed_by_the_daemon(settings):
@@ -34,6 +46,7 @@ def test_power_mode_change_is_witnessed_by_the_daemon(settings):
 
     original = run_witness(PROFILE)["answer"]
     assert original, f"witness {PROFILE!r} returned nothing - is system76-power installed?"
+    backlight = run_witness(BRIGHTNESS)["answer"]
 
     result = settings.act("High performance", item_id=ITEM, witnesses=[PROFILE],
                           group=["Balanced", "Battery life"], revert="Balanced")
@@ -48,6 +61,10 @@ def test_power_mode_change_is_witnessed_by_the_daemon(settings):
     band = settings.panel_band(item_id=ITEM)
     assert band.get("text") is not None, band
     result.data["panel_band"] = band
+    # And what the profile change did to the backlight, recorded rather than asserted - it is the
+    # brightness items' claim, not this one's, but a run should be able to see the two effects apart.
+    result.data["backlight_before"] = backlight
+    result.data["backlight_after"] = run_witness(BRIGHTNESS)["answer"]
 
     restored = run_witness(PROFILE)["answer"]
     assert restored == original, (

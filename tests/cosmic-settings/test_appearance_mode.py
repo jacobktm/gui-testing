@@ -20,6 +20,8 @@ on it sees, and OCR of light-on-light text is a worse problem than a skipped tes
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from harness.cosmic.state import CONFIG_ROOT, STATE_ROOT, read_config_value
@@ -51,12 +53,39 @@ def _current_mode() -> str:
     return "dark" if stored.lower().startswith("true") else "light"
 
 
+@pytest.fixture
+def mode_state(settings, appearance_page):
+    """The mode the box starts in, established rather than assumed.
+
+    Measured on 10.17.91.235 (26.04, 2026-12-22): `is_dark` is **unset** there, because nothing has
+    ever touched the mode page - the first version of this test skipped both of its checks on that box.
+    An unset key is a before-state a checkbox still applies to, so the fixture *creates* one by clicking
+    a mode, records that it did, and restores the box afterwards by removing the file it created.  A
+    box whose key already exists is left exactly as it was found.
+    """
+    existed = _current_mode() != "default"
+    original = _current_mode()
+    if not existed:
+        established = settings.act("Dark", item_id=f"{ITEM}.establish",
+                                   config_roots=(CONFIG_ROOT, STATE_ROOT))
+        original = _current_mode()
+        if original == "default":
+            pytest.skip(
+                f"cannot establish the mode the checkbox switches from: clicking 'Dark' reported "
+                f"{established.summary} and {MODE_KEY} is still unset")
+    yield original
+    if not existed:
+        # Back to the state this box was found in: no key at all.
+        path = Path(CONFIG_ROOT).expanduser() / MODE_KEY
+        path.unlink(missing_ok=True)
+        if path.exists():
+            print(f"[cosmic] WARNING: {path} still present after cleanup", flush=True)
+
+
 def test_switching_the_mode_changes_the_stored_value_and_repaints_the_shell(settings,
-                                                                          appearance_page):
-    current = _current_mode()
-    if current == "default":
-        pytest.skip(f"{MODE_KEY} is unset on this box, so the before-state has no recorded value; "
-                    "clicking a mode would create a key rather than change one")
+                                                                          appearance_page,
+                                                                          mode_state):
+    current = mode_state
     other = "light" if current == "dark" else "dark"
     label = "Light" if other == "light" else "Dark"
 
@@ -101,16 +130,14 @@ def test_switching_the_mode_changes_the_stored_value_and_repaints_the_shell(sett
                       f"{back.summary}", flush=True)
 
 
-def test_clicking_the_selected_mode_changes_nothing(settings, appearance_page):
+def test_clicking_the_selected_mode_changes_nothing(settings, appearance_page, mode_state):
     """The control's no-op case, which is what makes the assertion above mean anything.
 
     Measured: clicking `Dark` while the box is already dark reported `hover only, config keys 0`.  If
     that ever starts writing keys, a green "mode changed" result could be a double toggle, and this
     test is what would show it.
     """
-    current = _current_mode()
-    if current == "default":
-        pytest.skip(f"{MODE_KEY} is unset on this box; there is no selected mode to re-click")
+    current = mode_state
     label = "Dark" if current == "dark" else "Light"
     result = settings.act(label, item_id=f"{ITEM}.noop", config_roots=(CONFIG_ROOT, STATE_ROOT))
     assert not result.success, (

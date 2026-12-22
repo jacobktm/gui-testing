@@ -26,13 +26,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from harness.cleanup import register_cleanup
-from harness.cosmic.rows import content_box, control_aim, effect_summary, looks_like_hover
+from harness.cosmic.rows import content_box, control_aim, crop_box, effect_summary, looks_like_hover
 from harness.cosmic.state import (
     CONFIG_ROOT,
     PAGE_IDS,
     STATE_ROOT,
     active_page,
     diff_config,
+    run_witness,
     run_witnesses,
     settings_running,
     snapshot_config,
@@ -69,12 +70,6 @@ SIDEBAR_LABELS = {
 #: waits made the launcher drop typed characters and made windows appear after the "opened" frame.
 SETTLE = {"launcher": 1.8, "type": 2.2, "enter": 3.2, "click": 1.6, "control": 2.0, "close": 2.0}
 
-#: labels that might turn on tiling, tried in order by `enable_tiling`.  None of them was readable on
-#: Desktop -> Window management on 24.04 (measured 2026-12-22: that page reads `Super key action /
-#: Floating windows / Window controls / Show active window hint / Focus navigation follows cursor /
-#: ...`), which is why the tiling precondition is reported as unestablishable rather than faked.
-TILING_LABELS = ("Enable tiling", "Window tiling", "Auto tiling", "Tiling")
-
 
 def _crop(frame, box: Sequence[int]):
     """A [x, y, w, h] region of a frame, as OpenCV boxes report them.
@@ -88,12 +83,35 @@ def _crop(frame, box: Sequence[int]):
     return frame[max(0, y):y + height, max(0, x):x + width]
 
 
+#: COSMIC's own window shortcuts, as read from the panel's Tiling applet popover (user's screenshot,
+#: 2026-12-22): `Navigate windows  Super + arrows`, `Move window  Shift + Super + arrows`, `Toggle
+#: floating window  Super + G`, plus Super+Y to tile the workspace.  The suite needs two of them:
+#: Super+Y for the "Enable tiling" precondition, and Super+Up for "maximize a window" - tiling and
+#: maximizing are not switches on any Settings page, which is why an earlier probe that searched the
+#: Window management page for a tiling control found nothing and wrongly concluded the precondition was
+#: unestablishable.
+WINDOW_SHORTCUTS = {"tile_workspace": ("leftmeta", "y"), "maximize": ("leftmeta", "up"),
+                    "unmaximize": ("leftmeta", "down"), "toggle_floating": ("leftmeta", "g")}
+
+#: how far down the top edge to look for the panel.  A panel that is not found where it is expected is
+#: a measurement failure that must be visible, not a test failure: on 10.17.91.235 (26.04, 2026-12-22)
+#: the panel clock item failed because a 40 px crop of the strip read `| < | = |` instead of a clock.
+#: 40 px is the measured panel height on the 24.04 box; a scaled output draws a taller panel, so a
+#: couple of extra heights are tried and the most legible reading wins.
+PANEL_BAND_HEIGHTS = (40, 56, 72)
+
+
 class CosmicSettingsWorkflow(Workflow):
     """Drives one COSMIC Settings window and records what each step did."""
 
     def __init__(self, artifacts=None):
         super().__init__(artifacts)
         self.window: list[int] | None = None
+        #: where the window currently is, remembered so a step that navigated away by accident can put
+        #: the page back - `edit_row` needs this, because typing into the wrong field on this page turns
+        #: the content area into search results.
+        self.page: str | None = None
+        self.subpage: str | None = None
         self.outputs: list[Output] = []
         self.baseline = None
         self.frame: tuple[int, int] | None = None
@@ -300,6 +318,9 @@ class CosmicSettingsWorkflow(Workflow):
                   "witness_matches": page_id == expected, "changed_pixels": pixels}
         if self.artifacts is not None:
             self.artifacts.save_detection(item_id, "verify", report, step="navigate")
+        if report["witness_matches"]:
+            self.page = page
+            self.subpage = None
         return WorkflowResult(bool(report["witness_matches"]), item_id,
                               f"active_page={page_id!r} expected {expected!r}, {pixels} px changed",
                               report)
@@ -477,58 +498,467 @@ class CosmicSettingsWorkflow(Workflow):
                               f"{label!r}: {effect['changed_pixels']} px, {len(new_words)} new words",
                               report)
 
-    # ---------------------------------------------------------------- precondition
-    def enable_tiling(self, *, item_id: str) -> WorkflowResult:
-        """Turn on tiling if this release has a switch for it, and say what it found.
+    # ---------------------------------------------------------------- window geometry
+    #: How the front window's box is measured, in two stages, and everything the scan saw goes into the
+    #: report.  EDGE_TOLERANCE is the channel difference treated as an edge, MIN_EDGE_FRACTION how much of
+    #: the probe band that edge has to run for, and EDGE_BAND_ROWS the rows used for the vertical scan -
+    #: a band that starts below the panel and ends above the bottom edge, so neither edge of the frame can
+    #: be mistaken for a side of the window.
+    EDGE_TOLERANCE = 24
+    #: how much of the probe band a straight edge has to run for, so wallpaper texture and text cannot be
+    #: read as the side of a window
+    MIN_EDGE_FRACTION = 0.75
+    #: the rows the vertical edge scan probes: below the panel, above the bottom edge, so neither edge of
+    #: the frame is mistaken for a side of the window
+    EDGE_BAND_ROWS = (120, 900)
+    #: a column or row counts as part of a window's body when at least this much of it differs from the
+    #: desktop captured before the window was opened.  A repaint is not a body: the panel clock changing one
+    #: digit makes a handful of columns differ almost completely, and the bounding box of every changed
+    #: pixel then reported a whole-output window (`[1925, 9, 1910, 1180]` on a 1920x1200 output, for a
+    #: window its own border put at `[2365, 77, 1032, 852]`).
+    DENSE_FRACTION = 0.4
+    #: a window this wide relative to its output is tiled.  Measured: 1911/1920 px on 24.04 and
+    #: 1706/1707 on 26.04 when tiled, 1032 px when floating - the two states are far apart, which is what
+    #: makes one fraction safe
+    TILED_WIDTH_FRACTION = 0.9
+    #: how close to an edge of the frame a window has to reach for `covers_top` / `covers_bottom` to be
+    #: true.  Measured on both COSMIC boxes: with auto-hide set to `Never` a tiled window stops at y=38
+    #: (24.04) or y=39 (26.04) - the panel's exclusive zone - so "reaches the panel" means reaching row 0,
+    #: not merely coming near it, and a handful of pixels of tolerance is for the window's shadow.
+    PANEL_ZONE = 8
 
-        Item 11's checkbox carries the precondition "Enable tiling".  Measured on 10.17.90.120
-        (24.04, 2026-12-22), Desktop -> Window management reads `Super key action / Floating windows /
-        Window controls / Show active window hint / Focus navigation follows cursor / ...` and contains
-        **no tiling switch**, so the precondition cannot be established there by clicking.  Rather than
-        invent a key name, this returns the words it read: the caller turns that into a skip whose
-        reason is a measurement.
+    def window_geometry(self, *, item_id: str | None = None, phase: str = "verify",
+                        band_rows: Sequence[int] | None = None) -> dict[str, Any]:
+        """Where the front window is.  COSMIC gives the harness no window list, so this is measured.
+
+        Two measurements, in order of trustworthiness, because each one failed in a way the other did not.
+        Both were run on 10.17.90.120 (24.04) and 10.17.91.235 (26.04) on 2026-12-22:
+
+        1. **the window's own border.**  A floating window is read accurately this way: `[2365, 77, 1032,
+           852]` on 24.04 and `[2898, 129, 1032, 940]` on 26.04, matching the visible window.  It fails for
+           a tiled or maximized window, which has no visible side inside its own output - that scan
+           reported **no window at all** for one.
+        2. **the region dense against the desktop captured before Settings opened**, measured per output.
+           The first version took the bounding box of *every* changed pixel and returned a whole-output box,
+           because the panel clock repaints: one changed digit at the top and one at the bottom span the
+           screen.  So only columns and rows where most pixels differ count, which is a window's body.
+
+        `covers_top` / `covers_bottom` answer what items 11-16 actually ask: does this window reach the
+        strip the panel or dock is drawn on.  Which measurement answered is recorded as `method`; numbers
+        from different methods should not be compared without reading it.
         """
-        nav = self.go_to_page("desktop", item_id=item_id)
-        if not nav.success:
-            return WorkflowResult(False, item_id, f"Desktop page unreachable: {nav.summary}")
-        sub = self.open_subpage("Window management", item_id=item_id)
-        if not sub.success:
-            return WorkflowResult(False, item_id, f"Window management did not open: {sub.summary}")
-        content = self.content_words(item_id=item_id)
-        text = content.get("text", "")
-        for label in TILING_LABELS:
-            if label.lower() not in text.lower():
+        frame, _ = self._shoot(item_id, phase, "geometry-scan")
+        if frame is None:
+            return {"window": None, "area": 0, "note": "no frame"}
+
+        scanned = self._border_geometry(frame, item_id=item_id, phase=phase, band_rows=band_rows)
+        if scanned.get("window"):
+            return scanned
+        diffed = self._dense_diff_geometry(frame, item_id=item_id, phase=phase)
+        if diffed.get("window"):
+            return diffed
+        height, width = frame.shape[:2]
+        return {"window": None, "area": 0, "frame": [width, height], "border_scan": scanned.get("scan"),
+                "diff_scan": diffed.get("outputs"),
+                "note": "neither the window's border nor a region dense against the desktop baseline was "
+                        "found: the desktop has no window, or its content matches the wallpaper"}
+
+    def _border_geometry(self, frame, *, item_id: str | None, phase: str,
+                         band_rows: Sequence[int]) -> dict[str, Any]:
+        """The window as a rectangle of straight edges, scanned inside each output separately."""
+        import cv2
+        import numpy as np
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        height, width = gray.shape[:2]
+        rows = band_rows if band_rows is not None else self.EDGE_BAND_ROWS
+        y0, y1 = max(1, int(rows[0])), min(height - 1, int(rows[1]))
+        if y1 - y0 < 200:
+            return {"window": None, "area": 0,
+                    "note": f"probe band {y0}..{y1} too short in a {width}x{height} frame"}
+        if not self.outputs:
+            self._layout(item_id)
+        origin_x = min((out.position[0] for out in self.outputs if out.enabled), default=0)
+        band = gray[y0:y1, :]
+
+        def strong_columns(x0: int, x1: int) -> list[int]:
+            """Columns in this output with a sharp vertical edge running most of the band's height."""
+            left, right = max(3, x0), min(width - 3, x1)
+            if right - left < 100:
+                return []
+            strip = band[:, left:right]
+            moved = np.abs(strip[:, 3:].astype(np.int16) - strip[:, :-3].astype(np.int16))
+            need = int(self.MIN_EDGE_FRACTION * strip.shape[0])
+            edges = (moved > self.EDGE_TOLERANCE).sum(axis=0) >= need
+            return [int(left + x + 3) for x in np.flatnonzero(edges)]
+
+        def strong_rows(x0: int, x1: int) -> list[int]:
+            """Rows with a sharp horizontal edge at all three columns probed inside the box."""
+            vote = np.zeros(height, dtype=int)
+            for column in (x0 + 8, (x0 + x1) // 2, x1 - 8):
+                line = gray[:, column]
+                moved = np.abs(line[3:].astype(np.int16) - line[:-3].astype(np.int16)) > self.EDGE_TOLERANCE
+                vote[3:] += moved.astype(int)
+            return [int(y) for y in np.flatnonzero(vote >= 2)]
+
+        whole = strong_columns(0, width)
+        scan = {"columns": whole[:6] + whole[-6:], "n_columns": len(whole), "band_rows": [y0, y1],
+                "frame": [width, height], "tolerance": self.EDGE_TOLERANCE}
+        if len(whole) >= 2 and whole[-1] - whole[0] >= 200:
+            left, right = whole[0], whole[-1]
+            edges = strong_rows(left, right)
+            scan["rows"] = edges[:6] + edges[-6:]
+            if len(edges) >= 2 and edges[-1] - edges[0] >= 200:
+                box = [left, edges[0], right - left, edges[-1] - edges[0]]
+                self.window = box
+                report = {"window": box, "area": box[2] * box[3], "method": "border",
+                          "covers_top": box[1] <= self.PANEL_ZONE,
+                          "covers_bottom": box[1] + box[3] >= height - self.PANEL_ZONE, "scan": scan}
+                if self.artifacts is not None and item_id:
+                    self.artifacts.save_detection(item_id, phase, report, step="geometry")
+                return report
+        return {"window": None, "area": 0, "scan": scan, "note": "no bordered window in this frame"}
+
+    def _dense_diff_geometry(self, frame, *, item_id: str | None, phase: str) -> dict[str, Any]:
+        """The window as the region dense against the desktop captured before it was opened."""
+        import numpy as np
+
+        if self.baseline is None:
+            return {"window": None, "area": 0,
+                    "note": "no desktop baseline: open_settings captures it, and it is only valid while "
+                            "this is the only window on the desktop"}
+        if not self.outputs:
+            self._layout(item_id)
+        height, width = frame.shape[:2]
+        origin_x = min((out.position[0] for out in self.outputs if out.enabled), default=0)
+        origin_y = min((out.position[1] for out in self.outputs if out.enabled), default=0)
+        best, examined = None, []
+        for output in self.outputs:
+            if not output.enabled:
                 continue
-            result = self.act(label, item_id=item_id, config_roots=(CONFIG_ROOT, STATE_ROOT))
-            result.data = dict(result.data or {})
-            result.data["precondition_page"] = "desktop/window-management"
-            return result
-        report = {"page": "desktop/window-management", "words": text[:600],
-                  "tried": list(TILING_LABELS),
-                  "note": "no tiling switch readable on this page in this release"}
-        return WorkflowResult(False, item_id,
-                              "no tiling switch on the Window management page in this release", report)
+            x0 = max(0, output.position[0] - origin_x)
+            y0 = max(0, output.position[1] - origin_y)
+            x1, y1 = min(width, x0 + output.logical[0]), min(height, y0 + output.logical[1])
+            if x1 - x0 < 100 or y1 - y0 < 100:
+                continue
+            here, there = frame[y0:y1, x0:x1], self.baseline[y0:y1, x0:x1]
+            if here.shape != there.shape:
+                examined.append({"output": output.name, "note": "baseline does not cover this output"})
+                continue
+            mask = np.abs(here.astype(np.int16) - there.astype(np.int16)).max(axis=2) > self.EDGE_TOLERANCE
+            columns = np.flatnonzero(mask.mean(axis=0) >= self.DENSE_FRACTION)
+            rows = np.flatnonzero(mask.mean(axis=1) >= self.DENSE_FRACTION)
+            examined.append({"output": output.name, "changed_pixels": int(mask.sum()),
+                             "fraction": round(float(mask.mean()), 4),
+                             "dense_columns": int(columns.size), "dense_rows": int(rows.size)})
+            if (columns.size == 0 or rows.size == 0 or columns[-1] - columns[0] < 200
+                    or rows[-1] - rows[0] < 200):
+                continue
+            box = [x0 + int(columns[0]), y0 + int(rows[0]),
+                   int(columns[-1] - columns[0]) + 1, int(rows[-1] - rows[0]) + 1]
+            if best is None or box[2] * box[3] > best["box"][2] * best["box"][3]:
+                best = {"box": box, "output": output.name}
+        if best is None:
+            return {"window": None, "area": 0, "outputs": examined,
+                    "note": f"no output has a region dense enough ({self.DENSE_FRACTION} of its columns and "
+                            "rows changed against the desktop baseline) to be a window"}
+        box = best["box"]
+        self.window = box
+        report = {"window": box, "area": box[2] * box[3], "method": "baseline-diff",
+                  "on_output": best["output"], "frame": [width, height],
+                  "covers_top": box[1] <= self.PANEL_ZONE,
+                  "covers_bottom": box[1] + box[3] >= height - self.PANEL_ZONE, "outputs": examined}
+        if self.artifacts is not None and item_id:
+            self.artifacts.save_detection(item_id, phase, report, step="geometry")
+        return report
+
+    def chord(self, name: str, *, item_id: str, settle: float = 1.6,
+              config_roots: Sequence[Path] = (CONFIG_ROOT, STATE_ROOT)) -> dict[str, Any]:
+        """Send one known COSMIC window shortcut and record what it did to the window and the config.
+
+        The shortcut goes to the compositor, not to a widget, so it needs no geometry to send - which
+        is the point: tiling and maximizing are the checklist's preconditions, and they are not
+        reachable by clicking a labelled control anywhere in Settings.
+        """
+        if name not in WINDOW_SHORTCUTS:
+            return {"ok": False, "chord": name, "note": f"unknown chord {name!r}",
+                    "known": sorted(WINDOW_SHORTCUTS)}
+        modifier, key_name = WINDOW_SHORTCUTS[name]
+        before_config = {root: snapshot_config(root) for root in config_roots}
+        before = self.window_geometry(item_id=item_id, phase="setup")
+        send_keys(f"keydown {modifier}\nkey {key_name}\nkeyup {modifier}")
+        time.sleep(settle)
+        after = self.window_geometry(item_id=item_id, phase="verify")
+        diffs = {str(root): diff_config(before_config[root], snapshot_config(root))
+                 for root in config_roots}
+        grew = after.get("area", 0) > before.get("area", 0)
+        shrank = after.get("area", 0) < before.get("area", 0)
+        report = {"chord": name, "keys": [modifier, key_name], "ok": True,
+                  "geometry_before": before, "geometry_after": after,
+                  "geometry_grew": grew, "geometry_shrank": shrank,
+                  "covers_top_after": after.get("covers_top"),
+                  "covers_bottom_after": after.get("covers_bottom"),
+                  "config_diff": diffs,
+                  "keys_touched": [key for diff in diffs.values()
+                                   for key in diff["appeared"] + diff["changed"] + diff["gone"]]}
+        if self.artifacts is not None:
+            self.artifacts.save_detection(item_id, "verify", report, step="chord")
+        return report
+
+    def set_tiling(self, want: bool, *, item_id: str, tries: int = 3) -> WorkflowResult:
+        """Put the session's tiling into a known state, and report the state that was measured.
+
+        Tiling has no config key and no Settings switch: **Super+Y** toggles it, and the toggle is
+        session-wide, so a test that inherits a tiled session from the test before it can press the shortcut
+        and see nothing move.  Measured on 10.17.90.120 (24.04), that is exactly what happened in a chained
+        run: `Super+Y: window [1925, 6, 1911, 1190] -> [1925, 6, 1911, 1190]`, which reads as "the shortcut
+        does nothing" and actually means "it was already on".
+
+        So the state is read rather than assumed.  A window counts as **tiled** when its box covers at least
+        `TILED_WIDTH_FRACTION` of its output's width: measured, the tiled window was 1911 of 1920 px wide on
+        24.04 and 1706 of 1707 on 26.04, while a floating window of the same app was 1032 px - nothing sits
+        near the line, which is what makes a single fraction safe here.
+        """
+        if not self.outputs:
+            self._layout(item_id)
+        history = []
+        for attempt in range(tries):
+            geometry = self.window_geometry(item_id=item_id, phase="verify")
+            tiled, evidence = self._looks_tiled(geometry)
+            history.append({"attempt": attempt, "tiled": tiled, "window": geometry.get("window"),
+                            "method": geometry.get("method"), **evidence})
+            if tiled is None:
+                return WorkflowResult(False, item_id,
+                                      f"cannot tell whether the window is tiled: {geometry.get('note')}",
+                                      {"history": history, "tiled": None})
+            if tiled == want:
+                return WorkflowResult(True, item_id,
+                                      f"tiling is {'on' if want else 'off'} (window "
+                                      f"{geometry.get('window')}, {evidence['width_fraction']} of the "
+                                      f"output's width) after {attempt} presses",
+                                      {"history": history, "tiled": tiled, "wanted": want})
+            press = self.toggle_tiling(item_id=f"{item_id}.press-{attempt}")
+            history[-1]["press"] = press.summary
+        geometry = self.window_geometry(item_id=item_id, phase="verify")
+        tiled, evidence = self._looks_tiled(geometry)
+        history.append({"final": True, "tiled": tiled, "window": geometry.get("window"), **evidence})
+        return WorkflowResult(tiled == want, item_id,
+                              f"tiling could not be set to {'on' if want else 'off'}; the window ended as "
+                              f"{geometry.get('window')}, {evidence.get('width_fraction')} of the output's "
+                              f"width", {"history": history, "tiled": tiled, "wanted": want})
+
+    def _looks_tiled(self, geometry: dict[str, Any]) -> tuple[bool | None, dict[str, Any]]:
+        """Is this window's box the whole width of its output?  See `set_tiling`."""
+        window = geometry.get("window")
+        if not window:
+            return None, {"width_fraction": None}
+        output = next((item for item in self.outputs
+                       if item.name == geometry.get("on_output") and item.enabled), None)
+        if output is None:
+            return None, {"width_fraction": None, "note": "the window's output is unknown"}
+        fraction = window[2] / float(output.logical[0])
+        return fraction >= self.TILED_WIDTH_FRACTION, {"width_fraction": round(fraction, 3),
+                                                       "output": output.name,
+                                                       "output_width": output.logical[0]}
+
+    def maximize_window(self, *, item_id: str) -> WorkflowResult:
+        """Super+Up: the maximize a window the checklist asks for in items 12 and 14.
+
+        It matters for auto-hide because the panel only has something to hide behind once a window
+        reaches it - measured on 24.04, toggling the switch on an empty desktop wrote
+        `autohide = OnOverlap` and changed the panel strip by 0 px.
+        """
+        report = self.chord("maximize", item_id=item_id)
+        grew = report["geometry_grew"]
+        return WorkflowResult(grew, item_id,
+                              f"Super+Up: window {report['geometry_before'].get('window')} -> "
+                              f"{report['geometry_after'].get('window')}, area "
+                              f"{report['geometry_before'].get('area')} -> "
+                              f"{report['geometry_after'].get('area')}", report)
+
+    def unmaximize_window(self, *, item_id: str) -> WorkflowResult:
+        """Super+Down, used by cleanup and by items 12/14's 'disable tiling' half."""
+        report = self.chord("unmaximize", item_id=item_id)
+        return WorkflowResult(report["geometry_shrank"], item_id,
+                              f"Super+Down: window {report['geometry_before'].get('window')} -> "
+                              f"{report['geometry_after'].get('window')}", report)
+
+    def window_state(self, *, item_id: str) -> dict[str, Any]:
+        """One readable picture of the desktop: the window's box and what the panel strip says.
+
+        Items 11-16 are all about the same relation - does a window cover the panel or the dock, and is
+        that strip drawn or not - so both halves are taken together, from the same frame.
+        """
+        geometry = self.window_geometry(item_id=item_id, phase="verify")
+        band = self.panel_band(item_id=item_id)
+        return {"geometry": geometry, "panel": band}
+
+    def toggle_tiling(self, *, item_id: str) -> WorkflowResult:
+        """Super+Y: COSMIC's tiling shortcut, which is what the checklist's "Enable tiling" means.
+
+        This is a *toggle* and, measured 2026-12-22, no config key under `~/.config/cosmic` or
+        `~/.local/state/cosmic` records which way it is set (the only CosmicComp keys are
+        `autotile_behavior` and `xkb_config`), so the workspace's tiled state can only be read from the
+        window's own box.  One press plus the geometry before and after is the evidence.
+        """
+        report = self.chord("tile_workspace", item_id=item_id)
+        moved = report["geometry_grew"] or report["geometry_shrank"] or bool(report["keys_touched"])
+        return WorkflowResult(moved, item_id,
+                              f"Super+Y: window {report['geometry_before'].get('window')} -> "
+                              f"{report['geometry_after'].get('window')}, config keys "
+                              f"{report['keys_touched']}", report)
+
+    def enable_tiling(self, *, item_id: str) -> WorkflowResult:
+        """The checklist's "Enable tiling"; see `set_tiling` for how the state is read."""
+        return self.set_tiling(True, item_id=item_id)
 
     def disable_tiling(self, *, item_id: str) -> WorkflowResult:
-        """Best-effort inverse of `enable_tiling`; never asserts, because it runs in cleanup."""
-        content = self.content_words(item_id=item_id)
-        text = content.get("text", "")
-        for label in TILING_LABELS:
-            if label.lower() in text.lower():
-                return self.act(label, item_id=f"{item_id}.disable-tiling",
-                                config_roots=(CONFIG_ROOT, STATE_ROOT))
-        return WorkflowResult(False, item_id, "nothing to disable: no tiling switch was readable")
+        """The checklist's "Disable tiling" - the same toggle, asked for the other way."""
+        return self.set_tiling(False, item_id=item_id)
+
+    # -------------------------------------------------------------------- text entry
+    def edit_row(self, label: str, value: str, *, item_id: str, submit: str = "tab",
+                 page_guard: str | None = None, offsets: Sequence[int] = (24, 40, 56, 88, 120),
+                 witnesses: Sequence[str] = ()) -> WorkflowResult:
+        """Edit the text field a row carries, through the row's own edit affordance.
+
+        The correction that forced this method, from the user on 2026-12-22 and confirmed by what the runs
+        had measured: clicking a row's **label** does not put the caret in its text box.  System -> About
+        -> `Device name pop-os` looks like an editable row, and typing after clicking it sends the keys to
+        the **search field** at the top of the sidebar instead.  Measured evidence for that, which earlier
+        runs recorded without understanding it: after typing, the content region's words read
+        `Toggle magnifier on/off in applet on the panel` and `ec ae |` - that is a search-results page, and
+        `hostnamectl --static` never moved.
+
+        So the affordance is found by *effect*, and focus is confirmed before anything is committed:
+
+        1. find the row's words, and take candidate points along it - the value's own centre, and points
+           inward from the content area's right edge, since an edit icon is an icon and OCR cannot name it;
+        2. click a candidate, type the value, and read the row's own band back.  A row that now reads the
+           value has a caret in an entry; a row that does not was not an entry, and Escape is sent before
+           the next candidate;
+        3. `page_guard` is a phrase that has to stay on screen.  If it disappears, the keystrokes navigated
+           somewhere (the search field is the usual place), and that is recorded as the candidate's
+           failure rather than allowed to contaminate the next one;
+        4. only then is the value committed - Tab blurs the entry; Enter is **not** used on this page
+           because measured, Enter on the About page activates a control and navigates away.
+
+        The row band is the witness throughout, so "the locator could not reach the entry" is a separate,
+        reported outcome from "the product did not apply the value".
+        """
+        found = self._find_row(label, item_id=item_id)
+        if not found:
+            return WorkflowResult(False, item_id,
+                                  f"the row {label!r} was not readable, so it cannot be edited",
+                                  {"label": label, "found": False})
+        frame, box, row = found
+        label_word = min(row, key=lambda word: word.box[0])
+        value_word = max(row, key=lambda word: word.box[0] + word.box[2])
+        y = label_word.box[1] + label_word.box[3] // 2
+        right_edge = box[0] + box[2]
+        band = [label_word.box[0], label_word.box[1] - 12, right_edge - label_word.box[0], 36]
+        candidates = [("value centre", value_word.center[0])]
+        candidates += [(f"right edge - {offset}", right_edge - offset) for offset in offsets]
+        candidates += [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset)
+                       for offset in (16, 32)]
+
+        before_witness = {command: run_witness(command)["answer"] for command in witnesses}
+        attempts: list[dict[str, Any]] = []
+        focused_at = None
+        row_text = ""
+        for note, x in candidates:
+            x = int(x)
+            self._click_frame(x, y, note=f"edit affordance candidate: {note}", item_id=item_id)
+            time.sleep(1.0)
+            type_text(value, delay=0.09)
+            time.sleep(1.0)
+            probe_frame, _ = self._shoot(item_id, "verify", "typed-in-row")
+            crop = crop_box(probe_frame, band)
+            row_text = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
+            guarded = True
+            if page_guard:
+                guard_words = words_in_region(probe_frame, content_box(self.window))
+                guarded = bool(find_phrase(guard_words, page_guard, region=content_box(self.window)))
+            took_value = value.split()[0].lower() in row_text.lower()
+            attempts.append({"candidate": note, "x": x, "row_reads": row_text,
+                             "took_value": took_value, "page_still_expected": guarded})
+            if took_value and guarded:
+                focused_at = (x, y)
+                break
+            key("escape")
+            time.sleep(0.8)
+            if not guarded:
+                # the keystrokes navigated somewhere else - on this page that means the search field -
+                # so put the page back before aiming again
+                if self.page:
+                    self.go_to_page(self.page, item_id=item_id)
+                if self.subpage:
+                    self.open_subpage(self.subpage, item_id=item_id)
+            found = self._find_row(label, item_id=item_id)
+            if not found:
+                break
+            frame, box, row = found
+
+        if focused_at is None:
+            return WorkflowResult(False, item_id,
+                                  f"no point along the {label!r} row put the caret in an entry: typing "
+                                  f"never appeared in the row's own text",
+                                  {"label": label, "attempts": attempts, "focused": None,
+                                   "y": y, "band": band,
+                                   "note": "this is a locator gap, not a product verdict: the keystrokes "
+                                           "went elsewhere (on COSMIC Settings, usually the search field)"})
+
+        if submit == "tab":
+            key("tab")
+        elif submit == "enter":
+            key("return")
+        elif submit == "blur":
+            self._click_frame(box[0] + 8, max(0, band[1] - 40), note="click away to blur the entry",
+                              item_id=item_id)
+        time.sleep(2.2)
+        after_witness = {command: run_witness(command)["answer"] for command in witnesses}
+        final_frame, _ = self._shoot(item_id, "verify", "after-commit")
+        crop = crop_box(final_frame, band)
+        final_row = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
+        report = {"label": label, "value": value, "attempts": attempts, "focused": focused_at,
+                  "y": y, "band": band, "row_after_typing": row_text, "row_after_commit": final_row,
+                  "witness_changes": [{"command": command, "before": before_witness[command],
+                                       "after": after_witness[command]}
+                                      for command in witnesses
+                                      if after_witness[command] != before_witness[command]]}
+        if self.artifacts is not None:
+            self.artifacts.save_detection(item_id, "verify", report, step="edit-row")
+        return WorkflowResult(True, item_id,
+                              f"edited {label!r} to {value!r} via the point at x={focused_at[0]} "
+                              f"({attempts[-1]['candidate']}); row now reads {final_row!r}, "
+                              f"{len(report['witness_changes'])} witnesses moved", report)
+
+    def _find_row(self, label: str, *, item_id: str):
+        """The row that reads `label`: its words, in the content area of the current page."""
+        if not self.window:
+            return None
+        frame, _ = self._shoot(item_id, "verify", "row-words")
+        box = content_box(self.window)
+        words = words_in_region(frame, box)
+        hits = find_phrase(words, label, region=box) or find_phrase(words, label.split()[-1],
+                                                                   region=box)
+        if not hits:
+            return None
+        first = hits[0]["first"]
+        return frame, box, [first] + hits[0]["line"]
 
     # -------------------------------------------------------------------- drag
 
-    def panel_snapshot(self, *, item_id: str | None = None, height: int = 40,
+    def strip_snapshot(self, *, edge: str = "top", item_id: str | None = None, height: int = 40,
                        output: str | None = None) -> tuple[object | None, list[int] | None]:
-        """The panel strip of one output as a frame, plus its box - for pixel comparisons.
+        """One edge strip of one output as a frame, plus its box - for pixel comparisons.
 
-        Used by the panel and dock auto-hide items: "takes effect immediately" means the strip
-        changed without the shell restarting, which is a pixel question about a known box.
+        Used by the panel and dock auto-hide items: "takes effect immediately" means the strip changed
+        without the shell restarting, which is a pixel question about a known box.  The panel is the
+        top edge and the dock the bottom one (measured: Desktop -> Dock reads `Position Bottom on
+        screen`), so both are the same measurement with a different edge.
         """
-        frame, _ = self._shoot(item_id, "verify", "panel-strip")
+        frame, _ = self._shoot(item_id, "verify", f"{edge}-strip")
         if frame is None:
             return None, None
         if not self.outputs:
@@ -543,29 +973,64 @@ class CosmicSettingsWorkflow(Workflow):
         enabled = [out for out in self.outputs if out.enabled]
         origin_x = min(out.position[0] for out in enabled)
         origin_y = min(out.position[1] for out in enabled)
-        box = [target.position[0] - origin_x, target.position[1] - origin_y,
-               target.logical[0], height]
-        return frame[max(0, box[1]):box[1] + height, max(0, box[0]):box[0] + box[2]], box
+        x = target.position[0] - origin_x
+        y = (target.position[1] - origin_y) if edge == "top" else \
+            (target.position[1] - origin_y + target.logical[1] - height)
+        box = [x, y, target.logical[0], height]
+        return frame[max(0, y):y + height, max(0, x):x + box[2]], box
 
-    def panel_band(self, *, item_id: str | None = None, height: int = 40,
+    def panel_snapshot(self, *, item_id: str | None = None, height: int = 40,
+                       output: str | None = None) -> tuple[object | None, list[int] | None]:
+        """The top edge strip - the panel.  See `strip_snapshot`."""
+        return self.strip_snapshot(edge="top", item_id=item_id, height=height, output=output)
+
+    def dock_snapshot(self, *, item_id: str | None = None, height: int = 80,
+                      output: str | None = None) -> tuple[object | None, list[int] | None]:
+        """The bottom edge strip - the dock.  See `strip_snapshot`."""
+        return self.strip_snapshot(edge="bottom", item_id=item_id, height=height, output=output)
+
+    def panel_band(self, *, item_id: str | None = None, height: int | None = None,
                    output: str | None = None) -> dict[str, Any]:
-        """Read the top panel strip of one output, as text.
+        """Read the top panel strip as text, on every enabled output and at a few heights.
 
-        The panel is the out-of-band witness for the time-format and power-applet items: COSMIC draws
-        a panel on every output, and the clock in it is what a person checks.  Measured on both COSMIC
-        boxes, the band reads `Workspaces Applications Dec 21, 1:53PM` - 12-hour, the default - which
-        is the before-state for the 24-hour and seconds items.
+        The panel is the out-of-band witness for the time-format and power-applet items: COSMIC draws a
+        panel on every output, and the clock in it is what a person checks.  Measured on both COSMIC
+        boxes the band reads `Workspaces Applications Dec 22, 11:19AM` - 12-hour, the default - which is
+        the before-state for the 24-hour and seconds items.
+
+        The crop cannot be hard-coded, and the measurement that proved it is the 26.04 run: there the
+        band of one output OCR'd to `Applications | | | | | uv i o <4`, which is a panel the harness
+        cannot read rather than a clock the product is not drawing.  Outputs differ by scale (100 % vs
+        150 % vs 200 %) and the panel's height differs with them, so every enabled output is tried at
+        40, 56 and 72 px, all readings are kept, and `text` is the most legible one.  `output` and
+        `height` say where it came from, which is what a later pixel comparison needs.
         """
-        strip, box = self.panel_snapshot(item_id=item_id, height=height, output=output)
-        if strip is None or box is None:
-            return {"text": None, "note": "no frame or no layout: the panel cannot be read"}
-        from harness.gui.ocr import ocr_line
-
-        text = ocr_line(strip, [0, 0, box[2], box[3]])
-        record = {"box": box, "text": text}
+        if not self.outputs:
+            self._layout(item_id)
+        if not self.outputs:
+            return {"text": None, "note": "no layout: the panel cannot be read"}
+        enabled = [out for out in self.outputs if out.enabled]
+        targets = enabled if output is None else [out for out in enabled if out.name == output]
+        if not targets:
+            return {"text": None, "note": f"no enabled output named {output!r}"}
+        heights = (height,) if height else PANEL_BAND_HEIGHTS
+        readings: list[dict[str, Any]] = []
+        for target in targets:
+            for band_height in heights:
+                strip, box = self.strip_snapshot(edge="top", item_id=item_id, height=band_height,
+                                                 output=target.name)
+                if strip is None or box is None or strip.size == 0:
+                    continue
+                text = ocr_line(strip, [0, 0, box[2], box[3]]) or ""
+                readings.append({"output": target.name, "box": box, "height": band_height,
+                                 "scale": target.scale, "text": text, "characters": len(text)})
+        if not readings:
+            return {"text": None, "note": "no strip could be cropped from any enabled output"}
+        best = dict(max(readings, key=lambda reading: reading["characters"]))
+        best["readings"] = readings
         if self.artifacts is not None and item_id:
-            self.artifacts.save_detection(item_id, "verify", record, step="panel-band")
-        return record
+            self.artifacts.save_detection(item_id, "verify", best, step="panel-band")
+        return best
 
     def type_into(self, control: str, text: str, *, item_id: str, submit: str = "enter",
                   clear: bool = True, value: str | None = None) -> WorkflowResult:

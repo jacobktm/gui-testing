@@ -38,37 +38,120 @@ the lab boxes is now `rsync -a -c` (checksum), not plain `rsync -a`.
 | batch 3, on disk as `/tmp/cosmic_batch3.log` | 13 | **8 passed, 3 failed, 2 skipped, not_run 0** | the two hostname failures were my unpacking bug, not the product; the panel-clock failure is a real finding; both skips are measured gaps |
 | hostname re-run after the fix | 3 | 2 passed, 1 failed | the field takes text (row changed 9208 px while typing); the system still answers `pop-os` |
 
+## Scope: what this harness does not test, and why
+
+The harness takes its scope from the checklists it is given - `system76-power/TESTING.md` and
+`cosmic-settings/TESTING.md` - so an observation only becomes a test when a checklist item, or a regression
+probe of one, can carry it.  The panel applet disagreement in finding 5 is the clearest case of a real
+observation that stays out: the applet is `cosmic-applets`, which publishes no checklist.  It is written up
+here with its measurements so nothing is lost, and when that repo gets a framework of its own, the
+`pactl set-sink-mute` plus per-output pixel-delta witness is the starting point - it needs no new machinery.
+
 ## Findings, and what they are worth
 
-1. **The top panel clock does not follow the 24-hour switch.**  `act("24-hour time")` wrote
-   `com.system76.CosmicAppletTime/v1/military_time`, and the Settings preview changed in the same
-   capture (`December 22, 2026 11:47AM` -> `December 22, 2026 11:47`), but the panel band read
-   `Workspaces Applications Dec 22, 12:15PM` at 2 s, 20 s and 45 s after the click.  Checklist item
-   32 claims the panel follows.  `test_the_top_panel_clock_follows_the_toggle` fails with those three
-   readings in its message and keeps the evidence for each.
-2. **The About page's Device name field takes text and does not apply it.**  The row's own band changed
-   9208 px while typing `pop-os-gt`, and `hostnamectl --static` answered `pop-os` after Enter, after a
-   blur click, and 4 s later.  Not yet attributed: an Apply control may exist that OCR has not located,
-   or committing may need an authentication prompt that never appeared.  The bundle keeps the
-   before/typed/after frames and the aim so a person can decide.  The hostname was restored to `pop-os`
-   in every run - `test_a_typed_device_name_reaches_the_system_and_a_new_shell` restores in `finally`
-   and prints a warning if it did not.
-3. **Desktop -> Window management has no tiling switch in this release.**  Its words, read in full:
-   `Super key action / Floating windows / Window controls / Show active window hint / Focus navigation
-   follows cursor / Focus delay / Cursor ...`.  So item 11's precondition ("Enable tiling") cannot be
-   established by clicking, and `test_the_panel_repaints_immediately_with_a_window_to_hide_behind`
-   skips saying exactly that.  Item 12 (maximize a window) is the cheaper way to the same checkbox and
-   needs a maximize verb the harness does not have yet.
-4. **A switch on an empty desktop can be correct and change nothing visible.**  Auto-hide wrote
-   `com.system76.CosmicPanel.Panel/v1/autohide` (value `OnOverlap`) plus `.../exclusive_zone`, and the
-   panel strip moved 0 px - nothing was covering the panel.  The item is split: the state half is
-   asserted (`test_the_switch_writes_its_setting`, green), the immediacy half is asserted only with the
-   precondition established.
-5. **Two of the checklist's controls are not on the page the checklist implies.**  No seconds switch on
-   Date & time (words: `Time zone / 24-hour time / First day of week / Date & time applet`), and the
-   Date & time, About and Panel controls all live **one level below** the sidebar pages, which are card
-   lists.  The first probe batch asked those pages for `24-hour time`, `Hostname`, `Automatically hide
-   panel` and found none of them.
+Numbers are from `10.17.90.120` (24.04) unless the 26.04 box is named.  Where a claim is waiting on a
+re-run it says so, rather than keeping a conclusion that measurement has since undermined.
+
+1. **The top panel clock does not follow the 24-hour switch - on 24.04.**  `act("24-hour time")` wrote
+   `com.system76.CosmicAppletTime/v1/military_time`, and the Settings preview changed in the same capture
+   (`December 22, 2026 11:47AM` -> `December 22, 2026 11:47`), but the panel band read `Workspaces
+   Applications Dec 22, 12:15PM` at 2 s, 20 s and 45 s after the click.  The same test **passed** on
+   10.17.91.235 (26.04), where the panel clock did change to 24-hour format, so this reads as a 24.04 fault
+   rather than a general one.  Checklist item 32 claims the panel follows, and
+   `test_the_top_panel_clock_follows_the_toggle` keeps the three timed readings in its message.
+2. **The hostname finding was mine, not the product's.**  The earlier writeup - the field takes text and the
+   system never applies it - was wrong.  Clicking the `Device name pop-os` row's **label** opens no entry:
+   the keystrokes go to Settings' **search field**, and the content area becomes search results.  The runs
+   had recorded exactly that without it being read that way - the row band changed by 9208 px while typing
+   and read back `ec ae |` on 24.04 and `Toggle magnifier on/off in applet on the panel e Ye` on 26.04.
+   `edit_row` now reaches the entry through the row's own edit affordance and only accepts an aim whose
+   typing appears **in the row's own text while the page is still About**.  Item 36's verdict waits on that
+   re-run.
+3. **Tiling is a compositor shortcut, not a Settings switch - and the first conclusion about items 11-14 was
+   wrong.**  Desktop -> Window management really has no tiling control (its words: `Super key action /
+   Floating windows / Window controls / Show active window hint / Focus navigation follows cursor / Focus
+   delay / Cursor ...`), but that page is not where tiling lives: **Super+Y** toggles it, and the panel's own
+   Tiling applet confirms the surface (`Tile current workspace`, `New workspace behavior: Tiled | Floating`,
+   `Toggle floating window  Super+G`, `Window management settings...`).  Measured on both COSMIC boxes:
+
+   | box | floating window | after Super+Y | after Super+Y again |
+   | --- | --- | --- | --- |
+   | 10.17.90.120 (24.04) | `[2365, 77, 1032, 864]` | `[1925, 38, 1911, 1090]` | back to floating |
+   | 10.17.91.235 (26.04) | `[2898, 129, 1032, 940]` | `[2565, 39, 1698, 1030]` | back to floating |
+
+   It is a toggle, and it writes **no config key** under `~/.config/cosmic` or `~/.local/state/cosmic`, so
+   the window's box is the only witness - which is why measuring that box reliably matters, in finding 6.
+4. **Auto-hide's value toggles between `OnOverlap` and `Never`, and *when* it is set changes what the window
+   does.**  With `OnOverlap` a tiled window takes the panel's own rows (`[1925, 6, 1912, 1122]`); with `Never`
+   the same shortcut leaves it below the panel (`[1925, 38, 1911, 1090]`).  So toggling the switch while the
+   window is already tiled moves the panel strip by 0 px, and the checkbox's "takes effect immediately" has to
+   be measured in the order the checkbox states it: set the switch, then tile.
+   `probes/autohide_order_matters.py` measures that pair on both boxes, and items 11-14 are written against
+   its numbers.
+5. **The panel's volume applet disagrees between outputs; it belongs to another repo.**  On 10.17.90.120 the
+   applet on HDMI-A-1 draws a muted speaker while the one on eDP-1 draws an unmuted one, with `pactl`
+   reporting `Mute: no` for the default sink, and muting that sink moved **both** strips by 0 px.  Not
+   automated here: the applet is `cosmic-applets`, which publishes no checklist.  Its reproduction, what was
+   measured, what stays open and the witness design for its own framework are in
+   [cosmic-applets: volume applet](cosmic-applets-volume-applet.md).
+
+6. **Measuring the window is its own problem.**  A frame diff against a stale desktop reported a window at
+   `[1676, 35, 1920, 1200]`, taller than the 1200-pixel frame, and a scan for the window's straight border
+   saw a floating window fine (`[2365, 77, 1032, 852]`) but reported **no window** for a tiled one, because a
+   window that fills an output has no border inside it.  `window_geometry` now measures the region that
+   differs from the desktop frame captured just before Settings was opened, one output at a time, and reports
+   `covers_top` / `covers_bottom`: whether the window reaches the strip the panel or dock is drawn on, which
+   is what items 11-14 actually ask.
+7. **Two of the checklist's controls are not on the page the checklist implies.**  There is no seconds switch
+   on Date & time (words: `Time zone / 24-hour time / First day of week / Date & time applet`), and the Date
+   & time, About and Panel controls all live **one level below** the sidebar pages, which are card lists.  The
+   first probe batch asked those pages for `24-hour time`, `Hostname` and `Automatically hide panel` and found
+   none of them.  The `Date & time applet` row is where the seconds and date-on/off switches most likely live,
+   and that page has not been read yet.
+
+## The second batch: tiling as a state, and two bugs that were mine
+
+Run 20261222T214012Z-950d9f and its follow-ups, on both COSMIC boxes.
+
+**Tiling is session state with no config key, and a chained run inherits it.**  The first chained run of the
+panel and dock items reported `Super+Y: window [1925, 6, 1911, 1190] -> [1925, 6, 1911, 1190]` - the shortcut
+"does nothing" - and skipped the dock items on that.  It was not the product: the previous test had left the
+session tiled, so the press turned tiling **off** into a state that measured the same box.  `set_tiling` now
+reads the state instead of pressing and hoping: a window is treated as tiled when its box covers at least
+`TILED_WIDTH_FRACTION` (0.9) of its output's width, measured at 1911/1920 px on 24.04 and 1706/1707 on 26.04
+against 1032 px for a floating window of the same app, so the two states are nowhere near the line.  Cleanup
+restores tiling by state for the same reason.
+
+**A whole-output bounding box is not a window.**  The first geometry witness took the box around every pixel
+that differed from the desktop captured before Settings opened, and returned `[1925, 9, 1910, 1180]` in a
+1920x1200 output - the panel clock had ticked, and one changed digit at the top plus one at the bottom span
+the screen.  `window_geometry` now tries the window's own border first (the accurate measurement:
+`[2365, 77, 1032, 852]` floating on 24.04, `[2898, 129, 1032, 940]` on 26.04) and falls back to the baseline
+diff, counting only columns and rows where at least `DENSE_FRACTION` (0.4) of the pixels changed.  Every
+report says which method answered.  A maximized window is still the hard case: it has no border inside its
+own output, and Super+Up on 24.04 gave `[1925, 6, 1911, 1190] -> None`, so the geometry-gated parts of items
+12 and 14 skip with that number rather than assert on it.
+
+**The immediacy witness is a screenshot about a second and a half after the toggle**, which is what the
+checklist's "immediately" needs.  For the panel the strip's own words are the readable state (`Workspaces
+Applications Dec 22, ...` whenever the panel is drawn); for the dock, which is icons, the claim is a pixel
+difference between the two stored values and back again.  On 24.04 the panel strip moved when the switch went
+`Never` -> `OnOverlap` with a tiled window present, and my first version then compared the wrong pair of
+strips on the return leg (`shown` vs `back`, which is 0 px because the state was deliberately restored) and
+called that a failure.  It compares `hidden` vs `back` now.  Measured on 26.04, the dock strip changed by
+**58372 px** when the switch flipped; the same flip on 24.04 changed it by **0 px**, which is the kind of
+release difference the item exists to catch - and which only means anything with a window in the dock's rows,
+so the precondition gate comes first.
+
+**The About page's edit affordance, and why the earlier hostname "finding" was mine.**  The user's
+description matches the measurements: clicking the `Device name pop-os` row's label puts the caret in
+Settings' search field, so the content area becomes search results.  `edit_row` therefore accepts an aim only
+when the row's **own text** changes to the typed value while a guard phrase (`Hardware model`) stays on
+screen, and everything else is recorded as an attempt.  On 24.04 the run of that verb tried its candidates and
+found none that satisfied the row, so item 36 skipped with the candidate list - a locator gap, not a product
+verdict, and the earlier red is withdrawn.  The probe `probes/about_edit_affordance.py` exists to read the
+row's geometry (word boxes, the row's band, a click's effect) so the affordance can be found by measurement
+rather than guesswork.
 
 ## Box state, checked after the probing
 

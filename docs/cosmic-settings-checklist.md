@@ -104,10 +104,10 @@ items.  The harness side is otherwise ready.
 
 | checkbox | action | witness | verdict |
 | --- | --- | --- | --- |
-| enable tiling; "automatically hide panel" takes effect immediately | panel page -> tiling, then auto-hide | `CosmicComp/v1/autotile_behavior` (measured present), `CosmicPanel.Panel/v1/*`, and a pixel diff in the panel band (derived per output from `cosmic-randr`) | **automatable** |
-| disable tiling; maximize a window; auto-hide still immediate | same, plus a maximize verb | same | **automatable** |
-| enable tiling; "automatically hide dock" immediate | dock page -> the two controls | `CosmicPanel.Dock/v1/*` + pixel diff in the dock band | **automatable** |
-| disable tiling; maximize; dock auto-hide immediate | same | same | **automatable** |
+| enable tiling; "automatically hide panel" takes effect immediately | **Super+Y** (`ToggleTiling`, session state - tiling writes **no** config key, so `CosmicComp/v1/autotile_behavior` is not the witness), then Desktop -> Panel -> `Automatically hide panel` | `com.system76.CosmicPanel.Panel/v1/autohide` (`Never` <-> `OnOverlap`), tiling from the window's box width (1911/1920 on 24.04, 1706/1707 on 26.04 vs 1032 floating), and a pixel diff of the panel strip **on the output the window is on** - measured 22771 px on 24.04, 18149 px on 26.04, `cosmic-panel` pid unchanged | **automated, passed on 24.04 and 26.04** (`test_panel_autohide.py`) |
+| disable tiling; maximize a window; auto-hide still immediate | tiling off, then **Super+M** (`Maximize` - Super+Up is `Focus(Up)`, not maximize), then the switch | same; the maximized box measures `[1920,32,1920,1168]` on 24.04 and `[2560,32,1707,1035]` on 26.04, and the strip diff across the switch is 3324 px / 3507 px | **automated, passed on both** |
+| enable tiling; "automatically hide dock" immediate | **Super+Y**, then Desktop -> Dock -> `Automatically dock hide` | `com.system76.CosmicPanel.Dock/v1/autohide` + a pixel diff of the dock strip (`edge="bottom"`, one output): 63355 px on 24.04, 58376 px on 26.04 | **automated, passed on both** (`test_dock_autohide.py`) |
+| disable tiling; maximize; dock auto-hide immediate | same, with Super+M | same: 10857 px on 24.04, 11034 px on 26.04 | **automated, passed on both** |
 | changing position on screen | dock page -> position control | `CosmicPanel.Dock/v1/*` + the dock's measured position from a frame | **automatable** |
 | all Style settings take effect as expected | dock page -> each style control | one sub-case per control, each with its own pixel witness | **automatable**, and it is *N* assertions, not one - the harness must enumerate the controls it found on the page |
 
@@ -177,7 +177,7 @@ profile changes have something to change between.
 
 | checkbox | action | witness | verdict |
 | --- | --- | --- | --- |
-| changing hostname works (check terminal prompt) | system page -> About -> device name | `hostnamectl --static` (currently `pop-os`) and a shell prompt captured from a terminal window | **automatable** |
+| changing hostname works (check terminal prompt) | system page -> About -> the **pencil icon** on the `Device name pop-os` row.  Clicking the row's *label* does **not** focus the entry: it puts the caret in Settings' search field, and the content area becomes search results (`Hardware model` leaves the page) - that is what made an earlier red look like a product fault.  Commit with **Tab**; Enter activates a control on this page | `hostnamectl --static` `pop-os` -> `pop-os-gt` and back, plus the row's own band: 332 px repainted on 24.04 (aim x 3303), 383 px on 26.04 (aim x 3624).  The terminal-prompt half is **not** witnessed by the test - it records the shell prompt as a follow-up rather than asserting it | **automated, passed on 24.04 and 26.04** (`test_system_hostname.py`) |
 
 ## Tally
 
@@ -188,6 +188,15 @@ profile changes have something to change between.
 | blocked on hardware or a device | 3 | 8% |
 | waiting on one measurement (lock-screen capture) | 1 | 3% |
 | needing a detached runner because it cuts its own link | 1 | 3% |
+| **of the 28: asserted by the suite, and green on 24.04 and 26.04** (items 7, 11, 12, 13, 14, 26, 36) | 7 | 19% |
+
+The last row is a subset of the first, not an extra category.  Those seven ids are asserted end to end today
+and the run record and `docs/checklist-coverage.md` carry their numbers.  Two more ids are asserted but do
+**not** pass, and stay visible rather than being moved to a skip: item 32 (`time.twenty_four_hour_everywhere`)
+is green in the Settings preview and **red on the 24.04 panel**, where the clock kept reading `12:15PM` at 2 s,
+20 s and 45 s after the toggle while the same read passes on 26.04; and item 33
+(`time.seconds_in_preview_and_panel`) skips as a recorded gap because no seconds control could be found on the
+Date & time page.
 
 The three blocked items are the Bluetooth ones: the adapter is powered, but `bluetoothctl devices`
 is empty - nothing is paired or in range.  A pairable device left charged near the box takes that

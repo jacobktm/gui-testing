@@ -131,9 +131,11 @@ that differed from the desktop captured before Settings opened, and returned `[1
 the screen.  `window_geometry` now tries the window's own border first (the accurate measurement:
 `[2365, 77, 1032, 852]` floating on 24.04, `[2898, 129, 1032, 940]` on 26.04) and falls back to the baseline
 diff, counting only columns and rows where at least `DENSE_FRACTION` (0.4) of the pixels changed.  Every
-report says which method answered.  A maximized window is still the hard case: it has no border inside its
-own output, and Super+Up on 24.04 gave `[1925, 6, 1911, 1190] -> None`, so the geometry-gated parts of items
-12 and 14 skip with that number rather than assert on it.
+report says which method answered.  What that section called "a maximized window is the hard case" was
+**not** a measurement limit: Super+Up gives `[1925, 6, 1911, 1190] -> None` because Super+Up is `Focus(Up)`
+and the window never resized.  With the right chord, Super+M measures normally - `[2365, 77, 1032, 864] ->
+[1920, 32, 1920, 1168]` on 24.04, `[2898, 129, 1032, 940] -> [2560, 32, 1707, 1035]` on 26.04 - so items 12
+and 14 assert rather than skip.  See "What the shortcut table said" below.
 
 **The immediacy witness is a screenshot about a second and a half after the toggle**, which is what the
 checklist's "immediately" needs.  For the panel the strip's own words are the readable state (`Workspaces
@@ -141,10 +143,13 @@ Applications Dec 22, ...` whenever the panel is drawn); for the dock, which is i
 difference between the two stored values and back again.  On 24.04 the panel strip moved when the switch went
 `Never` -> `OnOverlap` with a tiled window present, and my first version then compared the wrong pair of
 strips on the return leg (`shown` vs `back`, which is 0 px because the state was deliberately restored) and
-called that a failure.  It compares `hidden` vs `back` now.  Measured on 26.04, the dock strip changed by
-**58372 px** when the switch flipped; the same flip on 24.04 changed it by **0 px**, which is the kind of
-release difference the item exists to catch - and which only means anything with a window in the dock's rows,
-so the precondition gate comes first.
+called that a failure.  It compares the strip before each click with the strip after that same click now.
+Measured on 26.04, the dock strip changed by **58372 px** when the switch flipped; the same flip on 24.04
+changed it by **0 px** - and that 0 px was **not** a release difference, it was the strip being cropped from
+the wrong output (HDMI-A-1 at `[0, 990, 1920, 90]` while the window was tiled on eDP-1 at
+`[1925, 38, 1911, 1090]`), which is what "The witness has to be on the same surface as the window" below
+fixes.  Either way the precondition has to be established first: a window in the dock's rows, created after
+the switch is set.
 
 **The About page's edit affordance, and why the earlier hostname "finding" was mine.**  The user's
 description matches the measurements: clicking the `Device name pop-os` row's label puts the caret in
@@ -164,7 +169,8 @@ Probing *did* change this box, and the changes were reverted with witnesses:
 | --- | --- | --- |
 | `com.system76.CosmicTheme.Mode/v1/is_dark` | an Appearance probe clicked **Light** (the box had no `is_dark` key at all, so it was on the dark default) | `true`, dark - restored by clicking `Dark` and reading the key back |
 | `com.system76.CosmicAppletTime/v1/military_time` | written by probes and by a failed test that skipped its revert | `false` |
-| `com.system76.CosmicPanel.Panel/v1/autohide` | created by a probe, `OnOverlap` | still `OnOverlap`; the pre-probe state had no such key, and the file is recorded here rather than quietly deleted, because a running applet may rewrite it |
+| `com.system76.CosmicPanel.Panel/v1/autohide` | created by a probe, `OnOverlap` | **`Never`** - off, the default.  An earlier version of this table recorded it as left on `OnOverlap`; that was my own probes' and tests' restoring, not the box's state, and both boxes are now reset to `Never` by `scripts/set_autohide_off.py` and by the `autohide_off` fixture |
+| `com.system76.CosmicPanel.Dock/v1/autohide` | written while probing | **`Never`**, same reset; the pre-probe state had no such key |
 | `hostnamectl --static` | `pop-os-gt` was typed into the field, never applied | `pop-os` |
 | `cosmic-settings` | running | not running (`pgrep -x cosmic-settings` empty) |
 
@@ -271,6 +277,29 @@ Both appeared identically on both boxes, which is what made them recognisable as
 * `press_pixels = changed(*pair)[0] if all(pair) else None` raised `ValueError: the truth value of an array
   with more than one element is ambiguous`, because a strip crop is a numpy array.  Both files compare through
   one `_pixels(first, second)` helper that says `is not None`.
+
+## Items 11-14 and 36, green on both COSMIC boxes
+
+With the chords, the surface and the pencil fixed, the same nine tests were run twice on each box - once to
+get the verdict, once more after the measurements were added to the bundle - and both runs agree:
+
+| box | run | result | panel strip (tiled / maximized) | dock strip (tiled / maximized) |
+| --- | --- | --- | --- | --- |
+| 10.17.90.120 (24.04) | `20261222T224244Z-8869c4`, `20261222T225228Z-ee5cc6` | 9 passed, 0 failed, 0 skipped | `[1920,0,1920,44]` 22771/22778 px, 3324/3316 px | `[1920,1110,1920,90]` 63355 px, 10857 px |
+| 10.17.91.235 (26.04) | `20261222T224346Z-be718a`, `20261222T225330Z-7391c1` | 9 passed, 0 failed, 0 skipped | `[2560,0,1707,44]` 18149/18159 px, 3507/3507 px | `[2560,977,1707,90]` 58376 px, 11034 px |
+
+Each strip pair is taken on the **window's own output** (eDP-1 on both boxes: x 1920 on 24.04, x 2560 on
+26.04), and `cosmic-panel` kept one pid across every flip (3091 on 24.04, 3413 on 26.04).  The second run also
+wrote each flip into the bundle as `step="flip"` - strip box, output, both pixel counts, the pids and the
+window geometry - because a green assertion whose numbers live only in the log is not evidence.
+
+Item 36 measured as follows: the pencil's ink run was **x 3297-3309, centred 3303** on 24.04 and
+**x 3620-3627, centred 3624** on 26.04; clicking it and typing repainted **332 px** and **383 px** of the row
+band, and `hostnamectl --static` answered `pop-os` -> `pop-os-gt` on both boxes, then back to `pop-os` from the
+test's own restore.
+
+Final box state after the runs, read back rather than assumed: `Panel/v1/autohide = Never`,
+`Dock/v1/autohide = Never`, `hostnamectl --static = pop-os`, `pgrep -x cosmic-settings` empty on both.
 
 ## Still not automated
 

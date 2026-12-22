@@ -615,6 +615,7 @@ class CosmicSettingsWorkflow(Workflow):
                 box = [left, edges[0], right - left, edges[-1] - edges[0]]
                 self.window = box
                 report = {"window": box, "area": box[2] * box[3], "method": "border",
+                          "on_output": self._output_under(box[0], edges[0]),
                           "covers_top": box[1] <= self.PANEL_ZONE,
                           "covers_bottom": box[1] + box[3] >= height - self.PANEL_ZONE, "scan": scan}
                 if self.artifacts is not None and item_id:
@@ -759,13 +760,27 @@ class CosmicSettingsWorkflow(Workflow):
                               f"{geometry.get('window')}, {evidence.get('width_fraction')} of the output's "
                               f"width", {"history": history, "tiled": tiled, "wanted": want})
 
+    def _output_under(self, x: int, y: int) -> str | None:
+        """Which enabled output this point lies on, in frame coordinates."""
+        if not self.outputs:
+            return None
+        origin_x = min((out.position[0] for out in self.outputs if out.enabled), default=0)
+        origin_y = min((out.position[1] for out in self.outputs if out.enabled), default=0)
+        for output in self.outputs:
+            if not output.enabled:
+                continue
+            left, top = output.position[0] - origin_x, output.position[1] - origin_y
+            if left <= x < left + output.logical[0] and top <= y < top + output.logical[1]:
+                return output.name
+        return None
+
     def _looks_tiled(self, geometry: dict[str, Any]) -> tuple[bool | None, dict[str, Any]]:
         """Is this window's box the whole width of its output?  See `set_tiling`."""
         window = geometry.get("window")
         if not window:
             return None, {"width_fraction": None}
-        output = next((item for item in self.outputs
-                       if item.name == geometry.get("on_output") and item.enabled), None)
+        name = geometry.get("on_output") or self._output_under(window[0], window[1])
+        output = next((item for item in self.outputs if item.name == name and item.enabled), None)
         if output is None:
             return None, {"width_fraction": None, "note": "the window's output is unknown"}
         fraction = window[2] / float(output.logical[0])

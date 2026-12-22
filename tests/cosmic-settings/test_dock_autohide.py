@@ -61,6 +61,15 @@ def _set_value(settings, want: str, *, item_id: str) -> bool:
     return _value() == want
 
 
+def _pixels(first, second):
+    """Pixel difference between two strip crops, or None when either crop failed.
+
+    `if first and second` would raise on a numpy frame - "the truth value of an array with more than one
+    element is ambiguous" - which is how this looked in a run on both boxes.
+    """
+    return changed(first, second)[0] if first is not None and second is not None else None
+
+
 def _strip(settings, *, item_id: str):
     """The dock's strip, and the words near it for context (icons will not OCR)."""
     strip, box = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
@@ -119,10 +128,8 @@ def _flip_pair(settings, *, item_id: str) -> dict:
     off_strip, _, off_text = _strip(settings, item_id=item_id)
 
     return {"box": box, "before_text": before_text, "on_text": on_text, "off_text": off_text,
-            "pixels_on": changed(before_strip, on_strip)[0]
-            if before_strip is not None and on_strip is not None else None,
-            "pixels_off": changed(on_strip, off_strip)[0]
-            if on_strip is not None and off_strip is not None else None,
+            "pixels_on": _pixels(before_strip, on_strip),
+            "pixels_off": _pixels(on_strip, off_strip),
             "pids": [pid_before, run_witness(DOCK_PID)["answer"]]}
 
 
@@ -167,8 +174,7 @@ def test_the_dock_hides_immediately_after_maximizing_with_tiling_disabled(settin
         maximized = True
         time.sleep(VALIDATE_AFTER_S)
         after_press, _, after_text = _strip(settings, item_id=ITEM)
-        pair = (before_press, after_press)
-        press_pixels = changed(*pair)[0] if all(pair) else None
+        press_pixels = _pixels(before_press, after_press)
         if press_pixels is None or press_pixels < STRIP_DIFFERS_PX:
             pytest.skip(
                 f"cannot establish the checkbox's precondition (maximize a window, Super+Up): with "

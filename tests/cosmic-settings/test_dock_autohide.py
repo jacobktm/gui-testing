@@ -1,30 +1,27 @@
 """Desktop -> Dock: "Enable tiling. 'Automatically hide dock' takes effect immediately." and
 "Disable tiling; maximize a window. ... takes effect immediately."
 
-The same pair of checkboxes as the panel items, on the other edge of the screen.  Measured on
-10.17.90.120 (24.04), the Dock page reads `Automatically dock hide  Position  Bottom on screen`, so the
-switch's words are "Automatically dock hide" and its edge is the bottom one; `dock_snapshot` crops that
-strip from the output's own geometry rather than a guessed offset.
+The same two checkboxes as the panel items, on the bottom edge.  Measured on 10.17.90.120 (24.04), the page
+reads `Automatically dock hide  Position  Bottom on screen`, the key is
+`com.system76.CosmicPanel.Dock/v1/autohide`, and it takes the same two values the panel's key does - with the
+same default, off (`Never`), which the `autohide_off` fixture puts both switches into before these tests run
+and restores afterwards.
 
-The preconditions are the compositor's, not this page's: **Super+Y** toggles tiling and **Super+Up**
-maximizes a window - see the panel file for how those were found, since neither has a Settings switch.  The
-key is `com.system76.CosmicPanel.Dock/v1/autohide`, which starts **unset** on these boxes and takes the same
-two values the panel's key does.
+**Why the window state has to exist before the click.**  The dock cannot be verified at all unless something
+is in its rows, so the window state comes first - tiling on with **Super+Y**, or a maximized window with
+**Super+Up** after tiling is turned off - and only then is the switch clicked.  Clicked with nothing
+overlapping, the switch writes its value and the strip does not move: measured on 24.04 that is a 0 px
+change, and 0 px is correct behaviour, not a result about the dock.
 
-**What the witness is, and what it is not.**  A dock is icons: tesseract does not read them and this harness
-does not use a model, so unlike the panel - which always reads `Workspaces Applications ...` - the dock's
-state cannot be named in words.  The claim is therefore a difference, validated from a screenshot about a
-second or two after the toggle: the bottom strip under one stored value must differ from the same strip
-under the other, and must differ again when the switch is put back, with `cosmic-panel` keeping the same pid
-throughout.  Measured on 2026-12-22, that difference is real but release-dependent, which is exactly what
-these two tests are for:
+**What is compared.**  A dock is icons, which tesseract does not read and this harness does not recognise
+with a model, so unlike the panel - which reads `Workspaces Applications ...` while drawn - the dock's state
+is a difference between two screenshots taken about `VALIDATE_AFTER_S` after each click.  Measured on
+2026-12-22 with the switch clicked and a window present, that difference was **58372 px on 10.17.91.235
+(26.04)** and **0 px on 10.17.90.120 (24.04)** - which is the sort of release difference these items exist to
+find, and the reason the precondition is established and measured rather than assumed.
 
-    10.17.91.235 (26.04)  dock strip changed 58372 px when the switch flipped
-    10.17.90.120 (24.04)  dock strip changed 0 px when the switch flipped
-
-Which is only a finding once a window is actually in the dock's rows, so the precondition is established and
-measured first, and a window that cannot be measured or does not reach the bottom edge is a skip naming its
-own numbers.  Everything is restored in `finally`.
+Everything is restored in `finally`, including the tiling by state: Super+Y has no config key, so pressing it
+blind can leave tiling on for the next test instead of off.
 """
 from __future__ import annotations
 
@@ -41,143 +38,153 @@ ITEM = "desktop.dock_autohide_immediate"
 LABEL = "Automatically dock hide"
 AUTOHIDE = "com.system76.CosmicPanel.Dock/v1/autohide"
 DOCK_PID = "pgrep -x cosmic-panel"
-HIDES = "OnOverlap"
-ALWAYS = "Never"
+OFF = "Never"
+ON = "OnOverlap"
 STRIP_HEIGHT = 90
 VALIDATE_AFTER_S = 1.5
-#: the strip has to differ by more than this to count as having changed.  Two still frames of the same strip
-#: measured 0 px; the measured real change on 26.04 was tens of thousands of px, so this line is not close
-#: to a decision.
+#: still frames of the same strip measured 0 px, and the measured real change was tens of thousands of px, so
+#: this line is nowhere near a decision.
 STRIP_DIFFERS_PX = 1000
-
-
-@pytest.fixture
-def dock_page(settings):
-    """Open Desktop -> Dock, the page that carries the switch these checkboxes name."""
-    nav = settings.go_to_page("desktop", item_id=ITEM)
-    if not nav.success:
-        pytest.skip(f"Desktop page unreachable: {nav.summary}")
-    sub = settings.open_subpage("Dock", item_id=ITEM)
-    if not sub.success:
-        pytest.skip(f"Dock sub-page did not open on this release: {sub.summary}")
-    return sub
 
 
 def _value() -> str | None:
     return read_config_value(CONFIG_ROOT, AUTOHIDE)
 
 
-def _set_value(settings, want: str) -> bool:
-    for _ in range(3):
+def _set_value(settings, want: str, *, item_id: str) -> bool:
+    for attempt in range(3):
         if _value() == want:
             return True
-        settings.act(LABEL, item_id=f"{ITEM}.set-{want}", config_roots=(CONFIG_ROOT, STATE_ROOT))
+        click = settings.act(LABEL, item_id=f"{item_id}.set-{want}-{attempt}",
+                             config_roots=(CONFIG_ROOT, STATE_ROOT))
+        print(f"[cosmic] {LABEL!r} click {attempt + 1}: {click.success} -> {_value()!r}", flush=True)
     return _value() == want
 
 
-def _restore(settings, tiled: bool, maximized: bool) -> None:
-    """Undo the tiling and the window size.  The switch is left at `OnOverlap`, the value both boxes' panel
-    key was found with, because this key starts unset and the switch has no way to unset it again."""
+def _strip(settings, *, item_id: str):
+    """The dock's strip, and the words near it for context (icons will not OCR)."""
+    strip, box = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
+    band = settings.panel_band(item_id=item_id, height=STRIP_HEIGHT)
+    return strip, box, band.get("text") or ""
+
+
+@pytest.fixture
+def dock_page(settings, autohide_off):
+    """Desktop -> Dock, with both auto-hide switches off before anything in this file runs."""
+    page = settings.go_to_page("desktop", item_id=ITEM)
+    if not page.success:
+        pytest.skip(f"Desktop page unreachable: {page.summary}")
+    sub = settings.open_subpage("Dock", item_id=ITEM)
+    if not sub.success:
+        pytest.skip(f"Dock sub-page did not open on this release: {sub.summary}")
+    return sub
+
+
+def _restore(settings, *, maximized: bool, tiled: bool) -> None:
     if maximized:
         settings.unmaximize_window(item_id=f"{ITEM}.cleanup")
     if tiled:
         settings.set_tiling(False, item_id=f"{ITEM}.cleanup")
-    if _value() not in (None, HIDES):
-        _set_value(settings, HIDES)
-        if _value() not in (None, HIDES):
-            print(f"[cosmic] WARNING: {AUTOHIDE} left as {_value()!r}", flush=True)
-
-
-def _strip_pair(settings, *, item_id: str) -> dict:
-    """The bottom strip with the dock shown, with it set to hide, and with the switch put back."""
-    assert _set_value(settings, ALWAYS), f"{LABEL!r} could not put {AUTOHIDE} at {ALWAYS!r}"
-    time.sleep(VALIDATE_AFTER_S)
-    shown, box = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
-    pid_before = run_witness(DOCK_PID)["answer"]
-    assert _set_value(settings, HIDES), f"{LABEL!r} could not put {AUTOHIDE} at {HIDES!r}"
-    time.sleep(VALIDATE_AFTER_S)
-    hidden, _ = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
-    assert _set_value(settings, ALWAYS), f"{LABEL!r} could not return {AUTOHIDE} to {ALWAYS!r}"
-    time.sleep(VALIDATE_AFTER_S)
-    back, _ = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
-    return {"box": box, "value": _value(),
-            "pixels": changed(shown, hidden)[0] if shown is not None and hidden is not None else None,
-            "pixels_back": changed(shown, back)[0] if shown is not None and back is not None else None,
-            "pids": [pid_before, run_witness(DOCK_PID)["answer"]]}
+    if _value() != OFF:
+        _set_value(settings, OFF, item_id=f"{ITEM}.restore")
+    if _value() != OFF:
+        print(f"[cosmic] WARNING: {AUTOHIDE} left as {_value()!r}, expected {OFF!r}", flush=True)
 
 
 def test_the_switch_writes_a_value_and_the_shell_does_not_restart(settings, dock_page):
     """The switch's own half: it stores a value, and applying it does not restart the panel process."""
-    original = _value()
+    assert _value() == OFF, f"this test starts from auto-hide off, but {AUTOHIDE} reads {_value()!r}"
     try:
-        result = settings.act(LABEL, item_id=ITEM, config_roots=(CONFIG_ROOT, STATE_ROOT))
-        assert result.success, result.summary
-        after = _value()
-        assert after in (HIDES, ALWAYS), (
-            f"clicking {LABEL!r} wrote {after!r}, which is neither of the measured values "
-            f"({HIDES!r}, {ALWAYS!r})")
-        assert after != original, f"{AUTOHIDE} did not change: {original!r} -> {after!r}"
-        pid = run_witness(DOCK_PID)["answer"]
-        assert pid and pid == run_witness(DOCK_PID)["answer"], (
-            f"cosmic-panel is not one stable process across the toggle: {pid!r}")
+        pid_before = run_witness(DOCK_PID)["answer"]
+        assert _set_value(settings, ON, item_id=ITEM), (
+            f"clicking {LABEL!r} did not put {AUTOHIDE} at {ON!r}; it reads {_value()!r}")
+        assert run_witness(DOCK_PID)["answer"] == pid_before and pid_before, (
+            f"cosmic-panel restarted when the switch was toggled: {pid_before!r} -> "
+            f"{run_witness(DOCK_PID)['answer']!r}")
     finally:
-        _restore(settings, tiled=False, maximized=False)
+        _restore(settings, maximized=False, tiled=False)
 
 
-def _measured_bottom_overlap(settings) -> dict:
-    """Measure that the front window reaches the dock's rows.  Skips with its own numbers if it cannot."""
-    geometry = settings.window_geometry(item_id=ITEM, phase="verify")
-    if not geometry.get("window"):
-        pytest.skip(f"the window could not be measured after {name}, so its overlap with the dock is not "
-                    f"established: {geometry.get('note')}")
-    if not geometry.get("covers_bottom"):
-        pytest.skip(f"the window does not reach the dock's rows, so auto-hide has nothing to hide: window "
-                    f"{geometry.get('window')} ({geometry.get('method')}) on {geometry.get('on_output')} of "
-                    f"frame {geometry.get('frame')}")
-    return geometry
+def _flip_pair(settings, *, item_id: str) -> dict:
+    """Auto-hide off, window state already established: click on, screenshot; click off, screenshot."""
+    before_strip, box, before_text = _strip(settings, item_id=item_id)
+    pid_before = run_witness(DOCK_PID)["answer"]
+
+    assert _set_value(settings, ON, item_id=item_id), f"{LABEL!r} could not put {AUTOHIDE} at {ON!r}"
+    time.sleep(VALIDATE_AFTER_S)
+    on_strip, _, on_text = _strip(settings, item_id=item_id)
+
+    assert _set_value(settings, OFF, item_id=item_id), f"{LABEL!r} could not return {AUTOHIDE} to {OFF!r}"
+    time.sleep(VALIDATE_AFTER_S)
+    off_strip, _, off_text = _strip(settings, item_id=item_id)
+
+    return {"box": box, "before_text": before_text, "on_text": on_text, "off_text": off_text,
+            "pixels_on": changed(before_strip, on_strip)[0]
+            if before_strip is not None and on_strip is not None else None,
+            "pixels_off": changed(on_strip, off_strip)[0]
+            if on_strip is not None and off_strip is not None else None,
+            "pids": [pid_before, run_witness(DOCK_PID)["answer"]]}
 
 
-def test_the_dock_hides_immediately_behind_a_tiled_window(settings, dock_page):
+def test_the_dock_hides_immediately_with_tiling_enabled(settings, dock_page):
     """"Enable tiling. 'Automatically hide dock' takes effect immediately." """
     tiled = False
+    maximized = False
     try:
         tiling = settings.set_tiling(True, item_id=ITEM)
         tiled = tiling.success
         if not tiled:
             pytest.skip(f"cannot establish the checkbox's precondition (tiling, Super+Y): "
                         f"{tiling.summary}")
-        geometry = _measured_bottom_overlap(settings)
-        report = _strip_pair(settings, item_id=ITEM)
-        assert report["pixels"] is not None and report["pixels"] >= STRIP_DIFFERS_PX, (
-            f"the bottom strip at {report['box']} did not change when {LABEL!r} went "
-            f"{ALWAYS!r} -> {HIDES!r} with the window tiled at {geometry.get('window')} on "
-            f"{geometry.get('on_output')}: {report['pixels']} px")
-        assert report["pixels_back"] is not None and report["pixels_back"] >= STRIP_DIFFERS_PX, (
-            f"and it did not change coming back to {ALWAYS!r} either: {report['pixels_back']} px")
+        report = _flip_pair(settings, item_id=ITEM)
+        assert report["pixels_on"] is not None and report["pixels_on"] >= STRIP_DIFFERS_PX, (
+            f"the dock strip at {report['box']} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} "
+            f"going {OFF!r} -> {ON!r} with the window tiled: {report['pixels_on']} px; it read "
+            f"{report['before_text']!r} before the click and {report['on_text']!r} after. The precondition "
+            f"the checkbox names was established: {tiling.summary}")
+        assert report["pixels_off"] is not None and report["pixels_off"] >= STRIP_DIFFERS_PX, (
+            f"and it did not change again within {VALIDATE_AFTER_S} s of the switch returning to {OFF!r}: "
+            f"{report['pixels_off']} px, reading {report['off_text']!r}")
         assert report["pids"][0] and report["pids"][0] == report["pids"][-1], (
             f"cosmic-panel restarted while the switch was toggled: {report['pids']}")
     finally:
-        _restore(settings, tiled=True, maximized=False)
+        _restore(settings, maximized=maximized, tiled=tiled)
 
 
-def test_the_dock_hides_immediately_behind_a_maximized_window(settings, dock_page):
-    """"Disable tiling; maximize a window. 'Automatically hide dock' takes effect immediately." """
+def test_the_dock_hides_immediately_after_maximizing_with_tiling_disabled(settings, dock_page):
+    """"Disable tiling; maximize a window. 'Automatically hide dock' takes effect immediately."
+
+    Tiling off, then Super+Up.  A maximized window has no border inside its own output, so the precondition is
+    read from the dock's strip: the press has to change it, which is the window reaching the dock's rows.  The
+    claim is the separate measurement of what the switch does to that strip.
+    """
+    tiled = False
+    maximized = False
     try:
         untiled = settings.set_tiling(False, item_id=ITEM)
+        before_press, box, before_text = _strip(settings, item_id=ITEM)
         maxed = settings.maximize_window(item_id=ITEM)
-        maximized = maxed.success
-        if not maximized:
-            pytest.skip(f"cannot establish the checkbox's precondition (maximize a window, Super+Up): "
-                        f"{maxed.summary}; tiling toggle: {untiled.summary}")
-        geometry = _measured_bottom_overlap(settings)
-        report = _strip_pair(settings, item_id=ITEM)
-        assert report["pixels"] is not None and report["pixels"] >= STRIP_DIFFERS_PX, (
-            f"the bottom strip at {report['box']} did not change when {LABEL!r} went "
-            f"{ALWAYS!r} -> {HIDES!r} with a maximized window at {geometry.get('window')} on "
-            f"{geometry.get('on_output')}: {report['pixels']} px")
-        assert report["pixels_back"] is not None and report["pixels_back"] >= STRIP_DIFFERS_PX, (
-            f"and it did not change coming back to {ALWAYS!r} either: {report['pixels_back']} px")
+        maximized = True
+        time.sleep(VALIDATE_AFTER_S)
+        after_press, _, after_text = _strip(settings, item_id=ITEM)
+        pair = (before_press, after_press)
+        press_pixels = changed(*pair)[0] if all(pair) else None
+        if press_pixels is None or press_pixels < STRIP_DIFFERS_PX:
+            pytest.skip(
+                f"cannot establish the checkbox's precondition (maximize a window, Super+Up): with "
+                f"{AUTOHIDE} = {_value()!r}, pressing Super+Up changed the dock strip at {box} by "
+                f"{press_pixels} px ({before_text!r} -> {after_text!r}), so no window reached the dock's "
+                f"rows; maximize: {maxed.summary}; untile: {untiled.summary}")
+
+        report = _flip_pair(settings, item_id=ITEM)
+        assert report["pixels_on"] is not None and report["pixels_on"] >= STRIP_DIFFERS_PX, (
+            f"the dock strip at {box} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} going "
+            f"{OFF!r} -> {ON!r} with a maximized window present - that same press moved this strip "
+            f"{press_pixels} px, so the window was there: {report['pixels_on']} px")
+        assert report["pixels_off"] is not None and report["pixels_off"] >= STRIP_DIFFERS_PX, (
+            f"and it did not change again within {VALIDATE_AFTER_S} s of the switch returning to {OFF!r}: "
+            f"{report['pixels_off']} px, reading {report['off_text']!r}")
         assert report["pids"][0] and report["pids"][0] == report["pids"][-1], (
             f"cosmic-panel restarted while the switch was toggled: {report['pids']}")
     finally:
-        _restore(settings, tiled=False, maximized=True)
+        _restore(settings, maximized=maximized, tiled=tiled)

@@ -521,6 +521,9 @@ class CosmicSettingsWorkflow(Workflow):
     #: 1706/1707 on 26.04 when tiled, 1032 px when floating - the two states are far apart, which is what
     #: makes one fraction safe
     TILED_WIDTH_FRACTION = 0.9
+    #: how long to wait before re-reading a window that could not be measured, for the cases where
+    #: the read lands while the window is still moving
+    WINDOW_SETTLE_S = 1.5
     #: how close to an edge of the frame a window has to reach for `covers_top` / `covers_bottom` to be
     #: true.  Measured on both COSMIC boxes: with auto-hide set to `Never` a tiled window stops at y=38
     #: (24.04) or y=39 (26.04) - the panel's exclusive zone - so "reaches the panel" means reaching row 0,
@@ -725,6 +728,15 @@ class CosmicSettingsWorkflow(Workflow):
         for attempt in range(tries):
             geometry = self.window_geometry(item_id=item_id, phase="verify")
             tiled, evidence = self._looks_tiled(geometry)
+            if tiled is None:
+                # A measurement taken while the window is still being re-laid out finds neither its border
+                # nor a dense region: both boxes' runs reported `cannot tell whether the window is tiled:
+                # None` on the first read of a test and then measured `[2365, 77, 1032, 852]` /
+                # `[2898, 131, 1032, 938]` a moment later in the same test.  So read once more before
+                # calling the state unknowable.
+                time.sleep(self.WINDOW_SETTLE_S)
+                geometry = self.window_geometry(item_id=item_id, phase="verify")
+                tiled, evidence = self._looks_tiled(geometry)
             history.append({"attempt": attempt, "tiled": tiled, "window": geometry.get("window"),
                             "method": geometry.get("method"), **evidence})
             if tiled is None:

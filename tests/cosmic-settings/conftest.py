@@ -43,3 +43,56 @@ def settings(artifacts, cosmic):
     closed = workflow.close_settings(item_id="cosmic_settings.session")
     if not closed.success:
         print(f"[cosmic] settings window still running after teardown: {closed.summary}", flush=True)
+
+
+# --------------------------------------------------------------------------- auto-hide starting state
+PANEL_AUTOHIDE = "com.system76.CosmicPanel.Panel/v1/autohide"
+DOCK_AUTOHIDE = "com.system76.CosmicPanel.Dock/v1/autohide"
+#: auto-hide **off**: the panel and dock are always drawn.  This is the default, and the state the panel and
+#: dock items have to start from - the setting also decides where the compositor places a tiled or maximized
+#: window, measured on 10.17.90.120 as `[1925, 38, 1911, 1090]` below the panel when off against
+#: `[1925, 6, 1912, 1122]` inside its rows when on, so inheriting the other state silently changes what the
+#: next run measures.  An earlier version of this suite restored `OnOverlap` instead, which is not the
+#: default and left both lab boxes with auto-hide on.
+AUTOHIDE_OFF = "Never"
+
+
+@pytest.fixture
+def autohide_off(settings):
+    """Both auto-hide switches off before an auto-hide item runs, and off again afterwards.
+
+    It reports what it found and what it changed, and its teardown only ever moves the switches back to off:
+    a test that leaves one on is visible in the log rather than inherited by the next box's run.
+    """
+    from harness.cosmic.state import CONFIG_ROOT, STATE_ROOT, read_config_value
+
+    switches = (("Panel", "Automatically hide panel", PANEL_AUTOHIDE),
+                ("Dock", "Automatically dock hide", DOCK_AUTOHIDE))
+
+    def settle(subpage: str, label: str, key: str) -> None:
+        if read_config_value(CONFIG_ROOT, key) == AUTOHIDE_OFF:
+            return
+        if not settings.go_to_page("desktop", item_id=f"setup.autohide.{subpage.lower()}").success:
+            print(f"[cosmic] WARNING: cannot reach the Desktop page to reset {key}", flush=True)
+            return
+        if not settings.open_subpage(subpage, item_id=f"setup.autohide.{subpage.lower()}").success:
+            print(f"[cosmic] WARNING: cannot open the {subpage} page to reset {key}", flush=True)
+            return
+        for attempt in range(3):
+            if read_config_value(CONFIG_ROOT, key) == AUTOHIDE_OFF:
+                break
+            settings.act(label, item_id=f"setup.autohide.{subpage.lower()}-{attempt}",
+                         config_roots=(CONFIG_ROOT, STATE_ROOT))
+        print(f"[cosmic] reset {key} to {read_config_value(CONFIG_ROOT, key)!r}", flush=True)
+
+    found = {key: read_config_value(CONFIG_ROOT, key) for _, _, key in switches}
+    print(f"[cosmic] auto-hide values at start: {found}", flush=True)
+    for subpage, label, key in switches:
+        settle(subpage, label, key)
+    yield found
+    for subpage, label, key in switches:
+        settle(subpage, label, key)
+        now = read_config_value(CONFIG_ROOT, key)
+        if now != AUTOHIDE_OFF:
+            print(f"[cosmic] WARNING: {key} left as {now!r}, expected {AUTOHIDE_OFF!r}", flush=True)
+

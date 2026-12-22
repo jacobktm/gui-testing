@@ -82,11 +82,11 @@ for want in ("OnOverlap", "Never"):
     wf.toggle_tiling(item_id=ITEM)
     describe("untiled again")
 
-print("RESTORE target='OnOverlap' now=%r" % read_config_value(CONFIG_ROOT, AUTOHIDE), flush=True)
-if read_config_value(CONFIG_ROOT, AUTOHIDE) != "OnOverlap":
-    # Not "whatever this probe found": the documented pre-session state on both boxes is `OnOverlap`
-    # (docs/run-record-2026-12-22.md), and a probe that crashed partway earlier today left it at `Never`,
-    # which is exactly how a later run's before-state stops matching the box the checklist is written for.
-    set_autohide("OnOverlap")
+print("RESTORE target='Never' now=%r" % read_config_value(CONFIG_ROOT, AUTOHIDE), flush=True)
+if read_config_value(CONFIG_ROOT, AUTOHIDE) != "Never":
+    # Off is the default, and the state every panel or dock item starts from - see
+    # scripts/set_autohide_off.py for why.  Restoring `OnOverlap` here was wrong: that is the state my own
+    # probing created, and it changes where the compositor places a tiled window on the next run.
+    set_autohide("Never")
 print("CLOSE", wf.close_settings(item_id=ITEM).success, flush=True)
 print("FINAL autohide=%r" % read_config_value(CONFIG_ROOT, AUTOHIDE), flush=True)

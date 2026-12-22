@@ -81,13 +81,16 @@ re-run it says so, rather than keeping a conclusion that measurement has since u
 
    It is a toggle, and it writes **no config key** under `~/.config/cosmic` or `~/.local/state/cosmic`, so
    the window's box is the only witness - which is why measuring that box reliably matters, in finding 6.
-4. **Auto-hide's value toggles between `OnOverlap` and `Never`, and *when* it is set changes what the window
-   does.**  With `OnOverlap` a tiled window takes the panel's own rows (`[1925, 6, 1912, 1122]`); with `Never`
+4. **Auto-hide's value toggles between `Never` (off, the default) and `OnOverlap` (on), and *when* it is set
+   changes what the window does.**  With `OnOverlap` a tiled window takes the panel's own rows (`[1925, 6, 1912, 1122]`); with `Never`
    the same shortcut leaves it below the panel (`[1925, 38, 1911, 1090]`).  So toggling the switch while the
    window is already tiled moves the panel strip by 0 px, and the checkbox's "takes effect immediately" has to
    be measured in the order the checkbox states it: set the switch, then tile.
-   `probes/autohide_order_matters.py` measures that pair on both boxes, and items 11-14 are written against
-   its numbers.
+   `probes/autohide_order_matters.py` measures that pair on both boxes.  **The switches have to be off before
+   an auto-hide item runs**, and they were left on by this work: both were found at `Never` at the start of
+   the day, and my probes and tests restored `OnOverlap`, which is not the default.  They are now reset by
+   `scripts/set_autohide_off.py` and by the `autohide_off` fixture in the suite, which puts both keys back to
+   `Never` before and after every auto-hide item.
 5. **The panel's volume applet disagrees between outputs; it belongs to another repo.**  On 10.17.90.120 the
    applet on HDMI-A-1 draws a muted speaker while the one on eDP-1 draws an unmuted one, with `pactl`
    reporting `Mute: no` for the default sink, and muting that sink moved **both** strips by 0 px.  Not

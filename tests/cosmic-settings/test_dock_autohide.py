@@ -9,7 +9,9 @@ and restores afterwards.
 
 **Why the window state has to exist before the click.**  The dock cannot be verified at all unless something
 is in its rows, so the window state comes first - tiling on with **Super+Y**, or a maximized window with
-**Super+Up** after tiling is turned off - and only then is the switch clicked.  Clicked with nothing
+**Super+M** after tiling is turned off - and only then is the switch clicked.  The chords are the shipped
+defaults (`...CosmicSettings.Shortcuts/v1/defaults`: `Super+m` = `Maximize`, `Super+y` = `ToggleTiling`,
+`Super+Up` = `Focus(Up)`), not a guess: Super+Up was the guess, and it moves focus, not the window.  Clicked with nothing
 overlapping, the switch writes its value and the strip does not move: measured on 24.04 that is a 0 px
 change, and 0 px is correct behaviour, not a result about the dock.
 
@@ -61,6 +63,15 @@ def _set_value(settings, want: str, *, item_id: str) -> bool:
     return _value() == want
 
 
+def _record(artifacts, report: dict, *, geometry: dict | None = None) -> None:
+    """Put the flip's own measurements in the bundle: the strip's box and output, the pixel counts across each
+    click, and the panel pid.  A green with no numbers is not evidence."""
+    payload = dict(report)
+    if geometry:
+        payload["window_geometry"] = geometry
+    artifacts.save_detection(ITEM, "verify", payload, step="flip")
+
+
 def _pixels(first, second):
     """Pixel difference between two strip crops, or None when either crop failed.
 
@@ -70,10 +81,20 @@ def _pixels(first, second):
     return changed(first, second)[0] if first is not None and second is not None else None
 
 
-def _strip(settings, *, item_id: str):
-    """The dock's strip, and the words near it for context (icons will not OCR)."""
-    strip, box = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT)
-    band = settings.panel_band(item_id=item_id, height=STRIP_HEIGHT)
+def _strip(settings, *, item_id: str, output: str | None = None):
+    """The dock's strip, and the words in the same strip, both from one output.
+
+    Two things this fixes, both measured on 10.17.90.120 (24.04):
+
+    * the text used to come from `panel_band`'s default **top** edge, so the pixels were the dock's and the
+      words were the panel's - one measurement taken from two different strips, which is why the log printed
+      panel words (`Dec 22, 3:32PM`) as if they were the dock's.  `edge="bottom"` reads the dock;
+    * the crop has to be on the output the window is on.  The window was tiled at `[1925, 38, 1911, 1090]`
+      (eDP-1) while the strip was cropped at `[0, 990, 1920, 90]` (HDMI-A-1), so the switch's effect was
+      measured on a dock nothing overlapped, and 0 px was a correct reading of the wrong surface.
+    """
+    strip, box = settings.dock_snapshot(item_id=item_id, height=STRIP_HEIGHT, output=output)
+    band = settings.panel_band(item_id=item_id, height=STRIP_HEIGHT, output=output, edge="bottom")
     return strip, box, band.get("text") or ""
 
 
@@ -114,18 +135,18 @@ def test_the_switch_writes_a_value_and_the_shell_does_not_restart(settings, dock
         _restore(settings, maximized=False, tiled=False)
 
 
-def _flip_pair(settings, *, item_id: str) -> dict:
+def _flip_pair(settings, *, item_id: str, output: str | None = None) -> dict:
     """Auto-hide off, window state already established: click on, screenshot; click off, screenshot."""
-    before_strip, box, before_text = _strip(settings, item_id=item_id)
+    before_strip, box, before_text = _strip(settings, item_id=item_id, output=output)
     pid_before = run_witness(DOCK_PID)["answer"]
 
     assert _set_value(settings, ON, item_id=item_id), f"{LABEL!r} could not put {AUTOHIDE} at {ON!r}"
     time.sleep(VALIDATE_AFTER_S)
-    on_strip, _, on_text = _strip(settings, item_id=item_id)
+    on_strip, _, on_text = _strip(settings, item_id=item_id, output=output)
 
     assert _set_value(settings, OFF, item_id=item_id), f"{LABEL!r} could not return {AUTOHIDE} to {OFF!r}"
     time.sleep(VALIDATE_AFTER_S)
-    off_strip, _, off_text = _strip(settings, item_id=item_id)
+    off_strip, _, off_text = _strip(settings, item_id=item_id, output=output)
 
     return {"box": box, "before_text": before_text, "on_text": on_text, "off_text": off_text,
             "pixels_on": _pixels(before_strip, on_strip),
@@ -133,19 +154,21 @@ def _flip_pair(settings, *, item_id: str) -> dict:
             "pids": [pid_before, run_witness(DOCK_PID)["answer"]]}
 
 
-def test_the_dock_hides_immediately_with_tiling_enabled(settings, dock_page):
+def test_the_dock_hides_immediately_with_tiling_enabled(settings, dock_page, artifacts):
     """"Enable tiling. 'Automatically hide dock' takes effect immediately." """
     tiled = False
     maximized = False
     try:
+        surface = settings.window_output(item_id=ITEM)
         tiling = settings.set_tiling(True, item_id=ITEM)
         tiled = tiling.success
         if not tiled:
             pytest.skip(f"cannot establish the checkbox's precondition (tiling, Super+Y): "
                         f"{tiling.summary}")
-        report = _flip_pair(settings, item_id=ITEM)
+        report = _flip_pair(settings, item_id=ITEM, output=surface)
+        _record(artifacts, report)
         assert report["pixels_on"] is not None and report["pixels_on"] >= STRIP_DIFFERS_PX, (
-            f"the dock strip at {report['box']} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} "
+            f"the dock strip at {report['box']} on {surface} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} "
             f"going {OFF!r} -> {ON!r} with the window tiled: {report['pixels_on']} px; it read "
             f"{report['before_text']!r} before the click and {report['on_text']!r} after. The precondition "
             f"the checkbox names was established: {tiling.summary}")
@@ -158,33 +181,40 @@ def test_the_dock_hides_immediately_with_tiling_enabled(settings, dock_page):
         _restore(settings, maximized=maximized, tiled=tiled)
 
 
-def test_the_dock_hides_immediately_after_maximizing_with_tiling_disabled(settings, dock_page):
+def test_the_dock_hides_immediately_after_maximizing_with_tiling_disabled(settings, dock_page,
+                                                        artifacts):
     """"Disable tiling; maximize a window. 'Automatically hide dock' takes effect immediately."
 
-    Tiling off, then Super+Up.  A maximized window has no border inside its own output, so the precondition is
-    read from the dock's strip: the press has to change it, which is the window reaching the dock's rows.  The
-    claim is the separate measurement of what the switch does to that strip.
+    Tiling off, then **Super+M** (`Maximize`).  The precondition is the press's own effect on the dock's
+    strip; the window's box is recorded with it - `[2365, 77, 1032, 864]` -> `[1920, 32, 1920, 1168]` on
+    24.04, `[2898, 129, 1032, 940]` -> `[2560, 32, 1707, 1035]` on 26.04 - and those boxes reach the bottom
+    edge of the output, which is where the dock is.  The claim is the separate measurement of what the switch
+    does to that strip.
     """
     tiled = False
     maximized = False
     try:
+        surface = settings.window_output(item_id=ITEM)
         untiled = settings.set_tiling(False, item_id=ITEM)
-        before_press, box, before_text = _strip(settings, item_id=ITEM)
+        before_press, box, before_text = _strip(settings, item_id=ITEM, output=surface)
         maxed = settings.maximize_window(item_id=ITEM)
         maximized = True
+        pressed_geometry = maxed.data.get("geometry_after", {})
         time.sleep(VALIDATE_AFTER_S)
-        after_press, _, after_text = _strip(settings, item_id=ITEM)
+        after_press, _, after_text = _strip(settings, item_id=ITEM, output=surface)
         press_pixels = _pixels(before_press, after_press)
         if press_pixels is None or press_pixels < STRIP_DIFFERS_PX:
             pytest.skip(
-                f"cannot establish the checkbox's precondition (maximize a window, Super+Up): with "
-                f"{AUTOHIDE} = {_value()!r}, pressing Super+Up changed the dock strip at {box} by "
-                f"{press_pixels} px ({before_text!r} -> {after_text!r}), so no window reached the dock's "
-                f"rows; maximize: {maxed.summary}; untile: {untiled.summary}")
+                f"cannot establish the checkbox's precondition (maximize a window, Super+M): with "
+                f"{AUTOHIDE} = {_value()!r}, pressing Super+M changed the dock strip at {box} on "
+                f"{surface} by {press_pixels} px ({before_text!r} -> {after_text!r}) and the window ended at "
+                f"{pressed_geometry.get('window')} measured by {pressed_geometry.get('method')}, so no window "
+                f"reached the dock's rows; maximize: {maxed.summary}; untile: {untiled.summary}")
 
-        report = _flip_pair(settings, item_id=ITEM)
+        report = _flip_pair(settings, item_id=ITEM, output=surface)
+        _record(artifacts, report, geometry=pressed_geometry)
         assert report["pixels_on"] is not None and report["pixels_on"] >= STRIP_DIFFERS_PX, (
-            f"the dock strip at {box} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} going "
+            f"the dock strip at {box} on {surface} did not change within {VALIDATE_AFTER_S} s of {LABEL!r} going "
             f"{OFF!r} -> {ON!r} with a maximized window present - that same press moved this strip "
             f"{press_pixels} px, so the window was there: {report['pixels_on']} px")
         assert report["pixels_off"] is not None and report["pixels_off"] >= STRIP_DIFFERS_PX, (

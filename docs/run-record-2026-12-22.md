@@ -182,11 +182,100 @@ sha256 over every `.py` under `harness/`, `handlers/`, `workflows/`, `scripts/` 
 `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.sh`, `pytest.sh` - so a bundle can be compared
 against a checkout after the fact.
 
+## What the shortcut table said, and what the release actually binds
+
+Items 11-14 needed two preconditions that are not Settings switches - tiling, and a maximized window - and I
+had the second one wrong for most of the day.  The compositor's own defaults are shipped as a readable file:
+
+    /usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults
+
+It is byte-identical on the 24.04 box (10.17.90.120) and the 26.04 box (10.17.91.235), and neither box has an
+override under `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/`, so what it says is what is bound:
+
+| entry | line | effect on these items |
+| --- | --- | --- |
+| `(Super, "y") = ToggleTiling` | 85 | the checklist's "enable/disable tiling" - matches the Tiling applet's `Tile current workspace` |
+| `(Super, "m") = Maximize` | 89 | **the maximize items 12 and 14 ask for** |
+| `(Super, "Up") = Focus(Up)`, `(Super, "Down") = Focus(Down)` | 11-12 | *not* maximize/unmaximize; an earlier version of the harness pressed these for maximize |
+| `(Super, "g") = ToggleWindowFloating` | 86 | the applet's `Toggle floating window  Super+G` |
+| `(Super, Ctrl, Left/Up) = PreviousWorkspace`, `(Super, Ctrl, Right/Down) = NextWorkspace` | 49-52 | the workspace list is linear: **Up means previous, Down means next**, not "workspace above/below" |
+
+The consequence is the whole of the maximize halves: Super+Up moves focus, the window keeps its size, and the
+strip change measured across it was **0 px on both boxes** - a correct measurement of a chord that does
+nothing to the window.  The applet popover the user had quoted already said `Navigate windows
+Super + arrows`; the harness had `Super+Up` in its chord table anyway.  `WINDOW_SHORTCUTS` now cites this
+file, and there is no `Unmaximize` entry, so `maximize_window` and `unmaximize_window` both send Super+M and
+each proves its direction by measuring the window's area before and after.
+
+## The witness has to be on the same surface as the window
+
+The dock item on 24.04 failed with `the dock strip at [0, 990, 1920, 90] did not change ... with the window
+tiled at [1925, 38, 1911, 1090]: 0 px`.  Those two boxes are on **different outputs**: the first enabled
+output on that box is HDMI-A-1 (x 0-1920), while the window is tiled on eDP-1 (x 1925-3836).  The strip was
+cropped from the screen the window never touched, so the switch's effect there really is 0 px.  Two fixes:
+
+* `strip_snapshot` now defaults to the output the current window lies on, and `window_output()` lets a test
+  name that surface once, before it changes the window's state - which it has to be before, because a
+  maximized window has no measurable border to look up;
+* the dock's *text* was being read with `panel_band`'s default **top** edge, so one measurement had its pixels
+  from the bottom strip and its words from the panel (`Dec 22, 3:32PM` printed as if it were the dock's).
+  `panel_band(edge="bottom")` reads the dock's own band.
+
+The panel half that "passed" on 24.04 in that same run is not trustworthy for the same reason: its strip came
+from HDMI-A-1 while the window was on eDP-1.
+
+## Why the hostname item could never establish its own precondition
+
+Three separate defects, all on the harness side, all now measurable from the bundle:
+
+1. **The aim was beside the icon.**  System -> About -> `Device name pop-os` carries an **edit pencil**, and
+   OCR cannot name an icon, so `edit_row` guessed: the value's centre and points 24-120 px in from the
+   content area's right edge.  Measured on the box, those were x = 2790 and 3284-3380; the pencil's ink spans
+   **x 3165-3220, centred at 3192, y 310**.  Every candidate missed it.  `edit_row` now scans the band to the
+   right of the row's value for ink - columns differing from that band's own modal background colour - and
+   aims at the runs it finds, saving them as frame coordinates.
+2. **The focus witness was OCR-only, and this page's OCR is unreliable.**  `edit_row` accepted a candidate
+   only if the row's band *read* the typed value; on this page OCR misreads the label itself (`Device name`
+   reads as `pevice name`), so a click that had genuinely focused the entry was rejected.  Typing into a
+   focused entry repaints **3127 px** of the row band, while a label click repaints a hover highlight, so the
+   witness is now the band's pixels (`ROW_FOCUS_PX = 600`) with the text as a secondary check.  The
+   `page_guard` check is what kept this honest: when the keystrokes went to Settings' **search field**,
+   `Hardware model` left the page and the content area read `Toggle magnifier on/off in applet on the panel`,
+   which is a search-results page - that is why an earlier "the system never applies the hostname" red was
+   withdrawn.
+3. **The failure path saved nothing.**  `edit_row` wrote its report only when it succeeded, so every
+   "could not establish the entry" skip in the bundle carried no attempt list at all, and the skips could not
+   be reviewed against the screenshots.  It now saves an `edit-row-failed` detection with the candidates,
+   their x positions, the per-candidate pixel counts, and the ink runs.
+
+## Auto-hide starts off, and the box was left on
+
+`com.system76.CosmicPanel.{Panel,Dock}/v1/autohide` toggles between `Never` (off, always drawn - the default)
+and `OnOverlap`, and my probes and tests were restoring `OnOverlap`, so both boxes were found with the
+switches on: 24.04 panel and dock `OnOverlap`, 26.04 panel `OnOverlap`.  That is not cosmetic - the setting
+decides where the compositor places a tiled window, `[1925, 38, 1911, 1090]` below the panel with auto-hide
+off against `[1925, 6, 1912, 1122]` inside its rows with it on, so inheriting the state silently changes the
+next run's before-image.  `scripts/set_autohide_off.py` resets both by clicking until the stored value reads
+`Never`, and the `autohide_off` fixture in `tests/cosmic-settings/conftest.py` does the same before and after
+every auto-hide item; both boxes measured `Never`/`Never` afterwards, and the run started with
+`[cosmic] auto-hide values at start: {...'Never', ...'Never'}`.
+
+## Two harness defects that were silencing the items before they could measure anything
+
+Both appeared identically on both boxes, which is what made them recognisable as harness faults:
+
+* `_looks_tiled` looked the window's output up by `on_output`, and only the baseline-diff geometry report
+  carried that key - the border report, the accurate one, did not - so every window measured by its own border
+  was discarded and the tiling halves skipped with `cannot tell whether the window is tiled: None`.  The
+  border report now names its output too;
+* `press_pixels = changed(*pair)[0] if all(pair) else None` raised `ValueError: the truth value of an array
+  with more than one element is ambiguous`, because a strip crop is a numpy array.  Both files compare through
+  one `_pixels(first, second)` helper that says `is not None`.
+
 ## Still not automated
 
 The drag verb is unproven, which holds items 15, 17, 19, 20, 31 and the Sound sliders at
-not-automated; there is no maximize verb, which holds items 12 and 14; items 2-4 need a paired
-Bluetooth device; item 27-28 need finger events; item 1 cuts the box's own Wi-Fi link and needs a
-detached runner; item 30 needs an X11 client with global shortcuts; the lock-screen half of item 32
-needs a measured lock-screen capture.  `docs/cosmic-settings-checklist.md` carries the per-item
-verdicts.
+not-automated; items 2-4 need a paired Bluetooth device; item 27-28 need finger events; item 1 cuts the box's
+own Wi-Fi link and needs a detached runner; item 30 needs an X11 client with global shortcuts; the
+lock-screen half of item 32 needs a measured lock-screen capture.  `docs/cosmic-settings-checklist.md` carries
+the per-item verdicts.

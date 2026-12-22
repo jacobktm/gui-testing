@@ -83,15 +83,37 @@ def _crop(frame, box: Sequence[int]):
     return frame[max(0, y):y + height, max(0, x):x + width]
 
 
-#: COSMIC's own window shortcuts, as read from the panel's Tiling applet popover (user's screenshot,
-#: 2026-12-22): `Navigate windows  Super + arrows`, `Move window  Shift + Super + arrows`, `Toggle
-#: floating window  Super + G`, plus Super+Y to tile the workspace.  The suite needs two of them:
-#: Super+Y for the "Enable tiling" precondition, and Super+Up for "maximize a window" - tiling and
-#: maximizing are not switches on any Settings page, which is why an earlier probe that searched the
-#: Window management page for a tiling control found nothing and wrongly concluded the precondition was
-#: unestablishable.
-WINDOW_SHORTCUTS = {"tile_workspace": ("leftmeta", "y"), "maximize": ("leftmeta", "up"),
-                    "unmaximize": ("leftmeta", "down"), "toggle_floating": ("leftmeta", "g")}
+#: COSMIC's own window shortcuts.  Two sources, and they agree: the panel's Tiling applet popover says
+#: `Navigate windows  Super + arrows`, `Move window  Shift + Super + arrows`, `Toggle floating window
+#: Super + G`, `Tile current workspace` - and the arrow chords are *navigation*, which the shipped defaults
+#: confirm below.  The suite needs two of them: Super+Y for the "Enable tiling" precondition and Super+M for
+#: "maximize a window".  Neither is a switch on any Settings page - Desktop -> Window management has nothing
+#: to click for tiling, which is how an earlier probe wrongly concluded the precondition was unestablishable.
+#: The chords are the compositor's own defaults, read off the file COSMIC's Shortcuts page ships:
+#: `/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults`.  That file is byte-identical on
+#: the 24.04 and 26.04 boxes, and neither box has an override under
+#: `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/`, so what it says is what is bound.  The
+#: window-management entries it contains:
+#:
+#:     (modifiers: [Super], key: "y"):    ToggleTiling          line 85
+#:     (modifiers: [Super], key: "m"):    Maximize              line 89
+#:     (modifiers: [Super], key: "Up"):   Focus(Up)             line 11
+#:     (modifiers: [Super], key: "Down"): Focus(Down)           line 12
+#:     (modifiers: [Super], key: "g"):    ToggleWindowFloating  line 86
+#:
+#: **Super+Up and Super+Down are focus movements, not maximize and unmaximize.**  An earlier version of this
+#: table sent Super+Up for "maximize a window" (items 12 and 14's precondition) and Super+Down to undo it,
+#: which is why the precondition never existed: the press moves focus, the window keeps its size, and on
+#: 24.04 the panel strip changed by exactly 0 px across it - a correct measurement of a chord that does
+#: nothing to the window.  There is no `Unmaximize` entry in the file, so Super+M is a toggle, and
+#: `maximize_window` / `unmaximize_window` each confirm the direction by measuring the window's area.
+#:
+#: Also worth recording, because the directions are not what the arrow keys suggest: the workspace chords are
+#: `(Super, Ctrl)` with `Left`/`Up` -> `PreviousWorkspace` and `Right`/`Down` -> `NextWorkspace` (lines
+#: 49-52).  COSMIC's workspaces are one linear list, so Up means previous and Down means next, not
+#: "workspace above" and "workspace below".
+WINDOW_SHORTCUTS = {"tile_workspace": ("leftmeta", "y"), "maximize": ("leftmeta", "m"),
+                    "unmaximize": ("leftmeta", "m"), "toggle_floating": ("leftmeta", "g")}
 
 #: how far down the top edge to look for the panel.  A panel that is not found where it is expected is
 #: a measurement failure that must be visible, not a test failure: on 10.17.91.235 (26.04, 2026-12-22)
@@ -774,6 +796,33 @@ class CosmicSettingsWorkflow(Workflow):
                 return output.name
         return None
 
+    def window_output(self, *, item_id: str | None = None) -> str | None:
+        """Which output the window currently sits on, in that output's own name.
+
+        An auto-hide claim is about one surface: the window, the overlap, and the strip that has to move all
+        have to be on the same output.  On 10.17.90.120 (24.04) they were not - the window was tiled at
+        `[1925, 38, 1911, 1090]`, which is eDP-1, while the strip witness was cropped from the first enabled
+        output, HDMI-A-1, and the switch's effect measured 0 px on a dock the window never touched.  Callers
+        take this once, before they change the window's state, and pass it to `panel_snapshot` /
+        `dock_snapshot` / `panel_band`.
+
+        A maximized window has no measurable border, so this is read **before** maximizing; after it, the
+        remembered value is still the right one, because maximizing does not move a window between outputs.
+        """
+        if not self.window:
+            self.window_geometry(item_id=item_id or "cosmic_settings.window_output", phase="setup")
+        return self._output_of_window()
+
+    def _output_of_window(self) -> str | None:
+        """The output the current window sits on, or None when no window has been measured.
+
+        A maximized window has no measurable border, so `window_geometry` reports no box for it; callers that
+        need the output in that state keep the one they measured **before** maximizing."""
+        if not self.window:
+            return None
+        return self._output_under(self.window[0] + self.window[2] // 2,
+                                  self.window[1] + self.window[3] // 2)
+
     def _looks_tiled(self, geometry: dict[str, Any]) -> tuple[bool | None, dict[str, Any]]:
         """Is this window's box the whole width of its output?  See `set_tiling`."""
         window = geometry.get("window")
@@ -789,26 +838,32 @@ class CosmicSettingsWorkflow(Workflow):
                                                        "output_width": output.logical[0]}
 
     def maximize_window(self, *, item_id: str) -> WorkflowResult:
-        """Super+Up: the maximize a window the checklist asks for in items 12 and 14.
+        """Super+M: the "maximize a window" the checklist asks for in items 12 and 14.
 
-        It matters for auto-hide because the panel only has something to hide behind once a window
+        It matters for auto-hide because the panel or dock only has something to hide behind once a window
         reaches it - measured on 24.04, toggling the switch on an empty desktop wrote
         `autohide = OnOverlap` and changed the panel strip by 0 px.
+
+        The chord comes from the shipped defaults, not from memory (see `WINDOW_SHORTCUTS`), and the result
+        is verified by the window's own area growing: a press that leaves the area alone is reported as a
+        failure rather than trusted, which is what caught Super+Up being `Focus(Up)`.
         """
         report = self.chord("maximize", item_id=item_id)
         grew = report["geometry_grew"]
         return WorkflowResult(grew, item_id,
-                              f"Super+Up: window {report['geometry_before'].get('window')} -> "
+                              f"Super+M: window {report['geometry_before'].get('window')} -> "
                               f"{report['geometry_after'].get('window')}, area "
                               f"{report['geometry_before'].get('area')} -> "
                               f"{report['geometry_after'].get('area')}", report)
 
     def unmaximize_window(self, *, item_id: str) -> WorkflowResult:
-        """Super+Down, used by cleanup and by items 12/14's 'disable tiling' half."""
+        """Super+M again - the shipped defaults have no `Unmaximize` entry, so the same chord toggles it
+        back.  Used by cleanup and by items 12/14's 'disable tiling' half, and verified by the window's
+        area shrinking."""
         report = self.chord("unmaximize", item_id=item_id)
         return WorkflowResult(report["geometry_shrank"], item_id,
-                              f"Super+Down: window {report['geometry_before'].get('window')} -> "
-                              f"{report['geometry_after'].get('window')}", report)
+                              f"Super+M (toggle back): window {report['geometry_before'].get('window')} "
+                              f"-> {report['geometry_after'].get('window')}", report)
 
     def window_state(self, *, item_id: str) -> dict[str, Any]:
         """One readable picture of the desktop: the window's box and what the panel strip says.
@@ -857,13 +912,20 @@ class CosmicSettingsWorkflow(Workflow):
         `Toggle magnifier on/off in applet on the panel` and `ec ae |` - that is a search-results page, and
         `hostnamectl --static` never moved.
 
-        So the affordance is found by *effect*, and focus is confirmed before anything is committed:
+        So the affordance is found by *geometry* and confirmed by *effect*, and focus is established before
+        anything is committed:
 
-        1. find the row's words, and take candidate points along it - the value's own centre, and points
-           inward from the content area's right edge, since an edit icon is an icon and OCR cannot name it;
-        2. click a candidate, type the value, and read the row's own band back.  A row that now reads the
-           value has a caret in an entry; a row that does not was not an entry, and Escape is sent before
-           the next candidate;
+        1. find the row's words, then scan the band **to the right of the row's value** for ink - columns that
+           differ from that band's own background colour - and aim at those runs.  An edit affordance is an
+           icon, OCR cannot name it, and the first version of this method guessed instead: it tried the
+           value's centre and points 24-120 px in from the content area's right edge, which on 24.04 were
+           x = 2790 and 3284-3380 while the pencil's ink spans 3165-3220.  Every guess was beside the icon,
+           which is why this item could never establish its own precondition;
+        2. click a candidate, type the value, and measure the row's own band again.  Accepted if the band now
+           **reads** the value (measured: `pop-os-gt` appears in it on both boxes) or if it repainted at least
+           `ROW_FOCUS_PX` (measured 332 px on 24.04, 383 px on 26.04), the second witness there for a release
+           whose 7 px text this OCR misreads.  A candidate that does neither is not an entry, and Escape is
+           sent before the next one;
         3. `page_guard` is a phrase that has to stay on screen.  If it disappears, the keystrokes navigated
            somewhere (the search field is the usual place), and that is recorded as the candidate's
            failure rather than allowed to contaminate the next one;
@@ -871,7 +933,8 @@ class CosmicSettingsWorkflow(Workflow):
            because measured, Enter on the About page activates a control and navigates away.
 
         The row band is the witness throughout, so "the locator could not reach the entry" is a separate,
-        reported outcome from "the product did not apply the value".
+        reported outcome from "the product did not apply the value" - and its evidence (candidate points,
+        ink runs, per-candidate pixel counts) is saved in the bundle even when the search fails.
         """
         found = self._find_row(label, item_id=item_id)
         if not found:
@@ -884,7 +947,17 @@ class CosmicSettingsWorkflow(Workflow):
         y = label_word.box[1] + label_word.box[3] // 2
         right_edge = box[0] + box[2]
         band = [label_word.box[0], label_word.box[1] - 12, right_edge - label_word.box[0], 36]
-        candidates = [("value centre", value_word.center[0])]
+        # Where the edit affordance actually is, measured rather than guessed.  The candidates an earlier
+        # version tried were `value centre` and points 24-120 px in from the content area's right edge, and
+        # on 10.17.90.120 (24.04) those were x = 2790 and 3284-3380 while the pencil's ink spans x =
+        # 3165-3220, centred at 3192, y = 310: every candidate landed beside the icon, never on it, so the
+        # entry never took focus and the item skipped with "no point along the row put the caret in an
+        # entry" - a locator gap that had nothing to do with the product.
+        scan = [value_word.box[0] + value_word.box[2] + 8, y - 14,
+                right_edge - (value_word.box[0] + value_word.box[2] + 8), 28]
+        runs = self._ink_runs(frame, scan)
+        candidates = [(f"icon ink at x={run['left']}-{run['right']}", run["x"]) for run in runs]
+        candidates += [("value centre", value_word.center[0])]
         candidates += [(f"right edge - {offset}", right_edge - offset) for offset in offsets]
         candidates += [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset)
                        for offset in (16, 32)]
@@ -902,13 +975,23 @@ class CosmicSettingsWorkflow(Workflow):
             probe_frame, _ = self._shoot(item_id, "verify", "typed-in-row")
             crop = crop_box(probe_frame, band)
             row_text = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
+            band_pixels = (changed(crop_box(frame, band), crop)[0]
+                           if crop is not None and crop.size else 0)
             guarded = True
             if page_guard:
                 guard_words = words_in_region(probe_frame, content_box(self.window))
                 guarded = bool(find_phrase(guard_words, page_guard, region=content_box(self.window)))
-            took_value = value.split()[0].lower() in row_text.lower()
+            # Two witnesses.  The text one is what carries the claim on both boxes today: after the pencil is
+            # hit, the row reads what was typed (`pop-os` -> `pop-os-gt` in the band, and `hostnamectl
+            # --static` follows).  The pixel one is the fallback for a release whose UI text this OCR cannot
+            # read - measured, typing into a focused entry repaints 332 px of the band on 24.04 and 383 px on
+            # 26.04, while this OCR misreads the row's own label (`Device name` as `pevice name`), so a
+            # legibility-only witness used to reject clicks that had genuinely focused the entry.
+            took_value = (value.split()[0].lower() in row_text.lower()
+                          or band_pixels >= self.ROW_FOCUS_PX)
             attempts.append({"candidate": note, "x": x, "row_reads": row_text,
-                             "took_value": took_value, "page_still_expected": guarded})
+                             "row_pixels": band_pixels, "took_value": took_value,
+                             "page_still_expected": guarded})
             if took_value and guarded:
                 focused_at = (x, y)
                 break
@@ -927,13 +1010,26 @@ class CosmicSettingsWorkflow(Workflow):
             frame, box, row = found
 
         if focused_at is None:
+            best_pixels = max((attempt["row_pixels"] for attempt in attempts), default=0)
+            report = {"label": label, "attempts": attempts, "focused": None, "y": y, "band": band,
+                      "affordance_scan": scan, "ink_runs": runs,
+                      "note": "this is a locator gap, not a product verdict: the keystrokes went "
+                              "elsewhere (on COSMIC Settings, usually the search field).  `ink_runs` are the "
+                              "candidate points in frame coordinates, so the aim can be checked against the "
+                              "frames in this bundle"}
+            if self.artifacts is not None:
+                # Saved on the way out as well as on the way through.  The first version of this method saved
+                # its report only when it succeeded, so every "could not establish the entry" skip left no
+                # evidence in the bundle at all: the candidate list existed only in the run log, which is why
+                # this item's skips could not be reviewed against the screenshots.
+                self.artifacts.save_detection(item_id, "verify", report, step="edit-row-failed")
+            tried = [(attempt["candidate"], attempt["x"], attempt["row_pixels"])
+                     for attempt in attempts]
             return WorkflowResult(False, item_id,
-                                  f"no point along the {label!r} row put the caret in an entry: typing "
-                                  f"never appeared in the row's own text",
-                                  {"label": label, "attempts": attempts, "focused": None,
-                                   "y": y, "band": band,
-                                   "note": "this is a locator gap, not a product verdict: the keystrokes "
-                                           "went elsewhere (on COSMIC Settings, usually the search field)"})
+                                  f"no point along the {label!r} row put the caret in an entry: typing never "
+                                  f"repainted the row (best {best_pixels} px, needs "
+                                  f"{self.ROW_FOCUS_PX}). Candidates: {tried}",
+                                  report)
 
         if submit == "tab":
             key("tab")
@@ -959,6 +1055,66 @@ class CosmicSettingsWorkflow(Workflow):
                               f"edited {label!r} to {value!r} via the point at x={focused_at[0]} "
                               f"({attempts[-1]['candidate']}); row now reads {final_row!r}, "
                               f"{len(report['witness_changes'])} witnesses moved", report)
+
+    #: how much of a row has to repaint for a click to count as having put the caret in an entry on it.
+    #: Measured, clicking the About page's edit pencil and typing: **332 px** of the row band on 24.04
+    #: (x=3303) and **383 px** on 26.04 (x=3624).  250 sits below both.  An earlier value of 600 was above the
+    #: only thing ever measured, so this fallback could never have fired - the pass on this item came from the
+    #: text witness plus `hostnamectl --static`, and the pixel figure is recorded as a cross-check, not as the
+    #: claim.  A hover highlight on a non-entry row is what it is meant to reject, and that figure has not been
+    #: measured on this page: the loop stops at the first candidate that works, so no rejected-candidate count
+    #: was recorded here.
+    ROW_FOCUS_PX = 250
+    #: an unlabelled icon on a row is treated as this wide, in ink columns; see `_ink_runs`.  Measured, the
+    #: About page's pencil spans 55 columns, and the gaps between words on that row are wider than 8.
+    ICON_MIN_INK_COLUMNS = 8
+
+    def _ink_runs(self, frame, band: Sequence[int]) -> list[dict[str, Any]]:
+        """Runs of columns that hold ink inside `band`, in frame coordinates.
+
+        This is how the harness aims at something OCR cannot name.  COSMIC puts an **icon** on an editable
+        row - the About page's `Device name pop-os` row carries a pencil at x 3165-3220 - and a word search
+        will never find it, so the affordance is located as geometry: within the band to the right of the
+        row's value, the columns that differ from that band's own background colour, grouped into runs.  The
+        run centres become click candidates, and the runs themselves are saved, so a wrong aim can be checked
+        against the frame instead of argued about.
+
+        No model is involved, and nothing is assumed about colour: the background is this band's most common
+        colour, measured from the crop, so a dark or light theme and any user accent behave the same.
+        """
+        crop = crop_box(frame, band)
+        if crop is None or not crop.size:
+            return []
+        import numpy as np
+
+        flat = crop.reshape(-1, crop.shape[2])
+        # the band's background, per channel: the modal colour of the crop.  quantize to 8 levels so anti-
+        # aliased text and icons do not each become their own mode
+        quantized = (flat // 8).astype(np.int32)
+        codes = quantized[:, 0] * 1024 + quantized[:, 1] * 32 + quantized[:, 2]
+        values, counts = np.unique(codes, return_counts=True)
+        palette = np.array([[(code // 1024) * 8 + 4, ((code // 32) % 32) * 8 + 4, (code % 32) * 8 + 4]
+                            for code in values], dtype=np.float64)
+        background = palette[int(np.argmax(counts))]
+        distance = np.abs(flat.astype(np.float64) - background).max(axis=1)
+        ink = (distance > 48).reshape(crop.shape[0], crop.shape[1])
+        columns = ink.mean(axis=0)
+        runs: list[dict[str, Any]] = []
+        start = None
+        for index, value in enumerate(columns):
+            if value > 0.08 and start is None:
+                start = index
+            elif value <= 0.08 and start is not None:
+                if index - start >= self.ICON_MIN_INK_COLUMNS:
+                    runs.append({"left": band[0] + start, "right": band[0] + index - 1,
+                                 "ink_columns": index - start,
+                                 "x": band[0] + (start + index) // 2})
+                start = None
+        if start is not None and crop.shape[1] - start >= self.ICON_MIN_INK_COLUMNS:
+            runs.append({"left": band[0] + start, "right": band[0] + crop.shape[1] - 1,
+                         "ink_columns": crop.shape[1] - start,
+                         "x": band[0] + (start + crop.shape[1]) // 2})
+        return runs
 
     def _find_row(self, label: str, *, item_id: str):
         """The row that reads `label`: its words, in the content area of the current page."""
@@ -990,9 +1146,16 @@ class CosmicSettingsWorkflow(Workflow):
             return None, None
         if not self.outputs:
             self._layout(item_id)
+        # Read the strip on the output the window is on, unless the caller names one.  Taking the first
+        # enabled output is what made the dock item on 10.17.90.120 measure 0 px and then fail: the window
+        # was tiled at `[1925, 38, 1911, 1090]`, i.e. on eDP-1, while the first enabled output is HDMI-A-1,
+        # so the crop at `[0, 990, 1920, 90]` was the bottom of a different screen - one with nothing
+        # overlapping its dock.  An auto-hide claim is about one surface, so the window, the overlap and the
+        # witness all have to be on the same one.
+        wanted = output or self._output_of_window()
         target = None
         for candidate in self.outputs:
-            if candidate.enabled and (output is None or candidate.name == output):
+            if candidate.enabled and (wanted is None or candidate.name == wanted):
                 target = candidate
                 break
         if target is None:
@@ -1017,8 +1180,8 @@ class CosmicSettingsWorkflow(Workflow):
         return self.strip_snapshot(edge="bottom", item_id=item_id, height=height, output=output)
 
     def panel_band(self, *, item_id: str | None = None, height: int | None = None,
-                   output: str | None = None) -> dict[str, Any]:
-        """Read the top panel strip as text, on every enabled output and at a few heights.
+                   output: str | None = None, edge: str = "top") -> dict[str, Any]:
+        """Read one edge strip as text, on every enabled output and at a few heights.
 
         The panel is the out-of-band witness for the time-format and power-applet items: COSMIC draws a
         panel on every output, and the clock in it is what a person checks.  Measured on both COSMIC
@@ -1031,11 +1194,17 @@ class CosmicSettingsWorkflow(Workflow):
         150 % vs 200 %) and the panel's height differs with them, so every enabled output is tried at
         40, 56 and 72 px, all readings are kept, and `text` is the most legible one.  `output` and
         `height` say where it came from, which is what a later pixel comparison needs.
+
+        `edge` picks which edge of the output to read, because the dock item needs the **bottom** band.  It
+        was added after the dock test read the panel instead of the dock: its pixel crop came from the bottom
+        edge while its text came from this method's top-edge crop, so the two halves of one measurement were
+        taken from different strips, and the log printed panel words (`Dec 22, 3:32PM`) as if they were the
+        dock's.
         """
         if not self.outputs:
             self._layout(item_id)
         if not self.outputs:
-            return {"text": None, "note": "no layout: the panel cannot be read"}
+            return {"text": None, "note": "no layout: the strip cannot be read"}
         enabled = [out for out in self.outputs if out.enabled]
         targets = enabled if output is None else [out for out in enabled if out.name == output]
         if not targets:
@@ -1044,19 +1213,20 @@ class CosmicSettingsWorkflow(Workflow):
         readings: list[dict[str, Any]] = []
         for target in targets:
             for band_height in heights:
-                strip, box = self.strip_snapshot(edge="top", item_id=item_id, height=band_height,
+                strip, box = self.strip_snapshot(edge=edge, item_id=item_id, height=band_height,
                                                  output=target.name)
                 if strip is None or box is None or strip.size == 0:
                     continue
                 text = ocr_line(strip, [0, 0, box[2], box[3]]) or ""
                 readings.append({"output": target.name, "box": box, "height": band_height,
-                                 "scale": target.scale, "text": text, "characters": len(text)})
+                                 "edge": edge, "scale": target.scale, "text": text,
+                                 "characters": len(text)})
         if not readings:
             return {"text": None, "note": "no strip could be cropped from any enabled output"}
         best = dict(max(readings, key=lambda reading: reading["characters"]))
         best["readings"] = readings
         if self.artifacts is not None and item_id:
-            self.artifacts.save_detection(item_id, "verify", best, step="panel-band")
+            self.artifacts.save_detection(item_id, "verify", best, step=f"{edge}-band")
         return best
 
     def type_into(self, control: str, text: str, *, item_id: str, submit: str = "enter",

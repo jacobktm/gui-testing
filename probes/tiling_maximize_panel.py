@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
-"""Items 11-14: tiling (Super+Y), maximize (Super+Up), and what each does to the panel's rows.
+"""Items 11-14: tiling (**Super+Y**), maximize (**Super+M**), and what each does to the panel's rows.
 
-Two corrections from the user drove this file: tiling is toggled with **Super+Y**, not by any switch on a
-Settings page, and after *disabling* tiling the checklist **maximizes a window**.  My first probe searched
+Three corrections from the user drove this file: tiling is toggled with **Super+Y**, not by any switch on a
+Settings page; after *disabling* tiling the checklist **maximizes a window**; and the maximize chord is
+**Super+M**, which the compositor's shipped defaults confirm (`/usr/share/cosmic/com.system76.CosmicSettings
+.Shortcuts/v1/defaults`, line 89: `(modifiers: [Super], key: "m"): Maximize`).  My first probe searched
 Desktop -> Window management for a tiling control; it found none, which was true and was the wrong surface.
 
-What the first version of this probe measured on 10.17.90.120 (24.04), and why it is not enough to write
-the tests:
+What an earlier version of this probe measured on 10.17.90.120 (24.04), and why none of it settled the
+items.  Its "maximize" row is **invalid**: it pressed Super+Up, which that same defaults file binds to
+`Focus(Up)` (line 11), so it moved focus and never resized anything.
 
     floating window       [2365, 77, 1032, 852]
     Super+Y -> tiled     [1925, 6, 1912, 1122]     the window reaches the panel's rows
     Super+Y again            back to floating      a toggle, and it writes no config key
-    Super+Up -> maximize        None               the scan lost the window entirely
+    Super+Up -> "maximize"      None               NOT a maximize: Focus(Up), the window kept its size
     "Automatically hide panel"  autohide `OnOverlap` -> `Never`, panel strip 0 px
 
-The `None` is the problem: a window that fills an output has no visible border inside it, and a scan that
-looks for borders cannot see one.  So this version measures the window as **the region that differs from
-the desktop captured before Settings was opened**, one output at a time, and it takes the readings in the
-order the checkboxes do, so the difference between "the switch did nothing" and "nothing was overlapping"
-is visible:
+The `None` in that fourth row was read as "the scan lost the window", and it was really "the window never
+changed".  So this version measures the window as **the region that differs from the desktop captured before
+Settings was opened**, one output at a time, and takes the readings in the order the checkboxes do, so the
+difference between "the switch did nothing" and "nothing was overlapping" is visible:
 
-    floating -> tile -> toggle switch -> tile back -> maximize -> toggle switch -> restore
+    floating -> tile -> toggle switch -> tile back -> maximize (Super+M) -> toggle switch -> restore
 
-Printed at every step: the window's box, `covers_top`, the panel strip's text, and the stored `autohide`
-value.  Everything is restored, including the two auto-hide keys, whose pre-session state on these boxes is
-named explicitly in TARGETS below.
+Printed at every step: the window's box, the output that box lies on, the panel strip's text, and the stored
+`autohide` value.  The output matters: on 24.04 the first enabled output is HDMI-A-1 while the window is on
+eDP-1, and a strip cropped from the wrong screen measures 0 px no matter what the product does.  Everything
+is restored, including both auto-hide keys, whose starting state is **off** (`Never`, the default).
 """
 import sys
 from pathlib import Path

@@ -181,6 +181,38 @@ if [[ -f "$SCRIPT_DIR/scripts/check_imports.py" ]]; then
     fi
 fi
 
+# --- Suite requirements: a missing witness tool stops the run, it does not skew it ---
+# Every suite's witnesses are part of that suite: the Sound items assert on `wpctl get-volume`, the
+# time items on `timedatectl`, the Displays items on `cosmic-randr`, and every text-targeted item on
+# the English OCR pack.  Missing, each one reads as an empty answer - measured twice, once as "the
+# settings page has no words on it" (no tesseract-ocr-eng) and once as "the volume did not change"
+# (no wpctl).  Both looked like product bugs and were found hours into a run.  Checking here costs a
+# dpkg query and turns them into "this box is incomplete" before any evidence is written.
+REQ_LOG="${TMPDIR:-/tmp}/gui-testing-requirements.json"
+if [[ -f "$SCRIPT_DIR/scripts/check_setup.py" ]]; then
+    python3 "$SCRIPT_DIR/scripts/check_setup.py" --suite system76-power --suite cosmic-settings \
+        --json > "$REQ_LOG" 2>&1
+    BLOCKING=$(jq -r '[.missing[] | select(.kind == "tool" or .kind == "config")] | length' \
+        "$REQ_LOG" 2>/dev/null || echo 0)
+    WARNINGS=$(jq -r '[.missing[] | select(.kind == "session")] | length' "$REQ_LOG" 2>/dev/null \
+        || echo 0)
+    if [[ "${BLOCKING:-0}" -gt 0 ]]; then
+        echo "Refusing to start: this box is missing tools the collected suites assert on." >&2
+        jq -r '.missing[] | select(.kind == "tool" or .kind == "config")
+               | "  \(.name): \(.problems | join("; "))\n    why: \(.why)\n    install: \(.install | join(" "))"' \
+            "$REQ_LOG" >&2 2>/dev/null
+        echo "  Fix with: ./setup.sh --update   (or scripts/check_setup.py --install --suite <suite>)" >&2
+        echo "  Full report: $REQ_LOG" >&2
+        exit 1
+    fi
+    if [[ "${WARNINGS:-0}" -gt 0 ]]; then
+        # Not fatal: conftest locates WAYLAND_DISPLAY/XDG_RUNTIME_DIR itself when the socket exists,
+        # which is the normal case for a run started over ssh.
+        echo "WARNING: the desktop session is not fully described by the environment; geometry," >&2
+        echo "         capture and input may resolve the wrong panel. See $REQ_LOG" >&2
+    fi
+fi
+
 # --- Pre-grant screenshot permission on COSMIC (avoids dialog during tests) ---
 if command -v cosmic-screenshot >/dev/null 2>&1; then
     busctl --user call org.freedesktop.impl.portal.PermissionStore \

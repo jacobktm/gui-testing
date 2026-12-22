@@ -322,7 +322,7 @@ def verify(suites: tuple[str, ...] = (), root: Path | None = None) -> dict:
                 problems.append("python module %r not importable in %s" % (module, sys.executable))
         installed = [package for package in requirement.packages if dpkg_installed(package)]
         if problems:
-            entry = {"name": requirement.name, "problems": problems,
+            entry = {"name": requirement.name, "kind": "tool", "problems": problems,
                      "packages_installed": installed, "why": requirement.why,
                      "install": [package for package in requirement.packages
                                  if not dpkg_installed(package)]}
@@ -338,13 +338,15 @@ def verify(suites: tuple[str, ...] = (), root: Path | None = None) -> dict:
                                                for command in requirement.commands}})
 
     if not endpoint.get("complete"):
-        report["missing"].append({"name": "vision endpoint", "problems": [endpoint.get("reason")
-                                       or "host/port/model incomplete"], "why": "every detection "
-                                       "step needs the vision server", "install": []})
+        report["missing"].append({"name": "vision endpoint", "kind": "config",
+                                  "problems": [endpoint.get("reason")
+                                               or "host/port/model incomplete"],
+                                  "why": "every detection step needs the vision server",
+                                  "install": []})
         report["ok"] = False
         report["cannot_run"].append({"name": "vision endpoint", "required": True})
     if not session["has_session"]:
-        report["missing"].append({"name": "session environment",
+        report["missing"].append({"name": "session environment", "kind": "session",
                                   "problems": ["no WAYLAND_DISPLAY or DISPLAY in the environment"],
                                   "why": "geometry, capture and input all resolve the session from "
                                          "the environment", "install": []})

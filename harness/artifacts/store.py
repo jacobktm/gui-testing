@@ -131,6 +131,45 @@ def _next_sequence(directory: Path) -> int:
     return highest + 1
 
 
+def _unserializable_path(payload: object, *, path: str = "$") -> str | None:
+    """The JSON path of the first value `json.dumps` cannot write, or None if all of it can.
+
+    Exists because the bare failure is unreadable.  Measured on 2026-12-22: a COSMIC Settings item
+    died with `TypeError: Object of type Word is not JSON serializable` and nothing in the message
+    said *which* field held the OCR word, so the same bug had to be found in four call sites by
+    reading code.  A path like `$.ocr_line[2]` names the field instead.
+    """
+    if payload is None or isinstance(payload, (str, bool, int, float)):
+        return None
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            found = _unserializable_path(value, path=f"{path}.{key}")
+            if found:
+                return found
+        return None
+    if isinstance(payload, (list, tuple)):
+        for index, value in enumerate(payload):
+            found = _unserializable_path(value, path=f"{path}[{index}]")
+            if found:
+                return found
+        return None
+    return path
+
+
+def _json_text(payload: dict[str, Any], *, item_id: str, phase: str, kind: str) -> str:
+    """Serialize an evidence payload, or say exactly which field is not serializable."""
+    try:
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    except TypeError as error:
+        path = _unserializable_path(payload)
+        raise ArtifactError(
+            f"{kind} payload for {item_id}/{phase} is not JSON serializable"
+            + (f" at {path}" if path else "")
+            + f" ({error}). Convert the value where it is built - a dataclass record has as_dict(),"
+            " a tuple of numbers needs list() - rather than dropping the evidence."
+        ) from error
+
+
 def _derive_status(items: Sequence[dict[str, Any]]) -> str:
     """Roll item statuses up to a run status.
 
@@ -289,7 +328,7 @@ class RunArtifacts:
         name: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> SavedArtifact:
-        text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        text = _json_text(payload, item_id=item_id, phase=phase, kind="detection")
         return self._save_text(
             item_id,
             phase,
@@ -332,7 +371,7 @@ class RunArtifacts:
         step: str = "state",
     ) -> SavedArtifact:
         """Persist a named state document for resume/transition bookkeeping."""
-        text = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+        text = _json_text(state, item_id=item_id, phase=phase, kind="state")
         return self._save_text(item_id, phase, text, kind="state", suffix=".json", step=step, name=None, metadata=None)
 
     def load_state(self, item_id: str, phase: str = "state") -> dict[str, Any] | None:

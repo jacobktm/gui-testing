@@ -17,7 +17,7 @@ from harness.reboot import (
     record_completed,
 )
 
-PROGRAMS = ["system76-power"]
+PROGRAMS = ["system76-power", "cosmic-settings"]
 
 __all__ = [
     "PROGRAMS",
@@ -91,6 +91,8 @@ def _ensure_run(config) -> RunArtifacts:
                     "DISPLAY": os.environ.get("DISPLAY"),
                 },
                 "display": _display_metadata(),
+                "code_digest": _code_digest(),
+                "git": _git_revision(),
             },
         )
     config._gui_run = run
@@ -98,6 +100,74 @@ def _ensure_run(config) -> RunArtifacts:
     # later boot can skip it.
     config._gui_resume_dir = run.run_dir
     return run
+
+
+CODE_DIGEST_DIRS = ("harness", "handlers", "workflows", "scripts")
+CODE_DIGEST_FILES = ("conftest.py", "pytest.ini", "pyproject.toml", "setup.sh", "pytest.sh")
+
+
+def _code_digest() -> dict:
+    """A content digest of the code under test, recorded in every run bundle.
+
+    Measured 2026-12-22: a batch of COSMIC Settings tests failed with an error that had already been
+    fixed locally, because `rsync -a` compared mtimes and skipped the fixed file - the box ran old
+    code while the checkout said otherwise.  A digest in the bundle makes that class of confusion
+    checkable after the fact: two runs that claim the same version either agree or do not.  Test
+    files are included, because a changed assertion changes a verdict just as much as changed code.
+    """
+    import hashlib
+
+    root = _repo_root()
+    files: list[tuple[str, int]] = []
+    for name in CODE_DIGEST_DIRS:
+        base = root / name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            files.append((str(path.relative_to(root)), path.stat().st_size))
+    for name in CODE_DIGEST_FILES:
+        path = root / name
+        if path.is_file():
+            files.append((name, path.stat().st_size))
+    for path in sorted((root / "tests").rglob("*.py")) if (root / "tests").is_dir() else []:
+        if "__pycache__" in path.parts:
+            continue
+        files.append((str(path.relative_to(root)), path.stat().st_size))
+
+    digest = hashlib.sha256()
+    for relpath, size in files:
+        try:
+            payload = (root / relpath).read_bytes()
+        except OSError:
+            digest.update(f"{relpath}:unreadable".encode("utf-8"))
+            continue
+        digest.update(f"{relpath}\0{size}\0{hashlib.sha256(payload).hexdigest()}\n".encode("utf-8"))
+    summary = {"algorithm": "sha256", "files": len(files), "digest": digest.hexdigest()[:16]}
+    print(f"[code] {summary['files']} files, digest {summary['digest']}", flush=True)
+    return summary
+
+
+def _git_revision() -> dict:
+    """The commit this checkout is at, when it is a git checkout.
+
+    The lab boxes hold copies, not clones, so `git` usually reports nothing there - which is exactly
+    why `code_digest` exists.
+    """
+    import subprocess
+
+    try:
+        done = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(_repo_root()),
+                              capture_output=True, text=True, timeout=5)
+    except Exception:
+        return {"available": False}
+    if done.returncode != 0:
+        return {"available": False}
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(_repo_root()),
+                           capture_output=True, text=True, timeout=10)
+    return {"available": True, "commit": done.stdout.strip(),
+            "dirty": bool(dirty.stdout.strip())}
 
 
 def _display_metadata() -> dict:

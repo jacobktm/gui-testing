@@ -164,11 +164,46 @@ run's full output across every boot. See
 <https://github.com/pop-os/cosmic-settings/blob/master/TESTING.md> - 36 checkboxes in 14
 subsections.  The item-by-item map, with the witness for each and the verdicts (28 automatable on
 this box, 3 partial, 3 blocked on a device, 1 needing a detached runner, 1 needing one measurement),
-is in [COSMIC Settings checklist](cosmic-settings-checklist.md).  It has no `tests/` yet: the
-driving primitives are proven outside the framework first, and one checkbox - power mode - is
-already green there, witnessed by `system76-power profile` and `net.hadess.PowerProfiles`.
+is in [COSMIC Settings checklist](cosmic-settings-checklist.md).
 
 Two things this target needs that the system76-power work did not: there is **no accessibility tree
 on COSMIC** (no AT-SPI name on the session bus, `at-spi-dbus-bus.service` inactive), so the loop is
 screenshot + OCR/detection + `dotool`; and clicks must be converted **per output**, because
-`mouseto` normalises to the focused display while a screenshot is the whole layout.
+`mouseto` normalises to the focused display while a screenshot is the whole layout.  Those primitives
+are in the framework now (`harness/display/randr.py`, `harness/gui/{ocr,marks,framediff}.py`,
+`harness/cosmic/{state,rows,capability}.py`), driven by `workflows/cosmic_settings/settings.py`.
+
+### Items with a test, and the half each one actually witnesses
+
+Collection count for `./pytest.sh cosmic-settings`: **13 tests in 5 files**, covering **6 of the 36
+ids**.  "Covered" below means the item's own words are asserted; where a checkbox has several claims,
+the row says which one is proven and the test records the rest as `not witnessed` in its payload, so
+the bundle cannot be read as more than it is.
+
+| item id | test | verdict on 24.04 |
+|---|---|---|
+| `power.mode_applies_and_shows_in_applet` | `test_power_mode.py` × 3 | **passed** - "takes effect" is asserted on `system76-power profile` (the control writes **no config key**, so the daemon is the only witness); the "reflected by top panel applet" half is recorded as not witnessed, because the panel band OCRs to `Workspaces Applications Dec 22, 11:19AM` with no profile word in it.  Radio-group note in the file: clicking *High performance* repaints the *Balanced* ring, 416 px |
+| `appearance.color_mode_applies_per_app_type` | `test_appearance_mode.py` × 2 | **passed** for the mode half: clicking `Light` writes `com.system76.CosmicTheme.Mode/v1/is_dark` (which stores `true`/`false`) and repaints the panel strip; the COSMIC-app and GNOME-app halves are recorded as not witnessed.  The no-op case is asserted too: re-clicking the selected mode writes nothing |
+| `panel.autohide_immediate_with_tiling_on` | `test_panel_autohide.py` × 2 | **passed** for the state half (`com.system76.CosmicPanel.Panel/v1/autohide`, value `OnOverlap`, plus `.../exclusive_zone`); the immediacy half **skipped** - the checkbox's precondition cannot be established, because Desktop -> Window management has no tiling switch in this release, and measured without a covering window the strip changed 0 px |
+| `time.twenty_four_hour_everywhere` | `test_time_format.py` × 2 | **preview half passed, panel half failed** - the toggle writes `com.system76.CosmicAppletTime/v1/military_time` and the preview drops AM/PM in the same capture, while the panel band still read `12:15PM` at 2 s, 20 s and 45 s.  Lock-screen half recorded as not witnessed |
+| `time.seconds_in_preview_and_panel` | `test_time_format.py` | **skipped, gap** - no seconds control on the Date & time page; the words that were read are in the skip reason |
+| `system.hostname_changes` | `test_system_hostname.py` × 3 | **field half passed, system half failed** - the Device name entry takes text (its own row changed 9208 px while typing) and `hostnamectl --static` still answered `pop-os` after Enter, after a blur click and 4 s later.  No Apply control located yet, so the attribution is open and the frames are in the bundle |
+
+Everything the suite learned about where the controls actually live is in
+[the run record](run-record-2026-12-22.md): the sidebar pages are **card lists**, so `24-hour time`,
+`Device name` and `Automatically hide panel` are one level deeper (Date & time, About, Panel), and the
+first probes failed because they asked the card-list pages for them.
+
+### Not yet automated, and what each one needs
+
+| need | items it holds up |
+|---|---|
+| a drag verb that works on a slider or a tile | 15, 17, 19, 20, 31, and the Sound sliders |
+| a maximize verb (no `wmctrl` on COSMIC) | 12, 14, and the tiling-free half of 11 |
+| a paired Bluetooth device near the box | 2, 3, 4 |
+| finger/touchpad events | 27, 28 |
+| a runner that survives its own network being switched off | 1 |
+| an X11 client with global shortcuts | 30 |
+| a measured lock-screen capture | the second half of 32 |
+| an app launcher that can open a named COSMIC app and a named GTK app | the two halves of 7 |
+

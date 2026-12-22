@@ -245,7 +245,8 @@ def find_phrase(words: Iterable[Word], label: str, *, region: Sequence[int] | No
                 seen.add(token)
             else:
                 missing.append(token)
-        results.append({"first": entry, "line": line, "matched": len(seen), "missing": missing})
+        results.append({"first": entry, "line": line, "line_words": [item.word for item in line],
+                        "matched": len(seen), "missing": missing})
     results.sort(key=lambda item: (-item["matched"], -item["first"].conf))
     return [item for item in results if item["matched"] == len(tokens)]
 

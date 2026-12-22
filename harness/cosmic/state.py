@@ -34,6 +34,8 @@ __all__ = [
     "settings_running",
     "snapshot_config",
     "diff_config",
+    "config_key_exists",
+    "read_config_value",
     "run_witness",
     "run_witnesses",
     "witness_changes",
@@ -103,6 +105,29 @@ def snapshot_config(root: Path | str = CONFIG_ROOT) -> dict[str, list[Any]]:
             continue
         state[str(path.relative_to(base))] = [len(data), hashlib.sha1(data).hexdigest()[:12]]
     return state
+
+
+def config_key_exists(root: Path | str, key: str) -> bool:
+    """Whether one named config key exists, for tests that assert on a key by name."""
+    return (Path(root).expanduser() / key).is_file()
+
+
+def read_config_value(root: Path | str, key: str) -> str | None:
+    """The stored value of one config key, or None when the key does not exist.
+
+    COSMIC stores one file per key, so the file's text *is* the value: `is_dark` reads `true`, the
+    wallpaper key reads a list of per-output paths.  Asserting on the value rather than only on the
+    key changing is what lets a test tell "the switch wrote something" from "the switch wrote `true`",
+    and it is how item 9's "does not affect other aspects of the theme" becomes a comparison of two
+    stored values instead of a screenshot.
+    """
+    path = Path(root).expanduser() / key
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
 
 
 def diff_config(before: dict[str, Sequence[Any]], after: dict[str, Sequence[Any]]) -> dict:

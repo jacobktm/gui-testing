@@ -329,7 +329,7 @@ GNOME_READBACK: list[tuple[str, str, str]] = [
 ]
 
 
-def _is_dev_workstation() -> bool:
+def is_dev_workstation() -> bool:
     """True when this machine looks like the workstation the harness is written on.
 
     The standing rule for this project is that framework code is not exercised on the
@@ -338,6 +338,12 @@ def _is_dev_workstation() -> bool:
     measurable rather than remembered, so it uses the same signal scripts/reboot_box.sh
     uses: a global 192.168.* address, which is the workstation's network and never a lab
     test box (those are 10.17.*).  Set GUI_TESTING_ALLOW_LOCAL=1 to override.
+
+    This is a **run gate**, not only an idle-settings guard: `conftest.pytest_configure` also
+    writes the screenshot portal permission and records this machine's graphics mode, and both of
+    those happened on the workstation on 2026-12-21 during a unit-test run that believed it was
+    offline (`pytest tests/test_display_randr.py` reaches the same session machinery).  Nothing in
+    the harness may touch the machine it was written on.
     """
     if os.environ.get("GUI_TESTING_ALLOW_LOCAL") == "1":
         return False
@@ -349,6 +355,10 @@ def _is_dev_workstation() -> bool:
         return False
     return any(line.lstrip().startswith("inet 192.168.")
                for line in (result.stdout or "").splitlines())
+
+
+#: kept for the existing call sites and tests
+_is_dev_workstation = is_dev_workstation
 
 
 def disable_idle() -> dict:

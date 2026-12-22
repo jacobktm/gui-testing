@@ -10,6 +10,13 @@ requires-python = ">=3.11"
 dependencies = [
     "ollama>=0.6",
     "pillow>=11",
+    # Declared rather than pip-installed by hand in setup.sh: harness/gui/set_of_mark.py,
+    # harness/gui/ocr.py, harness/gui/marks.py and harness/display/randr.py all import cv2/numpy,
+    # and an undeclared dependency surfaces as an ImportError halfway through a run.
+    # Measured on the lab boxes 2026-12-21: opencv-python 5.1.0.95 on both, numpy 2.4.6 (22.04)
+    # and 2.5.5 (24.04).
+    "opencv-python>=5.1",
+    "numpy>=2",
 ]
 
 [project.optional-dependencies]

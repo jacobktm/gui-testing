@@ -100,7 +100,19 @@ if [ "$TARGET_PYTHON" == "python3" ]; then
     VENV_PACKAGE="python3-venv"
 fi
 
-REQUIRED_PKGS=(python3-pip "$VENV_PACKAGE" jq libinput-tools python3-gi tesseract-ocr)
+# The OCR language packs are named explicitly rather than left to `tesseract-ocr`'s dependency:
+# measured 2026-12-21, a missing `tesseract-ocr-eng` makes every text-targeted check read an empty
+# page, which looks like the product drawing nothing rather than like a setup gap, and it was
+# discovered mid-run on a COSMIC box.  Both packages exist on 22.04 and 24.04 (measured with
+# dpkg-query on both).
+#
+# Witness binaries for the COSMIC suite (wpctl/pactl/pw-play, nmcli, bluetoothctl, timedatectl,
+# xdg-settings, cosmic-randr) are NOT listed here: their package names differ by release
+# (`pw-play` <- pipewire-bin on 24.04, pipewire-tools on newer; no cosmic-randr on 22.04 at all).
+# `scripts/check_setup.py --install --suite cosmic-settings` resolves the candidate apt actually
+# has on this release, which is the difference between a report and a guess.
+REQUIRED_PKGS=(python3-pip "$VENV_PACKAGE" jq libinput-tools python3-gi tesseract-ocr
+               tesseract-ocr-eng tesseract-ocr-osd)
 
 # dotool is built from source (pinned tag) rather than installed via apt,
 # so pull in its build dependencies instead of the tool package itself.
@@ -194,17 +206,20 @@ elif ! grep -q "include-system-site-packages = true" .venv/pyvenv.cfg; then
     sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' .venv/pyvenv.cfg
 fi
 
-# Enter the venv and (re)install Python dependencies
+# Every Python dependency the harness imports is declared in pyproject.toml, so one editable
+# install is enough.  Until 2026-12-21 OpenCV was installed by an ad-hoc `pip install -U pytest
+# opencv-python` line below instead, which meant `pip install -e .[dev]` on a fresh box produced a
+# venv where `from harness.gui.set_of_mark import ...` failed on `import cv2` - a missing-dependency
+# error arriving as a set-of-mark traceback.  Measured on the lab boxes: opencv-python 5.1.0.95,
+# numpy 2.4.6 (22.04) / 2.5.5 (24.04), pillow 13.0.0.
 . .venv/bin/activate
 if [ "$UPDATE_MODE" == true ]; then
     echo "Update mode: refreshing pip and Python dependencies..."
     python3 -m pip install -U pip
     python3 -m pip install -U -e ".[dev]"
-    python3 -m pip install -U pytest opencv-python
 elif [ ! -f .venv/.deps_installed ]; then
     python3 -m pip install -U pip
     python3 -m pip install -e ".[dev]"
-    python3 -m pip install -U pytest opencv-python
     touch .venv/.deps_installed
 fi
 
@@ -488,5 +503,27 @@ if [ "$NEEDS_RELOGIN" == true ]; then
         sudo reboot
     else
         echo "Skipped. Log out and back in (or reboot) before running the tests."
+    fi
+fi
+
+# ==============================================================================
+# 4. REPORT WHAT THIS BOX STILL CANNOT RUN
+#
+# Setup ending "successfully" is not the same as a box being able to run every item: a suite's
+# witnesses (wpctl, nmcli, cosmic-randr, the English OCR pack) are part of that suite, and when one
+# is absent the item that asserts on it reads an empty answer.  Measured twice: no tesseract eng
+# pack made a COSMIC page read as blank, and no wpctl made a volume item's witness empty.  Printing
+# the gap here, per suite, is what turns those into "box incomplete" instead of "product broken".
+# ==============================================================================
+if [[ -f config.json ]] && jq -e '.llm' config.json >/dev/null 2>&1; then
+    echo "-----------------------------------"
+    echo "Checking suite requirements on this box..."
+    .venv/bin/python3 scripts/check_setup.py --suite system76-power --suite cosmic-settings
+    SETUP_STATUS=$?
+    if [ "$SETUP_STATUS" -ne 0 ]; then
+        echo ""
+        echo "Some required tools are missing (exit $SETUP_STATUS). To install what apt has for this"
+        echo "release: ./setup.sh --update or scripts/check_setup.py --install --suite <suite>."
+        echo "Items whose witnesses are missing report as skipped/unrunnable rather than passing."
     fi
 fi

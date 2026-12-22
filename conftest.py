@@ -288,6 +288,31 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # Refuse to run at all on the machine the harness is written on.  This is first, before
+    # anything below, because everything below has side effects: idle settings, a screenshot
+    # portal permission write (`busctl … SetPermission screenshot … granted`), the recorded
+    # graphics mode, and the sessionfinish restore that can switch it back.  Measured 2026-12-21:
+    # `pytest tests/test_display_randr.py` on the workstation - a file that touches no desktop -
+    # still reached `pytest_configure` and performed the permission write and the graphics-mode
+    # read, because those live in the session machinery and not in the tests.  Unit tests are not a
+    # safe way to run framework code locally either; framework code runs on a lab box.
+    local_workstation = False
+    try:
+        from harness.reboot.idle import is_dev_workstation
+
+        local_workstation = is_dev_workstation()
+    except Exception as error:  # a failed probe must not block a lab box
+        print(f"[local-guard] workstation detection failed, proceeding: {type(error).__name__}: "
+              f"{error}", flush=True)
+    if local_workstation:
+        pytest.exit(
+            "not running here: this machine has a global 192.168.* address, which is the "
+            "workstation the harness is written on, not a lab test box. No settings, permissions "
+            "or power state on this machine will be changed. Run the suite on a test box "
+            "(10.17.*), or set GUI_TESTING_ALLOW_LOCAL=1 if this really is the machine to test on.",
+            returncode=2,
+        )
+
     # Keep the screen from blanking/locking for the duration of the run.
     # Saving is idempotent so a resumed run (fresh process after a reboot)
     # re-applies the settings without clobbering the user's originals.

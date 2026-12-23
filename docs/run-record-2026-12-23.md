@@ -95,10 +95,20 @@ at 10 per item, and `flush_working` moves them into the bundle only for a `faile
 24.04 hostname item above archived **11 entries** for the main test and 4 each for the restore and no-op tests,
 and the `edit-row-failed` path still saves everything when the locator cannot reach an entry.
 
-## Still open
+## Full suite on both boxes, after all of the above
 
-* The full-suite re-run on both boxes, to confirm the artifact change did not disturb the panel/dock, appearance
-  and power items, is recorded at the end of this file once both boxes have run.
+`pytest tests/cosmic-settings -q`, one box at a time (they share the one vision endpoint):
+
+| box | run | result | what each outcome is |
+| --- | --- | --- | --- |
+| 10.17.90.120 (24.04) | `20261223T174628Z-3476fa` | **1 failed, 15 passed, 1 skipped in 17:05** | failed = `test_the_top_panel_clock_follows_the_toggle`, the kept item-32 red; skipped = item 33's seconds gap |
+| 10.17.91.235 (26.04) | `20261223T180402Z-196d4a` | **1 failed, 13 passed, 3 skipped in 17:11** | same single failure, with the same three timed readings (`11:16AM`, `11:17AM`, `11:17AM` at 2 s, 20 s and 45 s); skipped = item 33 plus item 7's two mode halves, whose precondition gap on 26.04 is unchanged (`clicking 'Dark' reported 'Dark'`, `CosmicTheme.Mode/v1/is_dark` still unset) |
+
+So the artifact change did not move a single verdict: the four panel/dock auto-hide items, the power item, the
+session items and all three hostname items are green on both releases, and the only red is the one kept on
+purpose.  The new scratch flush is visible in both logs - `flushed 32 working frame(s) into the bundle
+(failed-call:failed)` for the failing clock test, which is exactly when those frames are wanted - while the
+passing items archive their witnesses by name instead.
 * `locate`'s anchor path (model tells OCR what to look for) has been exercised only when the segmentation came
   back empty; it has never yet been the thing that produced an aim.
 * Still blocked for other reasons: the drag verb (items 15, 17, 19, 20, 31 and the Sound sliders), and the

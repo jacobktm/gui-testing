@@ -177,6 +177,11 @@ are in the framework now (`harness/display/randr.py`, `harness/gui/{ocr,marks,fr
 
 Collection count for `./pytest.sh cosmic-settings`: **17 tests in 6 files**, covering **7 of the 36
 ids** (measured with `pytest tests/cosmic-settings -q --collect-only` on 10.17.90.120, 2026-12-22).
+Whole-suite runs of that collection: `20261223T174628Z-3476fa` on 24.04 - **1 failed, 15 passed, 1 skipped** -
+and `20261223T180402Z-196d4a` on 26.04 - **1 failed, 13 passed, 3 skipped**.  The single failure is the same
+kept red on both boxes (item 32's panel clock, still 12-hour 45 s after the toggle wrote
+`CosmicAppletTime/v1/military_time` while the Settings preview changed); the skips are item 33's missing
+seconds control and, on 26.04 only, item 7's two mode halves.  See `docs/run-record-2026-12-23.md`.
 "Covered" below means the item's own words are asserted; where a checkbox has several claims, the row says
 which one is proven and the test records the rest as `not witnessed` in its payload, so the bundle cannot be
 read as more than it is.

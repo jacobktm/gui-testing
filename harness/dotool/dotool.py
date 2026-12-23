@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import time
 import math
 
@@ -15,10 +16,54 @@ __all__ = [
     "mouse_down",
     "mouse_up",
     "mouseto",
+    "normalize_key",
     "right_click",
     "send_keys",
     "type_text",
 ]
+
+#: dotool speaks **evdev** key names, and a name that is not a physical key is refused with
+#: "dotool: WARNING: impossible key for layout: ..." while doing nothing at all.  In dotoold-pipe mode
+#: that stderr belongs to the daemon, so the harness never sees the refusal: the step is recorded as sent
+#: and no key was pressed.  Measured (22.04, `~/ui_detect_eval/input_layer.py`) and re-measured on
+#: 10.17.91.235 (26.04, run 20261223T170839Z-575caa, where this run happened to print the warning):
+#: `key escape` does nothing, `key esc` works; `key plus` is rejected even though the string is in the
+#: binary, because `+` is a shift position, not a key - characters belong to `type`, keys to `key`.
+KEY_ALIASES = {
+    "escape": "esc", "esc": "esc",
+    "return": "enter", "enter": "enter",
+    "printscreen": "print", "print": "print", "prtsc": "print",
+    "control": "leftctrl", "ctrl": "leftctrl",
+    "alt": "leftalt", "meta": "leftmeta", "super": "leftmeta", "shift": "leftshift",
+    "up": "up", "down": "down", "left": "left", "right": "right",
+}
+
+#: Key names whose behaviour is known on the lab boxes.  A tripwire, not dotool's grammar: an unlisted
+#: name still gets sent, but it is reported, because the alternative is a step that silently did nothing.
+KNOWN_KEYS = {
+    "esc", "enter", "tab", "space", "backspace", "delete", "print", "menu", "up", "down",
+    "left", "right", "home", "end", "pageup", "pagedown", "leftmeta", "rightmeta", "leftctrl",
+    "rightctrl", "leftalt", "rightalt", "leftshift", "rightshift", "f1", "f2", "f3", "f4", "f5",
+    "f13", "minus", "equal", "comma", "period", "slash", "capslock",
+    *(chr(code) for code in range(ord("a"), ord("z") + 1)),
+    *(str(digit) for digit in range(10)),
+}
+
+
+def normalize_key(name: str) -> str:
+    """One requested key name, as dotool will accept it, with any unknown name reported.
+
+    Alias mapping is the fix; the report is the point.  Without it, `key("escape")` in a test reads as
+    "Escape was pressed" while the compositor received nothing - which is exactly how a step can be
+    recorded, reviewed and believed while never having happened.
+    """
+    lowered = (name or "").strip().lower()
+    resolved = KEY_ALIASES.get(lowered, lowered)
+    if resolved not in KNOWN_KEYS:
+        print(f"[dotool] key name {name!r} is not in the measured table (sending {resolved!r} anyway): "
+              f"a name dotool does not know is a silent no-op, so this step may have done nothing",
+              file=sys.stderr, flush=True)
+    return resolved
 
 
 def _calculate_steps(
@@ -86,22 +131,30 @@ def _dotool_send(commands: str, dtproc=None):
 
 
 def send_keys(keys: str, dtproc=None):
+    """Send a dotool script, with every key/keydown/keyup name put through `normalize_key` first."""
     if isinstance(keys, (list, tuple)):
         keys = "\n".join(keys)
-    return _dotool_send(keys, dtproc=dtproc)
+    lines = []
+    for line in str(keys).splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] in ("key", "keydown", "keyup"):
+            lines.append(f"{parts[0]} {normalize_key(parts[1])}")
+        else:
+            lines.append(line)
+    return _dotool_send("\n".join(lines), dtproc=dtproc)
 
 
 def key_down(key: str, dtproc=None):
-    return _dotool_send(f"keydown {key}", dtproc=dtproc)
+    return _dotool_send(f"keydown {normalize_key(key)}", dtproc=dtproc)
 
 
 def key_up(key: str, dtproc=None):
-    return _dotool_send(f"keyup {key}", dtproc=dtproc)
+    return _dotool_send(f"keyup {normalize_key(key)}", dtproc=dtproc)
 
 
 def key(key: str, press: bool = True, dtproc=None):
     if press:
-        return _dotool_send(f"key {key}", dtproc=dtproc)
+        return _dotool_send(f"key {normalize_key(key)}", dtproc=dtproc)
     return key_down(key, dtproc=dtproc)
 
 

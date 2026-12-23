@@ -1,4 +1,5 @@
 from .config import (
+    debug_artifacts,
     llm_config,
     llm_timeout,
     ollama_config,
@@ -7,6 +8,7 @@ from .config import (
 )
 
 __all__ = [
+    "debug_artifacts",
     "llm_config",
     "llm_timeout",
     "ollama_config",

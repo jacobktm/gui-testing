@@ -13,7 +13,9 @@ run() {
     .venv/bin/python "probes/$1.py" > "/tmp/$1.log" 2>&1
     echo "=== $1 exit=$? $(date -u +%FT%TZ)"
 }
+run llm_vision_available       # capability gate: do pixels reach the configured model at all
 run tiling_maximize_panel
 run autohide_order_matters
 run about_edit_affordance
+run som_affordance_loop        # the SoM + multimodal locator, measured against the real About-page row
 echo "=== chain done $(date -u +%FT%TZ)"

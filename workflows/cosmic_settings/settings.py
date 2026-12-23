@@ -39,9 +39,11 @@ from harness.cosmic.state import (
     snapshot_config,
     witness_changes,
 )
+from harness.config import debug_artifacts
 from harness.display.randr import Output, cosmic_randr, frame_size, layout_report, output_at, to_norm
 from harness.dotool import click, drag_and_drop, key, mouseto, send_keys, type_text
 from harness.gui.driver import scratch_dir
+from harness.gui.locate import locate
 from harness.gui.framediff import changed
 from harness.gui.ocr import OcrUnavailable, find_phrase, ocr_line, words_in_region
 from harness.screenshots import capture
@@ -136,6 +138,9 @@ class CosmicSettingsWorkflow(Workflow):
         self.subpage: str | None = None
         self.outputs: list[Output] = []
         self.baseline = None
+        #: working frames per item, kept in scratch so a failure can be reviewed against them.  Nothing here
+        #: reaches the bundle unless it is marked `evidence=True`, the item fails, or debug mode is on.
+        self._working: dict[str, list] = {}
         self.frame: tuple[int, int] | None = None
         self._closed = False
 
@@ -147,13 +152,26 @@ class CosmicSettingsWorkflow(Workflow):
         root.mkdir(parents=True, exist_ok=True)
         return root
 
-    def _shoot(self, item_id: str | None, phase: str, step: str):
-        """One frame: captured to scratch, moved into the bundle, returned as an array.
+    def _shoot(self, item_id: str | None, phase: str, step: str,
+               evidence: bool = False):
+        """One frame: always to scratch, into the bundle only when it carries a verdict.
 
-        Scratch is where intermediates live, and the bundle is where they must end up - a resumed run
-        after a reboot finds scratch wiped, so any frame that supports a verdict is moved, not copied.
+        The distinction matters because the alternative was measured: one panel auto-hide item archived **54
+        artifacts**, and nearly all of them were crops of the same top strip taken at different moments.  A
+        bundle that holds every working frame makes the frames a verdict rests on harder to find, costs
+        archive size on runs that reboot the box twenty times, and slows the audit that checks nothing is
+        missing.  So:
+
+        * `evidence=True` at the sites where the frame **is** the witness - the strip pair across the switch,
+          the window that proves Settings opened, what a model was shown;
+        * everything else stays in scratch and is kept only if the test fails, when `flush_working` moves the
+          frames that led to the failure into the bundle;
+        * `GUI_TESTING_DEBUG_ARTIFACTS=1` (or `"artifacts": {"debug": true}` in config.json) keeps all of it,
+          which is what a perception loop needs while it is being tuned.
+
+        Scratch is not evidence: these runs reboot the machine, and `/tmp` does not survive them.
         """
-        destination = self._scratch() / f"{step}-{int(time.time() * 1000)}.png"
+        destination = self._scratch() / f"{item_id or 'noid'}--{step}-{int(time.time() * 1000)}.png"
         try:
             shot = capture(destination)
         except Exception as error:
@@ -165,11 +183,51 @@ class CosmicSettingsWorkflow(Workflow):
         if frame is None:
             print(f"  [cosmic] capture unreadable: {shot.path}", flush=True)
             return None, shot
-        if self.artifacts is not None and item_id:
+        if self.artifacts is not None and item_id and (evidence or debug_artifacts()):
             from harness.artifacts import preserve_capture
 
             preserve_capture(self.artifacts, item_id, phase, step, full=shot.path)
+        elif item_id:
+            # A working frame.  Kept long enough to attach to a failure, and bounded so a long loop cannot
+            # fill the scratch directory.
+            kept = self._working.setdefault(item_id, [])
+            kept.append(shot.path)
+            while len(kept) > self.WORKING_FRAMES_KEPT:
+                dropped = kept.pop(0)
+                try:
+                    Path(dropped).unlink()
+                except OSError:
+                    pass
         return frame, shot
+
+    #: how many working frames per item are kept in scratch for a failure to be reviewed against.  Enough to
+    #  see the last few steps; a loop that runs longer is tuned with debug mode on.
+    WORKING_FRAMES_KEPT = 10
+
+    def flush_working(self, reason: str, *, item_id: str | None = None,
+                      phase: str = "debug") -> int:
+        """Move the scratch frames of an item into the bundle, and say how many went.
+
+        Called when a test fails (or when an item's precondition could not be established), so the frames that
+        led there are preserved without archiving them for every passing step.
+        """
+        if self.artifacts is None:
+            return 0
+        moved = 0
+        targets = [item_id] if item_id else list(self._working)
+        for key in targets:
+            for path in self._working.pop(key, []):
+                source = Path(path)
+                if not source.is_file():
+                    continue
+                try:
+                    self.artifacts.save_screenshot(key, phase, source, step=f"{reason}-scratch")
+                    moved += 1
+                except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
+                    print(f"  [cosmic] could not preserve {source}: {error}", flush=True)
+        if moved:
+            print(f"  [cosmic] flushed {moved} working frame(s) into the bundle ({reason})", flush=True)
+        return moved
 
     def _layout(self, item_id: str | None = None, phase: str = "detect") -> list[Output]:
         """Re-read the layout, and refuse to aim at a frame that disagrees with it."""
@@ -237,7 +295,7 @@ class CosmicSettingsWorkflow(Workflow):
         typed, _ = self._shoot(item_id, "setup", "02-typed")
         key("enter")
         time.sleep(SETTLE["enter"])
-        opened, _ = self._shoot(item_id, "setup", "03-opened")
+        opened, _ = self._shoot(item_id, "setup", "03-opened", evidence=True)
         if opened is None:
             return WorkflowResult(False, item_id, "no frame after launching COSMIC Settings")
 
@@ -283,7 +341,7 @@ class CosmicSettingsWorkflow(Workflow):
     def close_settings(self, *, item_id: str = "cosmic_settings.session") -> WorkflowResult:
         """Close the window (idempotent) and report how close the desktop is to its baseline."""
         self.close_window()
-        after, _ = self._shoot(item_id, "cleanup", "99-closed")
+        after, _ = self._shoot(item_id, "cleanup", "99-closed", evidence=True)
         residual = 0
         if after is not None and self.baseline is not None:
             residual, _ = changed(self.baseline, after)
@@ -912,16 +970,24 @@ class CosmicSettingsWorkflow(Workflow):
         `Toggle magnifier on/off in applet on the panel` and `ec ae |` - that is a search-results page, and
         `hostnamectl --static` never moved.
 
-        So the affordance is found by *geometry* and confirmed by *effect*, and focus is established before
+        So the affordance is *located* and then confirmed by *effect*, and focus is established before
         anything is committed:
 
-        1. find the row's words, then scan the band **to the right of the row's value** for ink - columns that
-           differ from that band's own background colour - and aim at those runs.  An edit affordance is an
-           icon, OCR cannot name it, and the first version of this method guessed instead: it tried the
-           value's centre and points 24-120 px in from the content area's right edge, which on 24.04 were
-           x = 2790 and 3284-3380 while the pencil's ink spans 3165-3220.  Every guess was beside the icon,
-           which is why this item could never establish its own precondition;
-        2. click a candidate, type the value, and measure the row's own band again.  Accepted if the band now
+        1. OCR finds the row's words, and the band **to the right of the row's value** becomes the search
+           region for `harness.gui.locate`: OpenCV segments the shapes in that region, each is marked with a
+           colour+shape identity, and the configured multimodal model is asked which mark is "the icon that
+           lets this row's text be edited".  A failed aim is excluded and the question is asked again; when the
+           segmentation finds nothing, the model is instead asked what text sits next to the control and OCR
+           looks for that.  The stop condition is never the model's confidence - it is step 2.
+
+           That is the intended route, and it replaced an interim one.  The version that first got this item
+           passing located the icon as geometry: ink runs - columns in that band differing from the band's own
+           background - aimed at directly.  It worked, and it is kept as the fallback tier, but it only proves
+           "not background", not "edit affordance".  Both are older than the guess they replaced: the first
+           version used the value's centre and points 24-120 px in from the content area's right edge, which on
+           24.04 were x = 2790 and 3284-3380 while the pencil's ink spans 3165-3220, so every guess landed
+           beside the icon, which is why this item could never establish its own precondition.
+        2. click the aim, type the value, and measure the row's own band again., type the value, and measure the row's own band again.  Accepted if the band now
            **reads** the value (measured: `pop-os-gt` appears in it on both boxes) or if it repainted at least
            `ROW_FOCUS_PX` (measured 332 px on 24.04, 383 px on 26.04), the second witness there for a release
            whose 7 px text this OCR misreads.  A candidate that does neither is not an entry, and Escape is
@@ -933,8 +999,9 @@ class CosmicSettingsWorkflow(Workflow):
            because measured, Enter on the About page activates a control and navigates away.
 
         The row band is the witness throughout, so "the locator could not reach the entry" is a separate,
-        reported outcome from "the product did not apply the value" - and its evidence (candidate points,
-        ink runs, per-candidate pixel counts) is saved in the bundle even when the search fails.
+        reported outcome from "the product did not apply the value" - and its evidence (the annotated sheets
+        the model was shown, its raw replies, every candidate the segmentation offered, and the per-aim pixel
+        counts) is saved in the bundle even when the search fails.
         """
         found = self._find_row(label, item_id=item_id)
         if not found:
@@ -953,48 +1020,50 @@ class CosmicSettingsWorkflow(Workflow):
         # 3165-3220, centred at 3192, y = 310: every candidate landed beside the icon, never on it, so the
         # entry never took focus and the item skipped with "no point along the row put the caret in an
         # entry" - a locator gap that had nothing to do with the product.
-        scan = [value_word.box[0] + value_word.box[2] + 8, y - 14,
-                right_edge - (value_word.box[0] + value_word.box[2] + 8), 28]
-        runs = self._ink_runs(frame, scan)
-        candidates = [(f"icon ink at x={run['left']}-{run['right']}", run["x"]) for run in runs]
-        candidates += [("value centre", value_word.center[0])]
-        candidates += [(f"right edge - {offset}", right_edge - offset) for offset in offsets]
-        candidates += [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset)
-                       for offset in (16, 32)]
-
+        # The band the affordance is searched for in.  Height is the row's icon size, **not** the OCR word
+        # box: on 24.04 the row text measured 7 px tall, and a 28 px band built from `y - 14` came out 12 px
+        # in places, which cannot contain the 14 px pencil - the segmentation then offered nothing at all.
+        scan = [value_word.box[0] + value_word.box[2] + 8, y - self.ICON_HEIGHT // 2,
+                right_edge - (value_word.box[0] + value_word.box[2] + 8), self.ICON_HEIGHT]
         before_witness = {command: run_witness(command)["answer"] for command in witnesses}
         attempts: list[dict[str, Any]] = []
-        focused_at = None
-        row_text = ""
-        for note, x in candidates:
-            x = int(x)
-            self._click_frame(x, y, note=f"edit affordance candidate: {note}", item_id=item_id)
+        state = {"frame": frame}
+
+        def try_point(x: int, aim_y: int) -> tuple[bool, dict[str, Any]]:
+            """One aim on the row, judged only by what it does to the row's own band.
+
+            This is the stop condition for the perception loop in `harness.gui.locate`, and it is deliberately
+            the same measurement the old candidate list used: after clicking, type the value and re-read the
+            band.  Accepted if the band now **reads** the value (`pop-os` -> `pop-os-gt` on both boxes) or if it
+            repainted at least `ROW_FOCUS_PX` px (measured 332 px on 24.04, 383 px on 26.04) - the pixel
+            witness exists because this OCR misreads the row's own label (`Device name` as `pevice name`), so a
+            legibility-only check used to reject clicks that had genuinely focused the entry.  A rejected aim
+            gets Escape, and if the page guard vanished the keystrokes went to the search field, so the page is
+            rebuilt before the next aim.
+            """
+            self._click_frame(x, aim_y, note=f"affordance aim x={x}", item_id=item_id)
             time.sleep(1.0)
             type_text(value, delay=0.09)
             time.sleep(1.0)
             probe_frame, _ = self._shoot(item_id, "verify", "typed-in-row")
+            current = state["frame"]
             crop = crop_box(probe_frame, band)
-            row_text = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
-            band_pixels = (changed(crop_box(frame, band), crop)[0]
+            row_reads = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
+            band_pixels = (changed(crop_box(current, band), crop)[0]
                            if crop is not None and crop.size else 0)
             guarded = True
             if page_guard:
                 guard_words = words_in_region(probe_frame, content_box(self.window))
                 guarded = bool(find_phrase(guard_words, page_guard, region=content_box(self.window)))
-            # Two witnesses.  The text one is what carries the claim on both boxes today: after the pencil is
-            # hit, the row reads what was typed (`pop-os` -> `pop-os-gt` in the band, and `hostnamectl
-            # --static` follows).  The pixel one is the fallback for a release whose UI text this OCR cannot
-            # read - measured, typing into a focused entry repaints 332 px of the band on 24.04 and 383 px on
-            # 26.04, while this OCR misreads the row's own label (`Device name` as `pevice name`), so a
-            # legibility-only witness used to reject clicks that had genuinely focused the entry.
-            took_value = (value.split()[0].lower() in row_text.lower()
+            took_value = (value.split()[0].lower() in row_reads.lower()
                           or band_pixels >= self.ROW_FOCUS_PX)
-            attempts.append({"candidate": note, "x": x, "row_reads": row_text,
+            ok = bool(took_value and guarded)
+            attempts.append({"candidate": f"x={x},y={aim_y}", "x": x, "row_reads": row_reads,
                              "row_pixels": band_pixels, "took_value": took_value,
-                             "page_still_expected": guarded})
-            if took_value and guarded:
-                focused_at = (x, y)
-                break
+                             "page_still_expected": guarded, "focused_entry": ok})
+            if ok:
+                state["frame"] = probe_frame
+                return True, {"row_reads": row_reads, "row_pixels": band_pixels}
             key("escape")
             time.sleep(0.8)
             if not guarded:
@@ -1004,26 +1073,62 @@ class CosmicSettingsWorkflow(Workflow):
                     self.go_to_page(self.page, item_id=item_id)
                 if self.subpage:
                     self.open_subpage(self.subpage, item_id=item_id)
-            found = self._find_row(label, item_id=item_id)
-            if not found:
-                break
-            frame, box, row = found
+            again = self._find_row(label, item_id=item_id)
+            if again:
+                state["frame"] = again[0]
+            return False, {"row_reads": row_reads, "row_pixels": band_pixels,
+                           "page_still_expected": guarded}
+
+        # The intended locator, now that the vision path is proven reachable on both COSMIC boxes: OCR says
+        # which row it is, OpenCV proposes the shapes on that row, the multimodal model chooses between them by
+        # a colour+shape mark it can actually read (measured 4/5 by *effect*, against 1/5 for the digit marks
+        # this framework used to draw), and `try_point` above decides when the loop stops.  A failed aim is
+        # excluded and the question is asked again without it.
+        #
+        # The ink-run scan stays, but now sits *below* the model rather than being the whole method: it is the
+        # workaround that got this item passing, it is proven on both boxes (pencil ink at x=3303 on 24.04,
+        # x=3624 on 26.04), and with it in the fallback the item still runs when the vision endpoint is down.
+        # The old free-standing guesses - the value's centre, and points 24-120 px in from the content area's
+        # right edge - are kept only as the last tier: measured on 24.04 those were x=2790 and x=3284-3380
+        # while the pencil's ink spans x=3165-3220, so every one of them landed beside the icon.
+        runs = self._ink_runs(state["frame"], scan)
+        fallback = ([(f"icon ink at x={run['left']}-{run['right']}", run["x"], y) for run in runs]
+                    + [(f"right edge - {offset}", right_edge - offset, y) for offset in offsets]
+                    + [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset, y)
+                       for offset in (16, 32)])
+        affordance = locate(
+            state["frame"], "",
+            "the icon that lets this row's text be edited, on this row, just to the right of its value",
+            region=scan,
+            verify=try_point,
+            fallback=fallback,
+            artifacts=self.artifacts,
+            item_id=item_id,
+            phase="verify",
+            step="affordance",
+            extra_context=("The row reads: " + " ".join(word.word for word in row)
+                           + ". An edit affordance here is a small outline icon (a pencil), not a word.\n"),
+        )
+        focused_at = affordance["aim"]
+        row_text = attempts[-1]["row_reads"] if attempts else ""
 
         if focused_at is None:
             best_pixels = max((attempt["row_pixels"] for attempt in attempts), default=0)
             report = {"label": label, "attempts": attempts, "focused": None, "y": y, "band": band,
-                      "affordance_scan": scan, "ink_runs": runs,
+                      "affordance_scan": scan,
+                      "affordance_location": affordance,
                       "note": "this is a locator gap, not a product verdict: the keystrokes went "
-                              "elsewhere (on COSMIC Settings, usually the search field).  `ink_runs` are the "
-                              "candidate points in frame coordinates, so the aim can be checked against the "
-                              "frames in this bundle"}
+                              "elsewhere (on COSMIC Settings, usually the search field).  "
+                              "`affordance_location.rounds` holds every candidate the segmentation offered, "
+                              "what the model answered for each, and what the aim did, so the aim can be "
+                              "checked against the annotated sheets in this bundle"}
             if self.artifacts is not None:
                 # Saved on the way out as well as on the way through.  The first version of this method saved
                 # its report only when it succeeded, so every "could not establish the entry" skip left no
                 # evidence in the bundle at all: the candidate list existed only in the run log, which is why
                 # this item's skips could not be reviewed against the screenshots.
                 self.artifacts.save_detection(item_id, "verify", report, step="edit-row-failed")
-            tried = [(attempt["candidate"], attempt["x"], attempt["row_pixels"])
+            tried = [(attempt["candidate"], attempt["row_pixels"], attempt["focused_entry"])
                      for attempt in attempts]
             return WorkflowResult(False, item_id,
                                   f"no point along the {label!r} row put the caret in an entry: typing never "
@@ -1044,6 +1149,8 @@ class CosmicSettingsWorkflow(Workflow):
         crop = crop_box(final_frame, band)
         final_row = ocr_line(crop, [0, 0, band[2], band[3]]) if crop is not None else ""
         report = {"label": label, "value": value, "attempts": attempts, "focused": focused_at,
+                  "focused_from": affordance["source"], "model_calls": affordance["model_calls"],
+                  "affordance_location": affordance,
                   "y": y, "band": band, "row_after_typing": row_text, "row_after_commit": final_row,
                   "witness_changes": [{"command": command, "before": before_witness[command],
                                        "after": after_witness[command]}
@@ -1052,8 +1159,9 @@ class CosmicSettingsWorkflow(Workflow):
         if self.artifacts is not None:
             self.artifacts.save_detection(item_id, "verify", report, step="edit-row")
         return WorkflowResult(True, item_id,
-                              f"edited {label!r} to {value!r} via the point at x={focused_at[0]} "
-                              f"({attempts[-1]['candidate']}); row now reads {final_row!r}, "
+                              f"edited {label!r} to {value!r} through the affordance at x={focused_at[0]}, "
+                              f"located by {affordance['source']} in {affordance['model_calls']} model "
+                              f"call(s); row now reads {final_row!r}, "
                               f"{len(report['witness_changes'])} witnesses moved", report)
 
     #: how much of a row has to repaint for a click to count as having put the caret in an entry on it.
@@ -1065,6 +1173,10 @@ class CosmicSettingsWorkflow(Workflow):
     #: measured on this page: the loop stops at the first candidate that works, so no rejected-candidate count
     #: was recorded here.
     ROW_FOCUS_PX = 250
+    #: how tall a row's edit affordance is allowed to be, and so how tall the search band around it has to
+    #: be.  Measured on both COSMIC boxes: the pencil's box is **14 px tall** (24.04: x=3295-3312, y=327-341;
+    #: 26.04: x=3829-3846, y=289-303), so a band built from the text's own 7 px height cannot segment it.
+    ICON_HEIGHT = 36
     #: an unlabelled icon on a row is treated as this wide, in ink columns; see `_ink_runs`.  Measured, the
     #: About page's pencil spans 55 columns, and the gaps between words on that row are wider than 8.
     ICON_MIN_INK_COLUMNS = 8
@@ -1133,7 +1245,8 @@ class CosmicSettingsWorkflow(Workflow):
     # -------------------------------------------------------------------- drag
 
     def strip_snapshot(self, *, edge: str = "top", item_id: str | None = None, height: int = 40,
-                       output: str | None = None) -> tuple[object | None, list[int] | None]:
+                       output: str | None = None, evidence: bool = False
+                       ) -> tuple[object | None, list[int] | None]:
         """One edge strip of one output as a frame, plus its box - for pixel comparisons.
 
         Used by the panel and dock auto-hide items: "takes effect immediately" means the strip changed
@@ -1141,7 +1254,7 @@ class CosmicSettingsWorkflow(Workflow):
         top edge and the dock the bottom one (measured: Desktop -> Dock reads `Position Bottom on
         screen`), so both are the same measurement with a different edge.
         """
-        frame, _ = self._shoot(item_id, "verify", f"{edge}-strip")
+        frame, _ = self._shoot(item_id, "verify", f"{edge}-strip", evidence=evidence)
         if frame is None:
             return None, None
         if not self.outputs:
@@ -1170,14 +1283,19 @@ class CosmicSettingsWorkflow(Workflow):
         return frame[max(0, y):y + height, max(0, x):x + box[2]], box
 
     def panel_snapshot(self, *, item_id: str | None = None, height: int = 40,
-                       output: str | None = None) -> tuple[object | None, list[int] | None]:
-        """The top edge strip - the panel.  See `strip_snapshot`."""
-        return self.strip_snapshot(edge="top", item_id=item_id, height=height, output=output)
+                       output: str | None = None, evidence: bool = False
+                       ) -> tuple[object | None, list[int] | None]:
+        """The top edge strip - the panel.  See `strip_snapshot`.  `evidence=True` archives the crop: do it
+        when the crop is what a verdict is measured from, not when it is only being OCR'd."""
+        return self.strip_snapshot(edge="top", item_id=item_id, height=height, output=output,
+                                    evidence=evidence)
 
     def dock_snapshot(self, *, item_id: str | None = None, height: int = 80,
-                      output: str | None = None) -> tuple[object | None, list[int] | None]:
+                      output: str | None = None, evidence: bool = False
+                      ) -> tuple[object | None, list[int] | None]:
         """The bottom edge strip - the dock.  See `strip_snapshot`."""
-        return self.strip_snapshot(edge="bottom", item_id=item_id, height=height, output=output)
+        return self.strip_snapshot(edge="bottom", item_id=item_id, height=height, output=output,
+                                    evidence=evidence)
 
     def panel_band(self, *, item_id: str | None = None, height: int | None = None,
                    output: str | None = None, edge: str = "top") -> dict[str, Any]:

@@ -40,8 +40,44 @@ Implements element detection and annotation:
 from harness.gui.set_of_mark import generate_set_of_mark, detect_element_coords
 ```
 
-- `generate_set_of_mark(image_path)` - Detect UI elements and create annotated image with labels
+- `generate_set_of_mark(image_path, mark_style=..., ...)` - Detect UI elements and annotate them; `mark_style="number"` draws the digit labels the function has always drawn, `mark_style="color"` labels each candidate with a **colour and a shape**, which is the form a vision model can actually read (see "What an id has to look like" below)
 - `detect_element_coords(image_path, target_description, llm=None)` - Get coordinates for target; `llm` is a configured LLM client from `harness.llm_client` (defaults to the provider selected in config.json)
+- `parse_mark_answer(raw, ids)` / `parse_number_answer(raw)` / `answer_segment(raw)` - read a model reply against the ids that were actually offered, reading only the part of the reply that states the answer
+
+### Locating an unnamed control (`harness.gui.locate`)
+
+The piece the checklist actually needs: COSMIC puts an **icon** on an editable row and no word on the screen
+says "edit", so no OCR search can find it.
+
+```python
+from harness.gui.locate import locate
+
+where = locate(
+    frame, frame_path,
+    "the icon that lets this row's text be edited, just to the right of its value",
+    region=scan_band,                    # OCR says which row; this is where to look
+    verify=my_effect_check,              # the only stop condition
+    fallback=[("ink at x=3297-3309", 3303, 327)],   # a proven geometric locator, tried last
+    artifacts=artifacts, item_id="system.hostname_changes",
+    max_model_calls=2, max_rounds=3,
+)
+# where == {"aim": [3304, 335], "source": "model", "model_calls": 1, "rounds": [...], ...}
+```
+
+It is a loop, not one question, because both halves fail in ways that are measurable at runtime:
+
+| condition | what the loop does |
+| --- | --- |
+| segmentation offers one candidate and OCR can name its neighbour | aim at it, no model call spent |
+| several candidates | mark them with colour+shape ids and ask the model which one is the target |
+| **no** candidates | ask the model for the **text next to** the control, then OCR for that text; widen the region for the next round |
+| the aim's effect check fails | exclude that aim and ask again without it |
+| the endpoint is down or refuses | try the caller's `fallback` points, so a locator gap is reported as a locator gap |
+
+`verify(x, y)` performs the action and reports `(ok, detail)`.  It is the stop condition because a pick is
+scored by **the effect of its click near the aim**, never by IoU against a box: measured in
+`~/ui_detect_eval` (RESULTS.md #18), two picks that named the wrong id landed 82 px and 27 px away *on the
+same control* - a hit for clicking, a miss for IoU.
 
 ### Screenshots (`harness.screenshots`)
 
@@ -65,6 +101,16 @@ from harness.dotool import click, mouseto, type_text, key
 ```
 
 Works on both X11 and Wayland via uinput.
+
+Key names go through `normalize_key` first.  dotool speaks **evdev** names and refuses anything else with
+`dotool: WARNING: impossible key for layout: ...` on stderr - which in `dotoold` pipe mode belongs to the
+daemon, so the harness never sees the refusal and the step is recorded as if the key had been pressed.
+Measured twice: `key escape` does nothing and `key esc` works; `key plus` is rejected even though the string
+is in the binary, because `+` is a shift position (`type +` produces it).  So `KEY_ALIASES` maps the names
+everyone types out of habit (`escape`, `return`, `ctrl`, `super`) onto the ones that exist, and any name
+outside the measured `KNOWN_KEYS` table is printed as a warning rather than passed through quietly.  The
+harness's own `key("escape")` was one of those silent no-ops: `edit_row` sent Escape between candidate aims
+and nothing reached the compositor.
 
 ### Coordinates (`harness.gui.coords`)
 
@@ -175,15 +221,42 @@ Two related measurements, both from `~/ui_detect_eval` on the test box:
 
 ### 2. Annotation
 
-The annotated image shows numbered boxes/labels over detected elements.
+The annotated image shows boxes over detected elements, each carrying an identity: a digit (`mark_style
+="number"`) or a colour+shape pair (`mark_style="color"`).
+
+#### What an id has to look like (measured)
+
+This is not cosmetic.  Digit labels are drawn at 0.4 scale, about 10 px tall, which is roughly a third of one
+~28 px vision patch: OCR reads such a label back **4 times in 30**, and on three click-proven targets the
+digit-labelled arms answered the id 0-1 times out of 3 against a 0.10 chance baseline - they were guessing.
+Colour+shape ids scored 3/3 and 4/5 by *effect* in two replications, and the two wrong ones landed on the same
+control anyway.  A coarse grid localises well (2/2 against 0.01 chance) but its 160 px cell is the wrong click
+point, so nothing here offers cells.  Cost follows the mark: a colour sheet is 47-274 s and 5.4k-23.5k
+completion tokens per pick, against 2.8-30.6 s for a numeric one, so colour marks are for the picks where being
+right matters.
+
+A shape glyph is only drawn when the shape is part of the id.  Filling a dot into every colour-only mark
+invited shape words that named nothing, and the model's answer had to be thrown away (26.04, run
+`20261223T170356Z-f55d7c`: ids `red`/`green`/`blue`, reply `green rectangle`, and the green box *was* the
+pencil).
 
 ### 3. LLM Query
 
-The LLM is asked to identify which numbered element matches the description:
+The model is asked which marked element matches a description.  Two rules, both from failures:
+
+* **the target has to be in the question.**  `ask_vlm_for_element` used to send fixed text asking "which
+  element is currently selected or highlighted", while `target_description` was stored in the artifact and
+  never sent.  A locator that looked available was only ever able to answer one radio-group question.
+* **ask for the answer on its own line.**  The prompt ends with `PICK_INSTRUCTION`: one sentence of reasoning,
+  then a final `PICK: <colour> [<shape>]` line, and only that line is parsed.  Measured on the About page's
+  Device name row (run `20261223T170839Z-575caa`): the model reasoned correctly - "a green square button
+  containing a white icon ... consistent with a stylized pencil" - and concluded `green pencil`, but its
+  reasoning also mentioned "the red box", and a substring search over the whole reply called that ambiguous.
+  Parsing the answer segment turned the same reply into the right click.
 
 ```
-Which numbered element in this image is the "Power Mode" dropdown?
-Answer with just the number.
+Which ONE of these boxes is: the icon that lets this row's text be edited?
+Reply in two parts: one short sentence of reasoning, then a final line exactly `PICK: <colour>` ...
 ```
 
 ### 4. Coordinate Extraction

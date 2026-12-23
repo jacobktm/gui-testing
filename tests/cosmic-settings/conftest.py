@@ -29,8 +29,28 @@ def cosmic(pytestconfig):
     yield report
 
 
+#: nodeids whose test failed or skipped, recorded by the hook below so the fixture can decide whether the
+#: working frames are worth keeping
+_problem_outcomes: dict[str, list[str]] = {}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Remember failed and skipped phases.
+
+    Working frames stay in scratch for a passing test - one panel item archived 54 files when every capture
+    was kept, almost all of them crops of the same strip.  A failure or a precondition skip is the opposite
+    case: the frames that led there are the whole point of the run, so the fixture flushes them into the
+    bundle for exactly those outcomes.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if report.outcome in ("failed", "skipped"):
+        _problem_outcomes.setdefault(item.nodeid, []).append(f"{report.when}:{report.outcome}")
+
+
 @pytest.fixture
-def settings(artifacts, cosmic):
+def settings(artifacts, cosmic, request):
     """One open COSMIC Settings window, closed whatever the test does to it."""
     from harness.cleanup import register_cleanup
 
@@ -43,6 +63,9 @@ def settings(artifacts, cosmic):
     closed = workflow.close_settings(item_id="cosmic_settings.session")
     if not closed.success:
         print(f"[cosmic] settings window still running after teardown: {closed.summary}", flush=True)
+    problems = _problem_outcomes.get(request.node.nodeid)
+    if problems:
+        workflow.flush_working("failed-" + "-".join(problems))
 
 
 # --------------------------------------------------------------------------- auto-hide starting state

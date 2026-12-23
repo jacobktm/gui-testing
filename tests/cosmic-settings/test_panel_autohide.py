@@ -111,14 +111,15 @@ def _pixels(first, second):
     return changed(first, second)[0] if first is not None and second is not None else None
 
 
-def _strip(settings, *, item_id: str, output: str | None = None):
+def _strip(settings, *, item_id: str, output: str | None = None, evidence: bool = False):
     """The panel's own strip, and the words it reads - both from one output.
 
     `output` is the output the window is on (`window_output`).  Reading the first enabled output instead is
     what made the 24.04 dock item measure 0 px: the window was on eDP-1 and the strip was cropped from
     HDMI-A-1, a screen the window never overlapped, so a correct switch looked like a broken one.
     """
-    strip, box = settings.panel_snapshot(item_id=item_id, height=STRIP_HEIGHT, output=output)
+    strip, box = settings.panel_snapshot(item_id=item_id, height=STRIP_HEIGHT, output=output,
+                                         evidence=evidence)
     band = settings.panel_band(item_id=item_id, height=STRIP_HEIGHT, output=output)
     text = band.get("text") or ""
     return strip, box, text, any(word in text.lower() for word in PANEL_WORDS)
@@ -165,18 +166,21 @@ def test_the_switch_writes_a_value_and_the_shell_does_not_restart(settings, pane
 
 def _flip_pair(settings, *, item_id: str, output: str | None = None) -> dict:
     """Auto-hide off, window state already established: click on, screenshot; click off, screenshot."""
-    before_strip, box, before_text, before_words = _strip(settings, item_id=item_id, output=output)
+    before_strip, box, before_text, before_words = _strip(settings, item_id=item_id,
+                                                  output=output, evidence=True)
     pid_before = run_witness(PANEL_PID)["answer"]
 
     assert _set_value(settings, ON, item_id=item_id), (
         f"{LABEL!r} could not put {AUTOHIDE} at {ON!r}")
     time.sleep(VALIDATE_AFTER_S)
-    on_strip, _, on_text, on_words = _strip(settings, item_id=item_id, output=output)
+    on_strip, _, on_text, on_words = _strip(settings, item_id=item_id, output=output,
+                                        evidence=True)
 
     assert _set_value(settings, OFF, item_id=item_id), (
         f"{LABEL!r} could not return {AUTOHIDE} to {OFF!r}")
     time.sleep(VALIDATE_AFTER_S)
-    off_strip, _, off_text, off_words = _strip(settings, item_id=item_id, output=output)
+    off_strip, _, off_text, off_words = _strip(settings, item_id=item_id, output=output,
+                                         evidence=True)
 
     return {"box": box,
             "before_text": before_text, "before_words": before_words,

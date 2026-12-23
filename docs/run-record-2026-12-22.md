@@ -298,6 +298,14 @@ Item 36 measured as follows: the pencil's ink run was **x 3297-3309, centred 330
 band, and `hostnamectl --static` answered `pop-os` -> `pop-os-gt` on both boxes, then back to `pop-os` from the
 test's own restore.
 
+**Corrected 2026-12-23, see `docs/run-record-2026-12-23.md`.**  The 26.04 figure is not the pencil: x 3619-3666
+is the row's **value text** `pop-os`, and the pencil on that release is at **x 3829-3846, centred 3837**.  The
+ink-run locator aimed at the text, and the text is itself clickable, which is why the item passed anyway.  The
+24.04 figure is the pencil, because that release lays the row out the other way round.  Two more statements in
+this section were written before they were checked: the aims were not separated by an Escape that reached the
+compositor (`key("escape")` is a dotool no-op; `key esc` is the name that exists), and the pass is now produced
+by the multimodal locator rather than by ink runs.
+
 Final box state after the runs, read back rather than assumed: `Panel/v1/autohide = Never`,
 `Dock/v1/autohide = Never`, `hostnamectl --static = pop-os`, `pgrep -x cosmic-settings` empty on both.
 

@@ -102,7 +102,7 @@ def _ensure_run(config) -> RunArtifacts:
     return run
 
 
-CODE_DIGEST_DIRS = ("harness", "handlers", "workflows", "scripts")
+CODE_DIGEST_DIRS = ("harness", "handlers", "workflows", "scripts", "probes")
 CODE_DIGEST_FILES = ("conftest.py", "pytest.ini", "pyproject.toml", "setup.sh", "pytest.sh")
 # Shell as well as Python.  The shell under `scripts/` decides what a run does - the session gate,
 # the launch chain, the permission grant - but this digest globs `*.py`, so changing one of them

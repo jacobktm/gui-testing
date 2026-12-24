@@ -23,7 +23,7 @@ fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Everything that decides a verdict, in the same order conftest._code_digest hashes it.
-DIGEST_PATHS=(harness handlers workflows scripts tests conftest.py pytest.ini pyproject.toml setup.sh pytest.sh)
+DIGEST_PATHS=(harness handlers workflows scripts probes tests conftest.py pytest.ini pyproject.toml setup.sh pytest.sh)
 
 for host in "$@"; do
     echo "== $host"

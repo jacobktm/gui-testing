@@ -55,17 +55,19 @@ from workflows.cosmic_settings import CosmicSettingsWorkflow  # noqa: E402
 ITEM = "cosmic.stale_repaint"
 #: pages worth sweeping, in the order they are reachable.  A page that will not open is reported and skipped;
 #: an unprobed page is a page where the bug was not looked for.
-PAGES = ("time", "system", "desktop", "network", "sound", "input", "display", "appearance")
-#: page keys whose sidebar label was measured to read differently.  `go_to_page` navigates by the OCR word,
-#: and on both boxes the sidebar reads **`Displays`**, not `Displays`'s singular: the sweep's first runs lost
-#: that page to `sidebar label 'display' not readable`, with the word list printed right beside it.
+PAGES = ("time", "system", "desktop", "network", "sound", "input", "displays", "appearance")
+#: `go_to_page` takes the page **key**, and looks up both the sidebar word to OCR (SIDEBAR_LABELS) and
+#: the id the daemon stores (PAGE_IDS).  Passing the sidebar word instead navigates correctly and then
+#: fails the witness: measured on 10.17.90.120 on 2026-12-24, `go_to_page("Displays")` clicked the real
+#: row, changed 92217 px and made `active_page` read `display`, but compared that against the literal
+#: 'Displays' and reported "not reachable".  This sweep's label list did exactly that, so the Displays
+#: page - item 17's page - had never been swept at all.
 #: sub-pages whose names are measured, from the items that already navigate to them.  They are where the
 #: selection rows actually live: the top level of `time` offers `Date & time`, and it is the Date & time
 #: page that reads `Time zone > Time America/Denver`.  A sweep that never went in found 0 openable rows on
 #: that page - which is what the first run of this probe measured, and it says nothing about the bug.
 SUBPAGES = {"time": ("Date & time",), "system": ("About",), "desktop": ("Panel", "Dock"),
             "input": ("Keyboard", "Touchpad")}
-PAGE_LABELS = {"display": ["Displays", "Display"]}
 #: rows are probed only if they end in this token, which is what COSMIC draws on a row that opens something
 OPEN_MARK = ">"
 MAX_ROWS_PER_PAGE = 6
@@ -152,12 +154,7 @@ def main() -> int:
     results = []
     if do_settings:
         for page in pages:
-            nav = None
-            for label in PAGE_LABELS.get(page, [page]):
-                nav = workflow.go_to_page(label, item_id=ITEM)
-                if nav.success:
-                    page = label.lower()
-                    break
+            nav = workflow.go_to_page(page, item_id=ITEM)
             if not nav.success:
                 # Say what the sidebar did read, so an unreachable page is reviewable rather than a mystery:
                 # on 26.04 this probe reported `sidebar label 'display' not readable` for two pages, and the

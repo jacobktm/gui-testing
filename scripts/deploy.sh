@@ -40,11 +40,18 @@ for host in "$@"; do
 import hashlib, pathlib
 root = pathlib.Path('.')
 paths = '''${DIGEST_PATHS[*]}'''.split()
+# Same suffix set and same ordering as conftest._code_digest, or the two numbers mean different
+# things: conftest._digest_dir_files is the definition this mirrors.
+SUFFIXES = ('.py', '.sh')
+def dir_files(base):
+    if not base.is_dir():
+        return []
+    return sorted(p for p in base.rglob('*') if p.suffix in SUFFIXES and '__pycache__' not in p.parts)
 files = []
 for name in paths:
     base = root / name
     if base.is_dir():
-        files += [p for p in sorted(base.rglob('*.py')) if '__pycache__' not in p.parts]
+        files += dir_files(base)
     elif base.is_file():
         files.append(base)
 digest = hashlib.sha256()
@@ -55,11 +62,16 @@ PY")"
     local_digest="$(python3 - "$REPO" "${DIGEST_PATHS[@]}" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
+SUFFIXES = ('.py', '.sh')
+def dir_files(base):
+    if not base.is_dir():
+        return []
+    return sorted(p for p in base.rglob('*') if p.suffix in SUFFIXES and '__pycache__' not in p.parts)
 files = []
 for name in sys.argv[2:]:
     base = root / name
     if base.is_dir():
-        files += [p for p in sorted(base.rglob("*.py")) if "__pycache__" not in p.parts]
+        files += dir_files(base)
     elif base.is_file():
         files.append(base)
 digest = hashlib.sha256()

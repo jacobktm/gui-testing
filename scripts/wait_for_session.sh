@@ -53,7 +53,15 @@ fi
 # The output names are preceded by SGR escapes (`\x1b[1mHDMI-A-1\x1b[0m (enabled)`), so an anchored
 # `^[A-Za-z]+-` grep matches nothing and the line prints empty - which it did on both boxes on
 # 2026-12-24, making a healthy two-output session look like it had no outputs at all.
-echo "outputs: $(cosmic-randr list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E '\(enabled\)' | sed 's/ (enabled)//' | tr '\n' ' ')"
+#
+# The positions go with the names, because a GUI run's every coordinate assumes the layout the box is
+# supposed to have, and a test that drags display tiles can leave it otherwise: found holding
+# `HDMI-A-1 (0,0) / eDP-1 (0,1080)`, a vertical stack, after tests that had only ever moved between two
+# horizontal layouts.  The next capture read 1920x2280 instead of 3840x1200, and the frames it produced
+# were uninterpretable.
+arrangement="$(cosmic-randr list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+    | awk '/^[A-Za-z0-9_.-]+ \(/ {name=$1} /Position:/ {print name"@"$2}' | tr '\n' ' ')"
+echo "outputs: ${arrangement:-none}"
 
 # `cosmic-screenshot` takes no output path.  Measured on 2026-12-24 against cosmic-screenshot
 # 1.12.0~1797951932: `--help` lists --interactive, --modal, --notify and -s/--save-dir, and

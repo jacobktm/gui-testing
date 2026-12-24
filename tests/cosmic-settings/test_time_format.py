@@ -37,6 +37,7 @@ import time
 import pytest
 
 from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, read_config_value, run_witness)
+from harness.dotool import key
 
 pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
 
@@ -210,10 +211,15 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
 #: from what the screen draws, not from the checklist's wording.
 APPLET_PAGE = "Date & time applet"
 SECONDS_ROW = "Seconds"
-#: the time applet's own store.  The seconds key's name is what the first pass of this test has to
-#: discover, so the assertion is about the store, and the discovered key goes in the evidence.
-APPLET_STORE = "com.system76.CosmicAppletTime/v1"
-CLOCK_SECONDS = re.compile(r"\b\d{1,2}:\d{2}:\d{2}\b")
+#: the key the row writes, named by measuring rather than guessing: toggling the row on 2026-12-24 left
+#: `com.system76.CosmicAppletTime/v1/show_seconds = false` on both lab boxes.  Before that toggle the key
+#: did not exist on a fresh install at all, since COSMIC stores a key only once it differs from its default.
+SECONDS_KEY = "com.system76.CosmicAppletTime/v1/show_seconds"
+CLOCK_SECONDS = re.compile(r"\d{1,2}:\d{2}:\d{2}(?![\d:])")
+#: Why the trailing `(?![\d:])` instead of `\\b`: the preview draws its clock as `3:18:36PM`, with no space
+#: before the meridiem, and `\\b` after the digits demands a non-word character - so a pattern that looked
+#: correct rejected a clock that was showing seconds.  Measured on 10.17.90.120 on 2026-12-24, where the
+#: assertion failed on the string `December 24, 2026 at 3:18:36PM`.
 
 
 @pytest.fixture
@@ -230,12 +236,82 @@ def applet_page(settings, clock_page):
     return sub
 
 
-def _seconds_shown(settings, item_id: str) -> dict:
-    """Where a seconds field is being shown right now: the page's own preview and the top panel."""
-    preview = settings.content_words(item_id=item_id).get("text", "")
-    band = settings.panel_band(item_id=item_id)
-    return {"preview": preview, "preview_seconds": bool(CLOCK_SECONDS.search(preview)),
-            "panel": band.get("text"), "panel_seconds": bool(CLOCK_SECONDS.search(band.get("text") or ""))}
+def _seconds_state() -> str:
+    """`show_seconds` as the store states it: "true" or "false".
+
+    COSMIC writes one file per key only once a value differs from the default, so an untouched box has no
+    such file at all - measured, the fresh 24.04 install listed only `first_day_of_week` and
+    `military_time`.  Absent is read as "false" because that is what the box was showing: a panel clock of
+    `Dec 24, 11:52`, no seconds field, on a machine where the key did not exist.
+    """
+    stored = read_config_value(CONFIG_ROOT, SECONDS_KEY)
+    if stored is None:
+        return "false"
+    return "true" if "true" in stored.lower() else "false"
+
+
+def _set_seconds(settings, on: bool, *, item_id: str) -> dict:
+    """Put `show_seconds` where the caller wants it, witnessed by the stored value, not by pixels.
+
+    Two attempts, because the state not moving after one click has been measured here and leaving the box in
+    the wrong state is worse than one more click: it makes the next test's precondition wrong, which is how a
+    run starts reporting things that never happened.  The return value says how many clicks it took.
+    """
+    start = _seconds_state()
+    wanted = "true" if on else "false"
+    clicks, last = 0, None
+    current = start
+    while current != wanted and clicks < 2:
+        # The row lives on the applet's pane, and a caller may be here after closing that pane to read
+        # something else - which is how a cleanup click lands on the parent page, changes nothing, and leaves
+        # the box in the wrong state for every later test.  So the pane is opened when its row is not on
+        # screen, and the word is the thing that says whether it is.
+        here = settings.content_words(item_id=item_id).get("text", "")
+        if SECONDS_ROW.lower() not in here.lower():
+            settings.open_subpage(APPLET_PAGE, item_id=f"{item_id}.pane")
+        last = settings.act(SECONDS_ROW, item_id=f"{item_id}.click{clicks}",
+                            config_roots=(CONFIG_ROOT, STATE_ROOT))
+        clicks += 1
+        current = _seconds_state()
+    return {"from": start, "to": current, "clicked": bool(clicks), "clicks": clicks,
+            "reachable": (last.success if last else None), "result": last}
+
+
+def _close_pane(settings, *, item_id: str) -> dict:
+    """Close the applet's pane, and prove it by the parent page's clock line coming back.
+
+    The pane **covers** the Date & time page's preview: measured on 2026-12-24, with the pane open the
+    content words hold no clock text at all (`oe time applet Date & > Close Date & time ...`), while the
+    same page without the pane reads `December 24, 2026 at 2:02PM`.  A preview assertion made while the pane
+    is open can therefore only ever fail, which is exactly what the first version of this test did.
+    """
+    clicked = settings.act("Close", item_id=item_id, config_roots=())
+    text = settings.content_words(item_id=item_id).get("text", "")
+    how = "Close row" if clicked.success else "Escape"
+    if not (CLOCK_12.search(text) or CLOCK_24.search(text)):
+        key("esc")
+        time.sleep(1.0)
+        text = settings.content_words(item_id=item_id).get("text", "")
+        how = "Escape"
+    return {"closed_by": how, "preview_text": text}
+
+
+def _reopen_pane(settings, *, item_id: str) -> bool:
+    """Open the applet's pane again, and check by its own row word rather than by the open's witness.
+
+    `open_subpage`'s witness is "the content words changed", which says nothing useful about a pane that may
+    already be open, so the row word is the thing to look for.
+    """
+    settings.open_subpage(APPLET_PAGE, item_id=item_id)
+    text = settings.content_words(item_id=item_id).get("text", "")
+    return SECONDS_ROW.lower() in text.lower()
+
+
+def _restore_seconds(settings, wanted_state: str, *, item_id: str) -> None:
+    """Put the store back the way it was found, and say out loud when that did not happen."""
+    back = _set_seconds(settings, wanted_state == "true", item_id=item_id)
+    if back["to"] != wanted_state:
+        print(f"[time] WARNING: {SECONDS_KEY} left at {back['to']!r}, was {wanted_state!r}", flush=True)
 
 
 def test_the_applet_page_names_a_seconds_row(settings, applet_page):
@@ -249,64 +325,87 @@ def test_the_applet_page_names_a_seconds_row(settings, applet_page):
     text = content.get("text", "")
     if SECONDS_ROW.lower() not in text.lower():
         pytest.skip(f"the {APPLET_PAGE!r} page shows no {SECONDS_ROW!r} row; words read: {text[:300]!r}")
-    settings.artifacts.record_test(
-        SECONDS, "passed", f"{APPLET_PAGE!r} offers a {SECONDS_ROW!r} row",
+    settings.artifacts.record_item(
+        SECONDS, status="passed", summary=f"{APPLET_PAGE!r} offers a {SECONDS_ROW!r} row",
         metadata={"subpage_opened_by": applet_page.summary, "words": text[:300]})
 
 
-def test_toggling_the_seconds_row_changes_the_settings_preview(settings, applet_page):
-    """First half of item 33, asserted as a **change** rather than as "on", because the default is measured.
+def test_the_seconds_row_writes_the_time_applets_key(settings, applet_page):
+    """The row's meaning, witnessed in the store: on screen `Seconds`, in the store `show_seconds`.
 
-    The key's name is discovered here, not assumed: the assertion is that the toggle wrote something in
-    the time applet's store, and the keys it touched are recorded so the next version of this test can
-    name one.
+    This is the level the assertion should live at once the key is known - a click aimed by the row's word,
+    and a verdict read out of the file the applet owns.
     """
-    before = _seconds_shown(settings, SECONDS)
-    flipped = False
+    start = _seconds_state()
+    move = _set_seconds(settings, start != "true", item_id=SECONDS)
     try:
-        result = settings.act(SECONDS_ROW, item_id=SECONDS, config_roots=(CONFIG_ROOT, STATE_ROOT))
-        flipped = result.success
-        assert result.success, (
-            f"the {SECONDS_ROW!r} row could not be toggled: {result.summary}; "
-            f"hover_only={result.data.get('hover_only')}")
-
-        keys = [key for diff in result.data["config_diff"].values()
-                for key in diff["appeared"] + diff["changed"]]
-        assert any(APPLET_STORE in key for key in keys), (
-            f"the {SECONDS_ROW!r} row wrote nothing under {APPLET_STORE}; touched {keys}")
-
-        after = _seconds_shown(settings, f"{SECONDS}.after")
-        assert after["preview_seconds"] != before["preview_seconds"], (
-            f"the Settings preview's seconds field did not change when {SECONDS_ROW!r} was toggled "
-            f"({before['preview_seconds']} -> {after['preview_seconds']}).  Before: "
-            f"{before['preview'][:180]!r}  After: {after['preview'][:180]!r}")
-        result.data["seconds_keys_touched"] = keys
-        result.data["preview_before"] = before["preview"][:180]
-        result.data["preview_after"] = after["preview"][:180]
+        assert move["reachable"], (
+            f"the {SECONDS_ROW!r} row on the {APPLET_PAGE!r} pane could not be clicked: {move} - the pane's "
+            f"rows are `Date`, `Day of week` and `Seconds` in a column at x 1142")
+        assert move["to"] != move["from"], (
+            f"clicking {SECONDS_ROW!r} left {SECONDS_KEY} at {move['to']!r}, so the aim did not reach a "
+            f"switch - the pane's rows are `Date`, `Day of week` and `Seconds` at x 1142")
     finally:
-        if flipped:
-            back = settings.act(SECONDS_ROW, item_id=f"{SECONDS}.revert",
-                                config_roots=(CONFIG_ROOT, STATE_ROOT))
-            restored = _seconds_shown(settings, f"{SECONDS}.restored")
-            if restored["preview_seconds"] != before["preview_seconds"]:
-                print(f"[cosmic] WARNING: the seconds setting was not put back ({back.summary}); "
-                      f"{APPLET_STORE} may need clearing by hand", flush=True)
+        _restore_seconds(settings, start, item_id=f"{SECONDS}.restore")
 
 
-def test_toggling_the_seconds_row_changes_the_top_panel(settings, applet_page):
-    """Second half of item 33: the panel shows the same thing the preview does.
+def test_seconds_appear_in_the_settings_preview(settings, applet_page):
+    """First half of item 33: the Date & time page's preview gains a seconds field.
 
-    Its own test, for the reason item 32's split exists: on this UI the preview has followed a time-format
-    change while the panel did not, and one test covering both would report that as "seconds are broken"
-    instead of naming the half that is broken.
+    The pane is closed before the preview is read, for the reason in `_close_pane`.  And a page that shows
+    no clock at all is reported as this test's own limit rather than as a product fault, because the
+    assertion below is only meaningful once a clock has been read from it.
     """
-    before = _seconds_shown(settings, SECONDS)
-    flipped = False
+    start = _seconds_state()
+    # The precondition is established, not trusted.  Without this, one test that failed between setting the
+    # switch and restoring it makes the next one read a box that is already showing seconds, and the verdict
+    # becomes a record of what the previous test did - which is what happened on 2026-12-24 when an earlier
+    # test's cleanup could not reach its row and this test skipped for that reason alone.
+    _set_seconds(settings, False, item_id=f"{SECONDS}.preview-off")
+    move = _set_seconds(settings, True, item_id=f"{SECONDS}.preview-on")
+    try:
+        assert move["to"] == "true", (
+            f"could not get {SECONDS_KEY} to read true: {move} - the row is on the {APPLET_PAGE!r} pane, so "
+            f"a pane that did not open or closed early shows this as a row that cannot be reached")
+        pane = _close_pane(settings, item_id=f"{SECONDS}.preview-close")
+        text = pane["preview_text"]
+        if not (CLOCK_12.search(text) or CLOCK_24.search(text)):
+            pytest.skip(
+                f"no clock preview could be read on the Date & time page after closing the pane "
+                f"(tried {pane['closed_by']}), so this half cannot be judged; words: {text[:240]!r}")
+        assert CLOCK_SECONDS.search(text), (
+            f"{SECONDS_KEY} reads true, the page is showing a clock, and that clock has no seconds field: "
+            f"{text[:240]!r}.  Drawn by: {run_witness(VERSION_QUERY)['answer']}")
+    finally:
+        # The row lives on the pane, and this test closed the pane to read the preview, so the pane has to be
+        # opened again before the setting can be put back.  Forgetting that leaves the box showing seconds
+        # for every later test, which is how one test's cleanup becomes the next test's wrong precondition.
+        if not _reopen_pane(settings, item_id=f"{SECONDS}.preview-reopen"):
+            print(f"[time] WARNING: the {APPLET_PAGE!r} pane could not be reopened, so {SECONDS_KEY} may be "
+                  f"left at {move['to']!r} instead of {start!r}", flush=True)
+        _restore_seconds(settings, start, item_id=f"{SECONDS}.preview-restore")
+
+
+def test_seconds_appear_in_the_top_panel(settings, applet_page):
+    """Second half of item 33, in its own test for the reason item 32's halves are split.
+
+    On this UI a time-format change has followed in the preview while the panel did not, so one test
+    covering both would report "seconds are broken" and name the wrong half.  The pointer nudge is here for
+    the other half of the same discipline: "not updated" and "not redrawn" are different bugs, and a nudge
+    cannot dirty the comparison (the cursor never appears in a capture, measured), so a seconds field that
+    only shows after a move is the stale-repaint class, not a broken setting.
+    """
+    start = _seconds_state()
+    before = settings.panel_band(item_id=SECONDS, evidence=True)
+    before_text = before.get("text") or ""
+    move = _set_seconds(settings, True, item_id=f"{SECONDS}.panel-on")
     readings: list[dict] = []
     try:
-        result = settings.act(SECONDS_ROW, item_id=SECONDS, config_roots=(CONFIG_ROOT, STATE_ROOT))
-        flipped = result.success
-        assert result.success, f"the {SECONDS_ROW!r} row could not be toggled: {result.summary}"
+        assert move["to"] == "true", (
+            f"could not get {SECONDS_KEY} to read true: {move}")
+        if CLOCK_SECONDS.search(before_text):
+            pytest.skip(f"the panel already shows seconds ({before_text!r}) while {SECONDS_KEY} reads "
+                        f"{start!r}, so this box cannot show the change this test looks for")
 
         elapsed = 0
         for wait in PANEL_GRACE_SECONDS:
@@ -316,18 +415,33 @@ def test_toggling_the_seconds_row_changes_the_top_panel(settings, applet_page):
             text = band.get("text") or ""
             readings.append({"after_seconds": wait, "text": text,
                              "seconds": bool(CLOCK_SECONDS.search(text))})
-            if CLOCK_SECONDS.search(text) != before["panel_seconds"]:
-                result.data["panel_readings"] = readings
+            if CLOCK_SECONDS.search(text):
                 return
 
-        versions = run_witness(VERSION_QUERY)["answer"]
+        box = before.get("box") or [0, 0, 0, 0]
+        settings.nudge_pointer(box[0] + box[2] // 2, box[1] + box[3] + 30)
+        time.sleep(1.0)
+        nudged = settings.panel_band(item_id=f"{SECONDS}.panel+nudge", evidence=True)
+        nudged_text = nudged.get("text") or ""
+        readings.append({"after_seconds": elapsed, "text": nudged_text,
+                         "seconds": bool(CLOCK_SECONDS.search(nudged_text)),
+                         "after_pointer_nudge": True})
+        mechanism = (
+            "the strip shows seconds **after a pointer nudge**, so the value reached the applet and only the "
+            "damage is missing - the stale-repaint class, measured across this UI"
+            if CLOCK_SECONDS.search(nudged_text) else
+            "a pointer nudge changes nothing either, so the applet is not applying the value at all")
         pytest.fail(
-            f"the top panel's seconds field did not change within {PANEL_GRACE_SECONDS[-1]} s of toggling "
-            f"{SECONDS_ROW!r}: it read {before['panel']!r} before and {readings[-1]['text']!r} after, while "
-            f"the preview read {before['preview'][:120]!r}.  Drawn by: {versions}.  Strip crops of every "
-            f"reading are in this bundle under {SECONDS}.")
+            f"{SECONDS_KEY} reads true and {PANEL_GRACE_SECONDS[-1]} s later the panel still reads "
+            f"{readings[-2]['text']!r} (it read {before_text!r} before the switch).  {mechanism}.  Drawn by: "
+            f"{run_witness(VERSION_QUERY)['answer']}.  Strip crops of every reading are in this bundle under "
+            f"{SECONDS}.  Readings: {readings}")
     finally:
-        result.data["panel_readings"] = readings
-        if flipped:
-            settings.act(SECONDS_ROW, item_id=f"{SECONDS}.revert2",
-                         config_roots=(CONFIG_ROOT, STATE_ROOT))
+        try:
+            settings.artifacts.record_item(
+                SECONDS, summary=f"{SECONDS_KEY}={move['to']}; panel: "
+                                 f"{[entry['text'] for entry in readings]}",
+                metadata={"readings": readings, "stored_before": start})
+        except Exception as error:                        # noqa: BLE001 - bookkeeping decides no verdict
+            print(f"[time] could not record the panel readings: {error}", flush=True)
+        _restore_seconds(settings, start, item_id=f"{SECONDS}.panel-restore")

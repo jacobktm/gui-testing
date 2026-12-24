@@ -204,12 +204,41 @@ opacity row was reported as "no word matching '100' was read".  `dotool --help` 
 Whether a control is **below the fold** or **not on the page at all** changes a verdict, and before this
 there was no way to ask the question.
 
-### A green test's failure path was a `NameError`
+### `pytest.sh` could die without saying anything
 
-`tests/cosmic-settings/test_time_format.py` called `run_witness(...)` twice, on the failure paths of two
-tests that pass on this box, and never imported it.  Anyone trying to reproduce the panel finding on a box
-where it *does* reproduce would have gotten a stack trace instead of the finding.  Fixed.  The general
-shape is worth keeping: an assertion message is code that runs once a year, on the day it matters most.
+`pytest.sh --setup-only` over ssh printed **nothing at all** and exited 1.  `bash -x` showed where: the
+preflight line
+
+```bash
+python3 scripts/check_setup.py --suite system76-power --suite cosmic-settings --json > "$REQ_LOG" 2>&1
+```
+
+runs under `set -euo pipefail`, and `check_setup.py` exits 1 whenever anything required is absent.  So the
+script stopped at the line whose whole purpose is to *report* what is absent — and it stopped in exactly the
+case the "not fatal" warning branch below it was written for, an ssh session with no `WAYLAND_DISPLAY`
+(`missing = [{"name": "session environment", ... "no WAYLAND_DISPLAY or DISPLAY in the environment"}]`).
+The JSON is now read and the status ignored, so the report it was written to produce is produced.
+
+This was not a lab accident: the same hole blocks the system76-power suite on a fresh box, because the
+privileged helper and its sudoers rule are installed further down the same script, past the line that died.
+
+### A `NameError` on a path no test takes
+
+Two of them reached a lab box on 2026-12-24, both invisible to `py_compile`:
+
+* `tests/cosmic-settings/test_time_format.py` called `run_witness(...)` on the failure path of two tests
+  that **pass** on this box.  Anyone trying to reproduce the panel finding on a box where it does reproduce
+  would have got a stack trace instead of the finding.
+* `workflows/cosmic_settings/settings.py` called `wheel(...)` from the scroll verb added that same day.
+
+`scripts/check_names.py` now asks the one question that catches this class — *which global names does this
+file read without ever binding?* — using `symtable` rather than a hand-rolled `ast` walk, so parameters,
+comprehension scopes, `with`/`for`/`except` targets and a closure's free variables are not mistaken for
+missing imports.  It runs in `pytest.sh`'s preflight and is deliberately not fatal: a name installed at
+runtime is legal Python, and a preflight must never be able to stop a measurement run on a false positive.
+
+**The pattern worth keeping is the first one.**  A green test's failure path is code that runs once a year,
+on the day it matters most, and this harness had never exercised any of it.
 
 ## Item 33's control was one level deeper than the search
 
@@ -232,11 +261,23 @@ are worth keeping, because both looked like blockers at the time:
   same call read `17 033 px, 25 new words`.  A first click that changes nothing is real, so
   `open_subpage` now re-reads and re-aims once, which also means a row that moved is aimed at where it is.
 
-Item 33 therefore went from "skipped, gap" to three tests: the sub-page names a `Seconds` row; toggling it
-changes the Settings preview's seconds field; toggling it changes the top panel's.  The key's name is
-discovered rather than assumed — the assertion is that something was written under
-`com.system76.CosmicAppletTime/v1`, and the keys touched are recorded so the next version of the test can
-name one.
+A third thing the first version of these tests got wrong, and it was the test's fault and not the product's:
+**the pane covers the Date & time page's preview.**  With the pane open the content words hold no clock text
+at all, while the same page without the pane reads `December 24, 2026 at 2:02PM`.  An assertion about the
+preview made with the pane open therefore cannot pass, which is what the first preview test did.  It closes
+the pane now - by the `Close` word the pane itself draws, with Escape as a fallback and the clock line
+coming back as the witness that it worked.
+
+The key the row writes was found by diffing rather than guessed:
+`com.system76.CosmicAppletTime/v1/show_seconds`.  It does not exist on a freshly installed box, because
+COSMIC stores a key only once it differs from its default, so "absent" is read as the default and that
+reading is stated in the code rather than assumed: the fresh box showed a panel clock with no seconds field
+and no such file.
+
+Item 33 therefore went from "skipped, gap" to four tests: the pane names a `Seconds` row; that row writes
+`show_seconds`; with the key true the Date & time page's preview shows a seconds field; with it true the top
+panel does, measured at 2 s, 20 s and 45 s and then once more after a pointer nudge, so "the value did not
+arrive" and "the value arrived and was not drawn" are told apart rather than conflated.
 
 ## Also fixed while working on this page
 

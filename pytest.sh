@@ -190,8 +190,13 @@ fi
 # dpkg query and turns them into "this box is incomplete" before any evidence is written.
 REQ_LOG="${TMPDIR:-/tmp}/gui-testing-requirements.json"
 if [[ -f "$SCRIPT_DIR/scripts/check_setup.py" ]]; then
+    # `|| true` is load-bearing.  check_setup.py exits 1 when anything required is absent, and under
+    # `set -e` that used to kill pytest.sh with **no output at all** - measured on 2026-12-24, running
+    # `pytest.sh --setup-only` over an ssh session that had no WAYLAND_DISPLAY, which is precisely the
+    # case the "not fatal" WARNING branch below was written for.  The report is still read; only the
+    # exit status is ignored.
     python3 "$SCRIPT_DIR/scripts/check_setup.py" --suite system76-power --suite cosmic-settings \
-        --json > "$REQ_LOG" 2>&1
+        --json > "$REQ_LOG" 2>&1 || true
     BLOCKING=$(jq -r '[.missing[] | select(.kind == "tool" or .kind == "config")] | length' \
         "$REQ_LOG" 2>/dev/null || echo 0)
     WARNINGS=$(jq -r '[.missing[] | select(.kind == "session")] | length' "$REQ_LOG" 2>/dev/null \
@@ -210,6 +215,23 @@ if [[ -f "$SCRIPT_DIR/scripts/check_setup.py" ]]; then
         # which is the normal case for a run started over ssh.
         echo "WARNING: the desktop session is not fully described by the environment; geometry," >&2
         echo "         capture and input may resolve the wrong panel. See $REQ_LOG" >&2
+    fi
+fi
+
+# --- Names a file reads but never binds ---------------------------------------------------------
+# A py_compile pass proves the text parses, and nothing more.  Two NameErrors reached a lab box on
+# 2026-12-24 after minutes of GUI work had been spent reaching the line: a witness call on the failure
+# path of a passing test, and the wheel primitive the scroll verb had just started using.  Printed, not
+# fatal: a name installed at runtime is legal Python, and a preflight must not be able to stop a
+# measurement run on a false positive.
+if [[ -f "$SCRIPT_DIR/scripts/check_names.py" ]]; then
+    NAMES_LOG="${TMPDIR:-/tmp}/gui-testing-names.log"
+    python3 "$SCRIPT_DIR/scripts/check_names.py" "$SCRIPT_DIR/harness" "$SCRIPT_DIR/workflows" \
+        "$SCRIPT_DIR/tests" "$SCRIPT_DIR/probes" "$SCRIPT_DIR/scripts" "$SCRIPT_DIR/conftest.py" \
+        > "$NAMES_LOG" 2>&1 || true
+    if grep -q "never bound" "$NAMES_LOG"; then
+        echo "WARNING: names read without being bound (a NameError waiting on an unexercised path):" >&2
+        grep "never bound" "$NAMES_LOG" | sed 's/^/  /' >&2
     fi
 fi
 

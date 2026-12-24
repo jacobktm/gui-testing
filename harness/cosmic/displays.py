@@ -29,6 +29,7 @@ sheet, with the compositor's answer as the only stop condition.
 from __future__ import annotations
 
 import subprocess
+import time
 from typing import Any, Sequence
 
 from ..display.randr import cosmic_randr, enabled_outputs

@@ -41,7 +41,8 @@ from harness.cosmic.state import (
 )
 from harness.config import debug_artifacts
 from harness.display.randr import Output, cosmic_randr, frame_size, layout_report, output_at, to_norm
-from harness.dotool import click, drag_and_drop, key, mouseto, send_keys, type_text
+from harness.dotool import (click, drag_and_drop, key, mouseto, send_keys, type_text,
+                            wheel)
 from harness.gui.driver import scratch_dir
 from harness.gui.locate import locate
 from harness.gui.framediff import changed

@@ -39,6 +39,17 @@ CLOCK_24 = re.compile(r"\b([01]?\d|2[0-3]):\d{2}\b")
 #: how long to give the panel before calling it stale.  15 s was measured; the applet repaints on the
 #: minute at worst, so this covers a tick plus slack.
 PANEL_GRACE_SECONDS = (2, 20, 45)
+#: The one machine where this item is known to pass is the user's own workstation - also Pop!_OS 24.04 -
+#: reported on 2026-12-23: "toggling 24 hour time on this machine works as expected".  Its versions were read
+#: statically from /var/lib/dpkg/status (nothing is run on that machine), and they are **older builds of the
+#: same release** than the lab box's: panel 1795553130~7e3dc12 and settings 1795559883~33991c1, against the
+#: box's 1796686839~5e11c96 and 1796414287~5a98461.  So this is a regression inside 24.04, not a difference
+#: between releases, and the build window is the useful part of the finding.
+GOOD_ON = ("cosmic-panel 1.12.0~1795553130~24.04~7e3dc12",
+           "cosmic-settings 1.12.0~1795559883~24.04~33991c1")
+#: which release drew the panel, recorded with any verdict about it
+VERSION_QUERY = ("dpkg-query -W -f='${binary:Package} ${Version}\n' cosmic-settings cosmic-panel "
+                 "cosmic-panel-applet 2>/dev/null | tr '\n' ' '")
 
 
 @pytest.fixture
@@ -116,14 +127,14 @@ def test_the_preview_follows_the_toggle_and_writes_one_key(settings, clock_page)
 
 
 def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
-    """The top-panel half of item 32, measured at three elapsed times.
+    """The top-panel half of item 32, measured at three elapsed times, plus one after a pointer nudge.
 
     Kept separate from the preview test on purpose: on 24.04 the preview followed and the panel did
     not, and a single test would have reported that as "24-hour time is broken" instead of naming the
     half that is broken.
     """
     _normalize_to_twelve(settings, "before the panel assertions")
-    before_panel = settings.panel_band(item_id=TWENTY_FOUR)
+    before_panel = settings.panel_band(item_id=TWENTY_FOUR, evidence=True)
     assert CLOCK_12.search(before_panel.get("text") or ""), (
         f"before-state was not a 12-hour panel clock: {before_panel.get('text')!r}")
 
@@ -142,15 +153,43 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
         for wait in PANEL_GRACE_SECONDS:
             time.sleep(wait - elapsed)
             elapsed = wait
-            band = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+{wait}")
-            readings.append({"after_seconds": wait, "text": band.get("text")})
+            band = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+{wait}", evidence=True)
+            readings.append({"after_seconds": wait, "text": band.get("text"),
+                             "output": band.get("output"), "box": band.get("box"),
+                             "height": band.get("height")})
             if not CLOCK_12.search(band.get("text") or ""):
                 result.data["panel_readings"] = readings
                 return
 
+        # Is the strip not *updated*, or not *redrawn*?  Those are different bugs, and the user's other
+        # report - COSMIC controls that only draw after the pointer moves - predicts the second one.  One
+        # extra reading settles it: nudge the pointer a few pixels on the desktop just below the clock, then
+        # read the strip again.  A move cannot dirty the comparison (the cursor sprite never appears in a
+        # capture, measured), and if the clock was only lacking damage, it turns 24-hour right here.
+        box = readings[-1].get("box") or [0, 0, 0, 0]
+        nudge = settings.nudge_pointer(box[0] + box[2] // 2, box[1] + box[3] + 30)
+        time.sleep(1.0)
+        nudged = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+nudge", evidence=True)
+        readings.append({"after_seconds": elapsed, "text": nudged.get("text"),
+                         "output": nudged.get("output"), "box": nudged.get("box"),
+                         "height": nudged.get("height"), "after_pointer_nudge": True})
+        followed_after_move = not CLOCK_12.search(nudged.get("text") or "")
+
+        # Versions go with the claim: "the panel does not follow the toggle" is worth reporting as a
+        # regression only if it is known which cosmic-settings and cosmic-panel drew the strip.  Every
+        # reading is archived as a strip crop for the same reason - the verdict is about the drawn text,
+        # and this UI's OCR misreads small text elsewhere (`Device name` -> `pevice name`).
+        versions = run_witness(VERSION_QUERY)["answer"]
+        mechanism = (
+            "the strip redraws 24-hour **after a pointer nudge**, so the value reaches the applet and only "
+            "the damage is missing - the same stale-repaint class as the dropdown report"
+            if followed_after_move else
+            "a pointer nudge changes nothing either, so the applet is not applying the value at all")
         pytest.fail(
             f"the top panel still reads 12-hour {PANEL_GRACE_SECONDS[-1]} s after the toggle, "
-            f"although {MILITARY_KEY} was written and the Settings preview changed: {readings}")
+            f"although {MILITARY_KEY} was written and the Settings preview changed. {mechanism}. "
+            f"Drawn by: {versions}. Known good, same release, older builds: {' '.join(GOOD_ON)}. "
+            f"Strip crops of every reading are in this bundle. Readings: {readings}")
     finally:
         result.data["panel_readings"] = readings
         if toggled:

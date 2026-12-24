@@ -45,7 +45,9 @@ from harness.dotool import click, drag_and_drop, key, mouseto, send_keys, type_t
 from harness.gui.driver import scratch_dir
 from harness.gui.locate import locate
 from harness.gui.framediff import changed
-from harness.gui.ocr import OcrUnavailable, find_phrase, ocr_line, words_in_region
+from harness.gui.ocr import (OcrUnavailable, find_phrase, ocr_line, read_words,
+                         words_in_region)
+from harness.gui.slider import read_track
 from harness.screenshots import capture
 from harness.workflows.base import Workflow, WorkflowResult
 
@@ -71,6 +73,13 @@ SIDEBAR_LABELS = {
 #: how long to let the desktop settle after each kind of input, measured on the 24.04 box: shorter
 #: waits made the launcher drop typed characters and made windows appear after the "opened" frame.
 SETTLE = {"launcher": 1.8, "type": 2.2, "enter": 3.2, "click": 1.6, "control": 2.0, "close": 2.0}
+
+
+def _overlaps(a: Sequence[int], b: Sequence[int]) -> bool:
+    """Whether two OpenCV boxes `[x, y, w, h]` overlap at all."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return not (ax + aw < bx or bx + bw < ax or ay + ah < by or by + bh < ay)
 
 
 def _crop(frame, box: Sequence[int]):
@@ -1298,7 +1307,8 @@ class CosmicSettingsWorkflow(Workflow):
                                     evidence=evidence)
 
     def panel_band(self, *, item_id: str | None = None, height: int | None = None,
-                   output: str | None = None, edge: str = "top") -> dict[str, Any]:
+                   output: str | None = None, edge: str = "top",
+                   evidence: bool = False) -> dict[str, Any]:
         """Read one edge strip as text, on every enabled output and at a few heights.
 
         The panel is the out-of-band witness for the time-format and power-applet items: COSMIC draws a
@@ -1345,7 +1355,555 @@ class CosmicSettingsWorkflow(Workflow):
         best["readings"] = readings
         if self.artifacts is not None and item_id:
             self.artifacts.save_detection(item_id, "verify", best, step=f"{edge}-band")
+        # Geometry of what was read, so a claim about the panel can be checked against a number and not only
+        # against a picture: the height of the strip and the height of the text drawn in it.  The panel size
+        # slider is supposed to change both, and *which way* they move is the difference between "the control
+        # works" and "the control is inverted" - on 2026-12-23 a move that wrote `size=S` and slid the handle
+        # toward `Small` was reported by the watcher as the desktop getting **bigger**.
+        heights, y_extremes = [], []
+        try:
+            read = [entry for entry in read_words(strip)
+                    if len((entry.word or "").strip()) >= 3 and entry.box[3] > 0]
+            heights = [entry.box[3] for entry in read]
+            if read:
+                # Where the drawn text actually sits in the frame: its top and bottom edges.  The band height
+                # is which crop OCR preferred; these two numbers are what the strip really occupies, and the
+                # gap between them is what tells a size change from a re-crop.
+                y_extremes = [box[1] + min(entry.box[1] for entry in read),
+                              box[1] + max(entry.box[1] + entry.box[3] for entry in read)]
+        except OcrUnavailable:
+            heights, y_extremes = [], []
+        best["strip_height_px"] = int(box[3]) if box else None
+        best["text_height_px"] = int(sorted(heights)[len(heights) // 2]) if heights else None
+        best["text_word_heights"] = sorted(heights)[:8]
+        best["text_y_min"], best["text_y_max"] = (y_extremes[0], y_extremes[1]) if y_extremes else (None, None)
+        if evidence and self.artifacts is not None and item_id:
+            # The crop itself, not only what OCR said about it.  A reading that decides a product verdict  A reading that decides a product verdict
+            # has to be checkable by looking: "the panel still reads 12-hour" is a claim about pixels, and
+            # this page's OCR is exactly the kind that misreads a 7 px clock (`Device name` reads as
+            # `pevice name` elsewhere on this UI).  One image per reading - the winning box - not one per
+            # output-and-height combination tried.
+            frame, _ = self._shoot(item_id, "verify", f"{edge}-band-frame", evidence=True)
+            crop = crop_box(frame, best["box"]) if frame is not None else None
+            if crop is not None and crop.size:
+                import cv2
+
+                from harness.gui.driver import scratch_dir
+
+                destination = Path(scratch_dir()) / (
+                    f"band-{edge}-{item_id}-{best['output']}-{best['height']}.png")
+                cv2.imwrite(str(destination), crop)
+                try:
+                    self.artifacts.save_screenshot(item_id, "verify", destination,
+                                                   step=f"{edge}-band-strip")
+                except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
+                    print(f"  [cosmic] could not archive the {edge} band crop: {error}", flush=True)
         return best
+
+    # ------------------------------------------------------- stale repaint (COSMIC-wide)
+
+    def nudge_pointer(self, x: int, y: int, *, px: int = 6) -> dict[str, Any]:
+        """Move the pointer a few pixels around (x, y) without pressing anything.
+
+        Two uses, both measured rather than assumed: it is the trigger for the stale-repaint bug test, and it
+        is how a claim that "the panel never changed" is checked for being a **damage** problem instead of a
+        **state** problem.  The cursor sprite itself never appears in a capture, so a move cannot dirty the
+        comparison - what it can do is force the surface to redraw, which is exactly the question.
+        """
+        moved = 0
+        for dx, dy in ((px, 0), (-px, 0), (0, px)):
+            if self._move_to(int(x) + dx, int(y) + dy):
+                moved += 1
+        return {"moved": moved, "px": px, "from": [int(x), int(y)]}
+
+    def _move_to(self, x: int, y: int, *, delay: float = 0.04) -> bool:
+        """Put the pointer at a frame coordinate, converting for the output that holds it."""
+        norm_x, norm_y, _target, reachable = to_norm(self.outputs, int(x), int(y))
+        if not reachable:
+            return False
+        mouseto((norm_x, norm_y), delay=delay)
+        return True
+
+    def reveal_at(self, x: int, y: int, *, item_id: str, look: Sequence[int] | None = None,
+                  min_new_words: int = 2, control: str | None = None,
+                  baseline_frame=None) -> dict[str, Any]:
+        """Click at one point, then ask whether the view changed - and whether only a pointer move made it draw.
+
+        This is the reported COSMIC stale-repaint bug: a dropdown (or an applet, or any COSMIC surface) acts
+        when clicked but the surface is not redrawn until the pointer moves a few pixels.  `harness.cosmic.repaint`
+        holds the bug test; this method only supplies this app's capture, click and pointer-move, and a checker
+        for "the thing that should have appeared is on screen".  See that module's docstring for why the order
+        is the whole test, and for why a pointer move is not a confound (the cursor never appears in a capture).
+
+        The checker counts **new words** in the region the control should have opened, plus changed boxes
+        outside the control's own row band.  Words matter because hover highlight alone changes pixels: a
+        dropdown that reveals `Public Wi-Fi / Hidden network / ...` has produced text, and text cannot be
+        produced by hovering.  The box matters because an option list this OCR cannot read still draws a
+        rectangle where there was none.
+
+        `baseline_frame` is the page as it looked when it was opened.  Comparing against it, rather than
+        against the frame taken immediately before this click, is what makes the pre-click guard work: on the
+        first sweep a Panel row reported `never revealed` with 0 px changed, because its section was already
+        expanded on screen and a self-relative checker cannot see that.  Both numbers are always in the report,
+        so a wrong checker is visible instead of silently producing `never revealed`.
+        """
+        from harness.cosmic.repaint import reveal_after_pointer_move
+
+        region = list(look or self._reveal_look_box(x, y))
+        state: dict[str, Any] = {}
+
+        def words_of(frame):
+            crop = crop_box(frame, region)
+            if crop is None or not crop.size:
+                return []
+            try:
+                return [entry.word for entry in read_words(crop)]
+            except OcrUnavailable:
+                return []
+
+        if baseline_frame is not None:
+            state["base"] = baseline_frame
+            state["words_base"] = words_of(baseline_frame)
+
+        def capture(step: str):
+            frame, _ = self._shoot(item_id, "verify", f"reveal-{step}")
+            if frame is not None and "base" not in state:
+                state["base"] = frame
+                state["words_base"] = words_of(frame)
+            return frame
+
+        def find(frame, stage: str = "after-click"):
+            if frame is None or "base" not in state:
+                return {"present": False, "note": "no frame to compare against"}
+            pixels, boxes = changed(state["base"], frame)
+            words = words_of(frame)
+            new_words = [word for word in words if word not in state["words_base"]]
+            row_band = [x - 240, y - 14, 480, 28]
+            drawn = [box for box in boxes
+                     if box[2] >= 60 and box[3] >= 40 and not _overlaps(box, row_band)]
+            return {"present": bool(len(new_words) >= min_new_words and pixels >= 600) or bool(drawn),
+                    "changed_px": pixels,
+                    "changed_boxes": boxes,
+                    "new_words": new_words[:12],
+                    "drawn_boxes": drawn[:3],
+                    "look": region,
+                    "stage": stage}
+
+        def archive(verdict: str, frames: dict[str, Any]) -> None:
+            """Keep the two stage crops when the bug's signature appeared - a drawing bug has to be lookable.
+
+            130 px of difference after a pointer move is an option list, a rotating chevron or a hover
+            highlight, and only the frames say which.  Kept for those two verdicts only: the sweep probes a
+            dozen controls, and archiving every stage of every one of them is the 54-file bundle again.
+            """
+            if verdict not in ("stale until pointer move", "suspect: drew only after the move"):
+                return
+            import cv2
+
+            from harness.gui.driver import scratch_dir
+
+            for stage, array in frames.items():
+                crop = crop_box(array, region) if array is not None else None
+                if crop is None or not crop.size:
+                    continue
+                destination = Path(scratch_dir()) / (
+                    f"reveal-{stage}-{item_id}-{int(time.time() * 1000)}.png")
+                cv2.imwrite(str(destination), crop)
+                try:
+                    self.artifacts.save_screenshot(item_id, "verify", destination,
+                                                   step=f"reveal-{stage}")
+                    archived.append(f"reveal-{stage}")
+                except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
+                    print(f"  [cosmic] could not archive the reveal {stage} crop: {error}", flush=True)
+
+        archived: list[str] = []
+        report = reveal_after_pointer_move(
+            capture=capture,
+            click_at=lambda point: self._click_frame(point[0], point[1],
+                                                     note=f"reveal probe at {control or (x, y)}",
+                                                     item_id=item_id),
+            move_pointer=lambda dx, dy: self._move_to(int(x) + dx, int(y) + dy),
+            aim=(x, y),
+            find=find,
+            region=region,
+            dismiss=lambda: key("esc"),
+            archive=archive if self.artifacts is not None else None,
+        )
+        report["control"] = control or f"point {x},{y}"
+        report["archived"] = archived
+        report["baseline_from_page_entry"] = baseline_frame is not None
+        if self.artifacts is not None and item_id:
+            self.artifacts.save_detection(item_id, "verify", report, step="reveal")
+        print(f"  [cosmic] reveal {report['control']!r}: {report.get('verdict')}"
+              f" (after click: {report.get('after_click', {}).get('changed_px')} px, "
+              f"{len(report.get('after_click', {}).get('new_words', []))} new words; "
+              f"after move: {report.get('after_move', {}).get('changed_px')} px, "
+              f"{len(report.get('after_move', {}).get('new_words', []))} new words; "
+              f"move-vs-click {report.get('changed_only_after_move_px')} px)", flush=True)
+        return report
+
+    @staticmethod
+    def _reveal_look_box(x: int, y: int, *, width: int = 720, height: int = 420) -> list[int]:
+        """Where a control opened at (x, y) would draw: from the control down and to its left edge."""
+        return [max(0, x - 320), y, width, height]
+
+    # ------------------------------------------------------------------- sliders
+
+    def _slider_band(self, label: str, *, item_id: str) -> dict[str, Any]:
+        """The row a slider sits on, from the words on it.
+
+        Finding the **row** is OCR's job: these rows are labelled on screen (`Small ... Large`, `100`).  The
+        band is deliberately inset from the window's own edge: the first read on 10.17.90.120 cropped to the
+        content box and the accent mask caught the Settings window's accent **border** - a hairline vertical
+        line, reported as a 3x24 px "handle" at the band's right edge, which is how the first slider attempt
+        aimed at a window frame instead of a control.
+        """
+        frame, _ = self._shoot(item_id, "setup", "slider-page")
+        if frame is None or not self.window:
+            return {"found": False, "note": "no frame to read the page from", "control": label}
+        box = content_box(self.window)
+        words = words_in_region(frame, box)
+        label_words = [word for word in words if self._word_matches(word.word, label)]
+        if not label_words:
+            return {"found": False, "words": [word.word for word in words][:28], "control": label,
+                    "note": f"no word matching {label!r} was read on this page"}
+        anchor = min(label_words, key=lambda word: abs(word.box[0] - box[0]))
+        centre_y = anchor.box[1] + anchor.box[3] // 2
+        row = [word for word in words
+               if abs((word.box[1] + word.box[3] // 2) - centre_y) < max(10, anchor.box[3])]
+        height = max(24, min(48, int(anchor.box[3] * 1.8)))
+        left = min(word.box[0] for word in row)
+        right = box[0] + box[2] - 48
+        band = [left, centre_y - height // 2, max(120, right - left), height]
+        return {"found": True, "band": band, "control": label, "y": centre_y,
+                "row_words": " ".join(word.word for word in sorted(row, key=lambda word: word.box[0]))}
+
+    @staticmethod
+    def _word_matches(word: str, label: str) -> bool:
+        """Whether an OCR word is this row's label, with the misreads this UI actually produces allowed for.
+
+        Exact matching was wrong on 10.17.90.120 (24.04): the Panel page's size row reads
+        `Size smal Large` - the left endpoint loses its final `l` - so `label.lower() in word.lower()`
+        found no row and the slider was never probed.  Two-way containment covers that (a word that is a
+        prefix of the label, or a label that is a prefix of the word) without letting a two-letter word
+        match everything.  A row that cannot be matched is still reported as a locator gap with the page's
+        word list, which is what made this diagnosable.
+        """
+        found = (word or "").lower().strip(".:,")
+        wanted = (label or "").lower().strip(".:,")
+        if not found or not wanted:
+            return False
+        if found == wanted:
+            return True
+        return min(len(found), len(wanted)) >= 4 and (found in wanted or wanted in found)
+
+    def slider_read(self, label: str, *, item_id: str, band: Sequence[int] | None = None,
+                    accent: Sequence[int] | None = None, evidence_crop: bool = False) -> dict[str, Any]:
+        """What the row's pixels say right now: groove extent, accent fill, and the handle if it can be seen.
+
+        This is the **witness** for a slider move, and the fallback tier of the locator - below the model,
+        never above it.  It is kept honest about what it cannot see (`note`, and `handle_rejected` when a
+        peak exists but is not disc-shaped).
+        """
+        frame, _ = self._shoot(item_id, "verify", "slider-read")
+        if frame is None:
+            return {"found": False, "note": "no frame", "control": label}
+        band = list(band or self._slider_band(label, item_id=item_id)["band"])
+        track = read_track(frame, band, accent=accent)
+        track["control"] = label
+        track["band"] = band
+        track["found"] = track.get("handle") is not None
+        if self.artifacts is not None and item_id:
+            self.artifacts.save_detection(item_id, "verify", track, step="slider-track")
+            if evidence_crop:
+                self._archive_slider(item_id, band, frame, label, "read")
+        print(f"  [cosmic] slider {label!r} pixels: handle {track.get('handle')} "
+              f"fill {track.get('fill')} groove {track.get('groove')} ratio {track.get('ratio')} "
+              f"({track.get('note') or track.get('handle_rejected', 'read')})", flush=True)
+        return track
+
+    def slide(self, label: str, *, dx: int, item_id: str,
+              methods: Sequence[str] = ("keyboard", "groove-click", "drag"),
+              arrow_steps: int = 3, aim: Sequence[int] | None = None,
+              click_to_focus: bool = True) -> dict[str, Any]:
+        """Move a slider's value: the handle is aimed at by the model, and every method is scored by effect.
+
+        Who does what, in the order that has earned its place:
+
+        * **OCR finds the row** (`_slider_band`) - these rows carry words;
+        * **the multimodal model finds the handle** - it is asked, over a colour+shape-marked sheet, for the
+          mark on the circle at the middle of the slider's track.  A slider handle is precisely the kind of
+          affordance that has no name to OCR, and the measured rule from the locator work is that a pick is
+          proven by what its click does near the aim, not by how well it matched a box;
+        * **the pixel read of the groove is the fallback tier** below the model (used when the endpoint is
+          down or the model cannot pick) and the **witness** for whether anything moved;
+        * **three input methods, none assumed to work**, tried at whatever aim is current: `keyboard`
+          (click to focus, then `left` / `right` - step-precise, no geometry needed), `groove-click` (does a
+          click jump the value to that point?) and `drag` (button down, stepped motion, button up - the verb
+          that has never been proven on these boxes).
+
+        `verify` here is the whole attempt: it acts, then measures the handle's displacement.  That is the
+        stop condition, so an aim that is wrong gets excluded and the question asked again - the check / test
+        / re-check loop, not a single guess.
+        """
+        from harness.gui.slider import compare_tracks, find_handle
+
+        row = self._slider_band(label, item_id=item_id)
+        if not row.get("found"):
+            return {"worked": None, "attempts": [], "control": label,
+                    "note": row.get("note") or "the row could not be read"}
+        band = list(row["band"])
+        state: dict[str, Any] = {"accent": None, "attempts": [], "worked": None,
+                                 "screen": [], "band": band}
+
+        def read(reading_band=None):
+            frame, _ = self._shoot(item_id, "verify", "slider-read")
+            if frame is None:
+                return None, {}
+            return frame, read_track(frame, reading_band or band, accent=state["accent"])
+
+        def after_read():
+            """Read the row again where it is **now**.
+
+            A slider's row can move under the band it was found in - a panel size change reflows the page -
+            and reusing the old band is how a drag came back reporting `handle dx None`: both sides of the
+            comparison were cropped from the wrong place, so the answer was unknowable rather than negative.
+            The row is re-located by its words and the drift is recorded.
+            """
+            current = self._slider_band(label, item_id=item_id)
+            if current.get("found") and current["band"] != band:
+                state.setdefault("band_drift_px", []).append(abs(current["band"][1] - band[1]))
+                return read(current["band"])
+            return read()
+
+        def attempt_at(x: int, y: int) -> tuple[bool, dict[str, Any]]:
+            """Every input method at this aim, in cost order, each scored by the measured displacement."""
+            for method in methods:
+                before_frame, before = read()
+                if before.get("accent") and state["accent"] is None:
+                    state["accent"] = before["accent"]
+                    _f, before = read()
+                click_delta: dict[str, Any] = {}
+                if method == "keyboard":
+                    # **A click on a slider is not a neutral focus action - it sets the value.**  Measured on
+                    # 10.17.90.120: three `right` presses produced a handle 46 px to the *left* and wrote
+                    # `size=S`, because the click that was supposed to merely focus the handle landed on the
+                    # groove and jumped the value there first.  So the keyboard attempt reads the row twice:
+                    # once after the click and once after the arrows, and reports both.  Only the arrow
+                    # displacement can prove the keyboard method works; the click's is a separate finding
+                    # (the control jumps to a click, which is normal and worth knowing).
+                    if click_to_focus:
+                        self._click_frame(int(x), int(y), note=f"focusing the {label} slider handle",
+                                          item_id=item_id)
+                        time.sleep(0.6)
+                        _post_frame, post_click = after_read()
+                        if post_click.get("handle"):
+                            click_delta = compare_tracks(before, post_click)
+                            before = post_click
+                    for _ in range(abs(arrow_steps)):
+                        key("right" if dx > 0 else "left")
+                        time.sleep(0.15)
+                elif method == "groove-click":
+                    target_x = int(x) + int(dx)
+                    self._click_frame(target_x, int(y),
+                                      note=f"clicking the {label} groove at x={target_x}", item_id=item_id)
+                elif method == "drag":
+                    start, stop, output = self._drag_pair((int(x), int(y)), (int(x) + int(dx), int(y)))
+                    if start is None:
+                        state["attempts"].append({"method": method, "aim": [int(x), int(y)],
+                                                  "moved": False, "note": "drag points off an enabled output"})
+                        continue
+                    drag_and_drop(start, [stop], width=int(getattr(output, "width", 1920) or 1920),
+                                  height=int(getattr(output, "height", 1080) or 1080))
+                else:
+                    continue
+                time.sleep(1.0)
+                after_frame, after = after_read()
+                delta = compare_tracks(before, after)
+                if click_delta:
+                    delta["focus_click_dx"] = click_delta.get("dx")
+                    delta["focus_click_fill_delta_px"] = click_delta.get("fill_px_delta")
+                delta.update({"method": method, "aim": [int(x), int(y)]})
+                if after_frame is not None and before_frame is not None:
+                    pixels, boxes = changed(before_frame, after_frame)
+                    delta["frame_changed_px"] = pixels
+                    delta["frame_changed_boxes"] = boxes[:3]
+                    state["screen"] = [pixels, boxes[:3]]
+                state["attempts"].append(delta)
+                print(f"  [cosmic] slider {label!r} at aim ({x}, {y}) via {method}: handle dx "
+                      f"{delta.get('dx')} from the action (moved={delta.get('moved')}), fill "
+                      f"{delta.get('fill_px_delta')} px"
+                      + (f"; the focus click alone moved it {delta.get('focus_click_dx')} px"
+                         if "focus_click_dx" in delta else "")
+                      + f", frame {delta.get('frame_changed_px')} px", flush=True)
+                if delta.get("moved"):
+                    state["worked"] = method
+                    self._archive_slider(item_id, band, after_frame, label, method)
+                    return True, delta
+            return False, {"attempts": state["attempts"][-len(methods):]}
+
+        frame, shot = self._shoot(item_id, "verify", "slider-page", evidence=True)
+        # `locate` keeps the frame it marked up, and it wants a path: `_shoot` returns the capture record,
+        # whose `path` is the scratch file it was written to.  Passing the record itself raised TypeError
+        # inside `preserve_capture`, which is what killed the first model-led slider run.  Marked as
+        # evidence because this is the frame the model was shown - a locator verdict should be reviewable
+        # against what the model actually saw.
+        path = getattr(shot, "path", "") or ""
+        fallback: list[tuple[str, int, int]] = []
+        if aim:
+            fallback.append(("caller-supplied aim", int(aim[0]), int(aim[1])))
+        if frame is not None:
+            pixel_track = read_track(frame, band)
+            handle = find_handle(pixel_track)
+            if handle:
+                fallback.append(("accent-track read", handle[0], handle[1]))
+            region = [band[0], band[1] - 12, band[2], band[3] + 24]
+            found = locate(
+                frame, path or "",
+                f"the small filled circle that is the handle of the {label} slider, sitting on its "
+                "thin horizontal track",
+                region=region,
+                verify=attempt_at,
+                fallback=fallback,
+                artifacts=self.artifacts,
+                item_id=item_id,
+                phase="verify",
+                step="slider-handle",
+                extra_context=(f"The row reads: {row['row_words']}. The control being sought is a disc on a "
+                               "horizontal groove, at the end of the coloured (filled) part of that groove; "
+                               "aim at the centre of the disc, not at the words beside it, and not at the "
+                               "coloured line that frames the window.\n"),
+            )
+        else:
+            found = {"aim": None, "rounds": [], "note": "no frame to mark up"}
+
+        return {"worked": state["worked"], "attempts": state["attempts"], "control": label,
+                "aim": found.get("aim"), "location": {k: found.get(k) for k in
+                                                      ("source", "rounds", "note", "marks")},
+                "band": band, "screen": state["screen"]}
+
+    def focus_slider(self, label: str, *, item_id: str) -> dict[str, Any]:
+        """Put the keyboard focus on a slider's handle **without changing its value**.
+
+        An aim is accepted only if clicking it leaves the value where it was: a click on the groove sets the
+        value (measured on 10.17.90.120 - the click alone moved the handle and wrote `size=S`), so "the click
+        did nothing" is exactly the evidence that the aim is on the disc and not beside it.  That makes the
+        model-led search self-checking: a wrong pick changes the value, gets excluded, and the question is
+        asked again - and the value has to be put back afterwards, which the caller does.
+        """
+        from harness.gui.slider import compare_tracks, find_handle
+
+        row = self._slider_band(label, item_id=item_id)
+        if not row.get("found"):
+            return {"focused": False, "attempts": [], "control": label,
+                    "note": row.get("note") or "the row could not be read"}
+        band = list(row["band"])
+        state: dict[str, Any] = {"accent": None, "attempts": []}
+
+        def read():
+            frame, _ = self._shoot(item_id, "verify", "slider-read")
+            if frame is None:
+                return None, {}
+            return frame, read_track(frame, band, accent=state["accent"])
+
+        def try_aim(x: int, y: int) -> tuple[bool, dict[str, Any]]:
+            """Accepted only if the click leaves the value where it is - see `focus_slider`'s docstring."""
+            before_frame, before = read()
+            if before.get("accent") and state["accent"] is None:
+                state["accent"] = before["accent"]
+                _f, before = read()
+            self._click_frame(int(x), int(y), note=f"focusing the {label} slider handle", item_id=item_id)
+            time.sleep(0.6)
+            after_frame, after = read()
+            delta = compare_tracks(before, after)
+            delta.update({"method": "focus-click", "aim": [int(x), int(y)]})
+            stayed_put = bool(before.get("handle")) and bool(after.get("handle")) and abs(delta.get("dx") or 0) <= 6
+            delta["stayed_put"] = stayed_put
+            state["attempts"].append(delta)
+            print(f"  [cosmic] focus attempt on {label!r} at ({x}, {y}): the click moved the handle "
+                  f"{delta.get('dx')} px -> {'on the handle' if stayed_put else 'beside it, value changed'}",
+                  flush=True)
+            return stayed_put, delta
+
+        frame, shot = self._shoot(item_id, "verify", "slider-page", evidence=True)
+        path = getattr(shot, "path", "") or ""
+        fallback: list[tuple[str, int, int]] = []
+        if frame is not None:
+            pixel_track = read_track(frame, band)
+            handle = find_handle(pixel_track)
+            if handle:
+                fallback.append(("accent-track read", handle[0], handle[1]))
+            found = locate(
+                frame, path,
+                f"the small filled circle that is the handle of the {label} slider, on its horizontal groove",
+                region=[band[0], band[1] - 12, band[2], band[3] + 24],
+                verify=try_aim,
+                fallback=fallback,
+                artifacts=self.artifacts,
+                item_id=item_id,
+                phase="verify",
+                step="slider-focus",
+                extra_context=(f"The row reads: {row['row_words']}. The aim must be the disc itself - the "
+                               "round knob sitting on the groove - not the groove beside it and not the "
+                               "words. Clicking the disc must not change the value.\n"),
+            )
+        else:
+            found = {"aim": None, "rounds": []}
+        accepted = any(attempt.get("stayed_put") for attempt in state["attempts"])
+        return {"focused": accepted, "aim": found.get("aim"), "attempts": state["attempts"],
+                "control": label, "band": band,
+                "location": {key: found.get(key) for key in ("source", "rounds", "note")}}
+
+    def _drag_pair(self, start: tuple[int, int], end: tuple[int, int]):
+        """The two `mouseto` pairs a drag needs, converted through the output that holds them."""
+        start_norm, end_norm, output = None, None, None
+        for point, which in ((start, "start"), (end, "end")):
+            norm_x, norm_y, found_output, reachable = to_norm(self.outputs, int(point[0]), int(point[1]))
+            if not reachable:
+                return None, None, None
+            output = output or found_output
+            if which == "start":
+                start_norm = (norm_x, norm_y)
+            else:
+                end_norm = (norm_x, norm_y)
+        return start_norm, end_norm, output
+
+    def _archive_slider(self, item_id: str, band: Sequence[int], frame, label: str, method: str) -> None:
+        """Keep the row after the move that worked: a slider verdict is a picture of a disc in a place."""
+        import cv2
+
+        if self.artifacts is None or frame is None:
+            return
+        crop = crop_box(frame, band)
+        if crop is None or not crop.size:
+            return
+        destination = Path(scratch_dir()) / f"slider-after-{method}-{label}-{int(time.time() * 1000)}.png"
+        cv2.imwrite(str(destination), crop)
+        try:
+            self.artifacts.save_screenshot(item_id, "verify", destination, step=f"slider-after-{method}")
+        except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
+            print(f"  [cosmic] could not archive the slider after-frame: {error}", flush=True)
+
+    def reveal_row(self, label: str, *, item_id: str,
+                   min_new_words: int = 2) -> WorkflowResult:
+        """Run the stale-repaint probe on a labelled row, aiming at its value / chevron end.
+
+        Settings' selection rows read `Label  value  >`; the affordance is at the right end, so that is where
+        the probe clicks.  A row that cannot be read is reported as a locator gap, never as a product finding.
+        """
+        found = self._find_row(label, item_id=item_id)
+        if not found:
+            return WorkflowResult(False, item_id,
+                                  f"the row {label!r} was not readable, so it cannot be probed",
+                                  {"control": label, "verdict": "row not readable"})
+        _frame, _box, row = found
+        rightmost = max(row, key=lambda word: word.box[0] + word.box[2])
+        aim_x = rightmost.box[0] + rightmost.box[2] + 12
+        aim_y = rightmost.box[1] + rightmost.box[3] // 2
+        report = self.reveal_at(aim_x, aim_y, item_id=item_id, control=label,
+                                min_new_words=min_new_words)
+        acted = report.get("verdict") in ("revealed by the click", "stale until pointer move")
+        return WorkflowResult(acted, item_id, f"{label!r} at x={aim_x}: {report.get('verdict')}", report)
 
     def type_into(self, control: str, text: str, *, item_id: str, submit: str = "enter",
                   clear: bool = True, value: str | None = None) -> WorkflowResult:

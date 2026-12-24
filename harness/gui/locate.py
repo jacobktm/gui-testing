@@ -233,7 +233,7 @@ def ask_anchor_with_model(
 
 def locate(
     frame,
-    frame_path: str | Path,
+    frame_path: "str | Path",
     target_description: str,
     *,
     region: Sequence[int],
@@ -269,6 +269,13 @@ def locate(
     Returns a record with `aim`, `source`, `rounds` (one entry per attempt, with the reply and the verify
     detail) and `candidates`.  Never raises.
     """
+    # A capture travels through this package as a `Screenshot`, because that is what `_shoot` and the
+    # capture backends return, and a caller naturally hands on what it was given.  `str()` of it is a
+    # dataclass repr and `Path()` of it is a TypeError, so the path is taken once here.  Measured
+    # 2026-12-24: `probes/display_rearrange_drag.py` passed the screenshot it had been given, the
+    # archiving call inside `ask_about_sheet` raised
+    # `TypeError: ... not 'Screenshot'`, and a function documented as "Never raises" ended the run.
+    frame_path = getattr(frame_path, "path", frame_path)
     rounds: list[dict[str, Any]] = []
     excluded: list[list[int]] = []
     model_calls = 0

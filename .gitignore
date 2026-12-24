@@ -36,8 +36,10 @@ credentials*
 *.swp
 .DS_Store
 
-# Test artifacts
-artifacts/
+# Test artifacts.  Anchored on purpose: the unanchored form also matched
+# `harness/artifacts/`, the package that *writes* them, so a new module added there would have been
+# silently uncommittable - and the boxes build their checkout from `git clone`.
+/artifacts/
 
 # Settings
 .opencode/

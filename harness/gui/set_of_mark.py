@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -351,11 +352,18 @@ def ask_about_sheet(
     except Exception as exc:  # noqa: BLE001 - a failed perception call is a result, not a verdict
         detection["response"] = raw
         detection["error"] = f"vlm call failed: {type(exc).__name__}: {exc}"
-    preserve_capture(
-        artifacts, item_id, phase, step,
-        active=active_image, annotated=annotated_image_path,
-        detection=detection,
-    )
+    try:
+        preserve_capture(
+            artifacts, item_id, phase, step,
+            active=active_image, annotated=annotated_image_path,
+            detection=detection,
+        )
+    except Exception as exc:  # noqa: BLE001 - archiving is bookkeeping, not a verdict
+        # This function's contract is that a perception call never raises, and it did on 2026-12-24
+        # when archiving was handed a `Screenshot` instead of a path.  Reported loudly, because a lost
+        # artifact is a real loss; never propagated, because it must not become a product verdict.
+        print(f"[som] archiving failed for {item_id}/{phase}/{step}: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
     return raw, detection
 
 

@@ -598,10 +598,29 @@ def preserve_capture(
     """
     import sys
 
+    def image_path(value: Any) -> Path | None:
+        """The file behind one of this function's image arguments.
+
+        A capture travels through this package as the `Screenshot` its backends return, and a caller
+        hands on what it was given, so `Path(value)` is not safe here: measured 2026-12-24,
+        `probes/display_rearrange_drag.py` passed the screenshot the workflow had handed it and this
+        line raised `TypeError: argument should be a str or an os.PathLike object where __fspath__
+        returns a str, not 'Screenshot'` - from inside a function documented as never raising, which
+        is how a bookkeeping call came to end a measurement run.
+        """
+        if value is None or value == "":
+            return None
+        try:
+            return Path(getattr(value, "path", value))
+        except (TypeError, ValueError) as exc:
+            print(f"[artifacts] {item_id}/{phase}/{step}: not a file reference: {value!r} ({exc})",
+                  file=sys.stderr, flush=True)
+            return None
+
     images = (
-        ("screenshot", f"{step}_full", full),
-        ("active crop", f"{step}_active", active),
-        ("SoM annotation", f"{step}_som", annotated),
+        ("screenshot", f"{step}_full", image_path(full)),
+        ("active crop", f"{step}_active", image_path(active)),
+        ("SoM annotation", f"{step}_som", image_path(annotated)),
     )
 
     if artifacts is None or not item_id:
@@ -619,7 +638,7 @@ def preserve_capture(
     for label, step_name, path in images:
         if not path:
             continue
-        source = Path(path)
+        source = path
         if not source.is_file():
             print(f"[artifacts] {label} missing, nothing to preserve: {source}",
                   file=sys.stderr, flush=True)

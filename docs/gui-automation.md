@@ -92,6 +92,44 @@ Screenshot backends are selected based on desktop environment:
 - `cosmic-screenshot` for COSMIC
 - `gnome-dotool` for GNOME (uses Shift+Print)
 
+#### A freshly installed COSMIC box cannot capture at all (measured 2026-12-24)
+
+Both lab boxes were reinstalled on 2026-12-24 and every capture then failed the same way, with no
+indication that the cause was a permission rather than a compositor that draws nothing:
+
+```
+$ cosmic-screenshot --interactive=false --notify=false     # after ~30 s
+Error taking screenshot: Portal request didn't succeed: Other
+$ journalctl --user -b | grep -iE 'access dialog|permission format'
+xdg-desktop-portal[2789]: Failed to show access dialog: Timeout was reached
+```
+
+The portal core (`xdg-desktop-portal`'s `src/screenshot.c`) reads the permission store's table
+`screenshot`, id `screenshot` for the caller's app id, and unless that is a yes it asks an on-screen
+`Access` dialog.  Over ssh nobody is at the screen, the dialog call times out, and the request is
+denied.  Granting it is a DBus write, and the row persists in `~/.local/share/flatpak/db/screenshot`:
+
+```
+busctl --user call org.freedesktop.impl.portal.PermissionStore \
+  /org/freedesktop/impl/portal/PermissionStore org.freedesktop.impl.portal.PermissionStore \
+  SetPermission sbssas screenshot true screenshot <app-id> 1 <yes-or-YES>
+```
+
+The word is what bites: `permissions_to_tristate()` in 1.18.4's `permissions.c` compares against
+lowercase `yes`/`no`/`ask`, so a row written as `YES` is dropped with
+`Wrong permission format, ignoring (YES)` and the box goes back to timing out, while the 1.21.1 core
+on 26.04 accepts `YES`.  Measured on the two boxes: 24.04 (core 1.18.4-1ubuntu2) captures with `yes`,
+26.04 (core 1.21.1+ds) with `YES`.  Which app id the core asks about is not readable from the box -
+`cosmic-screenshot` never says what it resolves to, and removing any of the three candidate ids was
+measured to break capture - so all three are written and the capture itself is the check.
+`scripts/grant_screenshot_permission.sh` does exactly that, and `setup.sh` runs it, so a setup that
+prints success has a box that can see its own screen.
+
+Two related measurements about the tool: `cosmic-screenshot` has no `--file` option (clap exits with
+`unexpected argument '--file' found`), and the output directory is `-s/--save-dir`, only honoured with
+`--interactive=false`.  An earlier revision of `scripts/wait_for_session.sh` used `--file` and so
+failed its own capture check on every box.
+
 ### Dotool (`harness.dotool`)
 
 Input injection:

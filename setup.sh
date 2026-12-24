@@ -506,6 +506,20 @@ if [ "$NEEDS_RELOGIN" == true ]; then
     fi
 fi
 
+# A freshly installed COSMIC box cannot take a screenshot at all until the portal's screenshot
+# permission is settled: the core asks an on-screen Access dialog, nobody answers it over ssh, the
+# dialog times out, and every capture comes back as "Portal request didn't succeed: Other".  That
+# was measured on both lab boxes on 2026-12-24 after they were reinstalled that morning - the first
+# symptom of a finished setup was that nothing could see the screen, which is exactly what this
+# script's checks exist to prevent.  Granting it here, and proving it with a capture, means a setup
+# that prints success has actually got working pixels.
+if [ "$DESKTOP_ENV" == "COSMIC" ] || [ "$SCREENSHOT_TOOL" == "cosmic-screenshot" ]; then
+    echo "-----------------------------------"
+    echo "Granting the portal screenshot permission..."
+    bash scripts/grant_screenshot_permission.sh ||
+        echo "-> capture is still blocked on this box; tests that need pixels will not run." >&2
+fi
+
 # ==============================================================================
 # 4. REPORT WHAT THIS BOX STILL CANNOT RUN
 #

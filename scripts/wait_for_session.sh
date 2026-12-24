@@ -50,7 +50,10 @@ if ! timeout 20 cosmic-randr list 2>/dev/null | grep -q '(enabled)'; then
     echo "FAIL: cosmic-randr reports no enabled output on $WAYLAND_DISPLAY"
     exit 1
 fi
-echo "outputs: $(cosmic-randr list 2>/dev/null | grep -oE '^[A-Za-z]+-[A-Za-z0-9]+' | tr '\n' ' ')"
+# The output names are preceded by SGR escapes (`\x1b[1mHDMI-A-1\x1b[0m (enabled)`), so an anchored
+# `^[A-Za-z]+-` grep matches nothing and the line prints empty - which it did on both boxes on
+# 2026-12-24, making a healthy two-output session look like it had no outputs at all.
+echo "outputs: $(cosmic-randr list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E '\(enabled\)' | sed 's/ (enabled)//' | tr '\n' ' ')"
 
 # `cosmic-screenshot` takes no output path.  Measured on 2026-12-24 against cosmic-screenshot
 # 1.12.0~1797951932: `--help` lists --interactive, --modal, --notify and -s/--save-dir, and

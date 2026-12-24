@@ -2047,10 +2047,16 @@ class CosmicSettingsWorkflow(Workflow):
              settle: float = 1.5) -> dict[str, Any]:
         """Drag between two frame points, both converted through the same output.
 
-        This verb is **unproven on these boxes**: no checklist item that needs it (display tile
-        rearrangement, panel auto-hide reveals, slider drags) has been witnessed yet, so it is here
-        to be measured, not trusted.  The conversion rule is the same as for clicks - both endpoints
-        must be on one output, and if they are not, no input is sent.
+        **Proven on 2026-12-24 on 10.17.90.120**, by the one control whose claim is a drag: the Displays
+        page's arrangement tile.  The model picked `[1184, 357]`, the release was `[925, 357]`, and the
+        compositor's arrangement went `HDMI-A-1 (0,0) / eDP-1 (1920,0)` ->
+        `HDMI-A-1 (1920,0) / eDP-1 (0,0)` (probe run `20261224T204714Z-7799a9`, witnessed by two reads of
+        `cosmic-randr list`).  Until then this verb had never been witnessed and every item that needs it
+        - display rearrangement, panel auto-hide reveals, slider drags - had been skipped for that reason.
+        It is still scored by its **effect**, never by the fact that input was sent: see
+        `tests/cosmic-settings/test_display_rearrange.py`, which asks for the aim by what dragging it does
+        to the arrangement.  The conversion rule is the same as for clicks - both endpoints must be on one
+        output, and if they are not, no input is sent.
         """
         if not self.outputs:
             self._layout(item_id)

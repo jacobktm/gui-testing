@@ -47,18 +47,36 @@ def positions() -> dict[str, tuple[int, int]]:
     return {output.name: tuple(output.position) for output in enabled_outputs(cosmic_randr())}
 
 
-def set_positions(wanted: dict[str, tuple[int, int]], *, timeout: float = 20.0) -> dict[str, Any]:
+def set_positions(wanted: dict[str, tuple[int, int]], *, timeout: float = 20.0,
+                  settle: float = 1.0, attempts: int = 2) -> dict[str, Any]:
     """Set the arrangement with the compositor's own command and re-read it.
 
-    Returns `{"wanted": ..., "got": ..., "restored": bool}` rather than raising or printing, so the
-    caller decides whether a failed restore is a warning or a failure - a test that leaves the desktop
-    rearranged teaches the next run nothing, but it is not a product fault either.
+    Returns `{"wanted": ..., "got": ..., "restored": bool, "calls": [...]}` rather than raising or
+    printing, so the caller decides whether a failed restore is a warning or a failure - a test that
+    leaves the desktop rearranged teaches the next run nothing, but it is not a product fault either.
+
+    The per-call records exist because a silent restore failure is not hypothetical: on
+    10.17.90.120 on 2026-12-24, after `tests/cosmic-settings/test_display_rearrange.py` passed both of
+    its tests, the box was found holding `HDMI-A-1 (0,0) / eDP-1 (0,1080)` - a **vertical** layout,
+    which is neither of the two horizontal states those tests move between, and the very next capture
+    read `1920x2280`.  Every later GUI measurement on that box is wrong until this is fixed, so the
+    two candidate causes are distinguished by evidence rather than guessed at: a `cosmic-randr
+    position` call that failed (its stderr was previously discarded), or the arrangement editor
+    applying the drag after the first re-read (hence the settle and the second attempt).
     """
-    for name, (x, y) in wanted.items():
-        subprocess.run(["cosmic-randr", "position", name, str(x), str(y)],
-                       capture_output=True, text=True, timeout=timeout)
-    got = positions()
-    return {"wanted": wanted, "got": got, "restored": got == wanted}
+    calls: list[dict[str, Any]] = []
+    got: dict[str, tuple[int, int]] = {}
+    for attempt in range(max(1, attempts)):
+        for name, (x, y) in wanted.items():
+            run = subprocess.run(["cosmic-randr", "position", name, str(x), str(y)],
+                                 capture_output=True, text=True, timeout=timeout)
+            calls.append({"attempt": attempt, "output": name, "wanted": [x, y],
+                          "returncode": run.returncode, "stderr": run.stderr.strip()[:200]})
+        time.sleep(settle)
+        got = positions()
+        if got == wanted:
+            break
+    return {"wanted": wanted, "got": got, "restored": got == wanted, "calls": calls}
 
 
 def tile_slots(words: Sequence[Any]) -> tuple[list[int] | None, list[dict[str, Any]]]:

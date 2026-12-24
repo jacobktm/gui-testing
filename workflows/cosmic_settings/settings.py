@@ -360,6 +360,80 @@ class CosmicSettingsWorkflow(Workflow):
                               {"back_to_baseline": residual < 20000, "changed_pixels": residual,
                                "process_alive": not gone})
 
+    def scroll(self, notches: int, *, at: Sequence[int] | None = None,
+               item_id: str | None = None) -> dict[str, Any]:
+        """Scroll the page under the pointer: negative `notches` scrolls down.
+
+        A wheel event goes to whatever is under the pointer, so the pointer is placed first, through the
+        same output conversion a click uses, and the point is refused if it is not on one output - the
+        rule is the one that keeps a click on a 2x2 grid from landing on the wrong output.  Default aim is
+        the middle of the Settings content area, which is the scrollable part of every page measured so
+        far: the sidebar has its own scroll and is not what a caller means.
+
+        Added on 2026-12-24.  Until then the harness could only ever read the part of a page that fit in
+        the window, and that gap looked like a product problem: the Panel page's opacity row was reported
+        as unreadable while the words that *were* read end `... Gap screen Extend panel edges to`, a row
+        cut in half at the bottom edge.
+        """
+        if not self.outputs:
+            self._layout(item_id)
+        box = content_box(self.window) if self.window else None
+        point = tuple(at) if at else (box[0] + box[2] // 2, box[1] + box[3] // 2)
+        norm_x, norm_y, target, reachable = to_norm(self.outputs, int(point[0]), int(point[1]))
+        record: dict[str, Any] = {"at": [int(point[0]), int(point[1])], "notches": int(notches),
+                                  "output": target.name if target else None,
+                                  "reachable": reachable}
+        if not reachable:
+            print(f"  [cosmic] REFUSED scroll at ({int(point[0])},{int(point[1])}): not on output "
+                  f"{target.name if target else '?'}", flush=True)
+            record["commands"] = None
+            return record
+        mouseto((norm_x, norm_y), delay=0.05)
+        wheel(int(notches), delay=0.05)
+        time.sleep(SETTLE["click"])
+        record["commands"] = [f"mouseto {norm_x:.6f} {norm_y:.6f}", f"wheel {int(notches)}"]
+        if self.artifacts is not None and item_id:
+            self.artifacts.save_detection(item_id, "action", record, step="scroll")
+        return record
+
+    def reveal_word(self, word: str, *, item_id: str, max_scrolls: int = 6,
+                    notches: int = -3) -> dict[str, Any]:
+        """Scroll down until `word` is readable in the page content, and say whether it ever was.
+
+        Whether a control is **below the fold** or **not on this page at all** changes the verdict, and the
+        only way to tell them apart is to scroll: the Panel page's opacity row was reported as "could not
+        be read" on 10.17.90.120 on 2026-12-24 with the words ending `... Gap screen Extend panel edges
+        to` - a row cut in half by the window's bottom edge.
+
+        Each step records the last words it saw, so a `found: False` answer still says what the bottom of
+        the page reads.  Scrolling stops at the first read that contains the word, and the page is left
+        wherever it stopped; callers that need geometry re-read it afterwards, which `_slider_band` does.
+        """
+        steps: list[dict[str, Any]] = []
+        for attempt in range(max_scrolls + 1):
+            frame, _ = self._shoot(item_id, "detect", f"reveal-{attempt}")
+            if frame is None or not self.window:
+                return {"found": False, "word": word, "steps": steps,
+                        "note": "no frame to read the page from"}
+            box = content_box(self.window)
+            try:
+                words = words_in_region(frame, box)
+            except OcrUnavailable as error:
+                return {"found": False, "word": word, "steps": steps, "note": str(error)}
+            if any(self._word_matches(entry.word, word) for entry in words):
+                report = {"found": True, "word": word, "scrolls": attempt, "steps": steps}
+                if self.artifacts is not None:
+                    self.artifacts.save_detection(item_id, "detect", report, step="reveal")
+                return report
+            steps.append({"scrolls": attempt, "last_words": [entry.word for entry in words][-12:]})
+            if attempt < max_scrolls:
+                self.scroll(notches, item_id=item_id)
+        report = {"found": False, "word": word, "scrolls": max_scrolls, "steps": steps,
+                  "note": f"{word!r} was not readable after {max_scrolls} scrolls down"}
+        if self.artifacts is not None:
+            self.artifacts.save_detection(item_id, "detect", report, step="reveal")
+        return report
+
     # ---------------------------------------------------------------- navigation
 
     def go_to_page(self, page: str, *, item_id: str | None = None) -> WorkflowResult:
@@ -480,7 +554,8 @@ class CosmicSettingsWorkflow(Workflow):
                                              "changed_at_other_control": []})
         wrote_config = any(diff["appeared"] or diff["changed"] for diff in diffs.values())
         hover = looks_like_hover(effect)
-        report = {"control": control, "located": True, "ocr_line": line[0]["line_words"],
+        report = {"control": control, "located": True,
+                  "ocr_line": line[0]["line_words"],
                   "box": list(line[0]["first"].box), "aim": list(aim), "click": clicked,
                   "effect": effect, "hover_only": hover,
                   "config_diff": diffs, "witnesses_before": before_witnesses,
@@ -533,19 +608,37 @@ class CosmicSettingsWorkflow(Workflow):
 
     # ------------------------------------------------------------------ sub-pages
 
-    def open_subpage(self, label: str, *, item_id: str) -> WorkflowResult:
+    def open_subpage(self, label: str, *, item_id: str, attempts: int = 2) -> WorkflowResult:
         """Open a row inside the page content (Desktop > Panel, Sound > a device, Time > a section).
 
         There is no `active_page` id for most sub-pages - the file stores the top-level page - so the
         witness is the content itself: the words on screen after the click must differ from the words
         before it.  A click that produces only a hover highlight (under ~200 px) is reported as not
         having opened anything, which is how the heading-vs-row mistake surfaces.
+
+        The click is re-read and repeated once by default, because a first click that changes nothing is
+        measured behaviour rather than a missing row: on 10.17.90.120 on 2026-12-24
+        `open_subpage("Date & time")` reported `'Date & time': 0 px, 0 new words` in the run at 21:03
+        although the row had been read and aimed at, while the run a minute earlier opened that same card
+        with `17 022 px, 25 new words`.  Each attempt re-reads the page rather than reusing the old aim, so
+        a row that has moved is aimed at where it now is.
         """
         if not self.window:
             opened = self.open_settings(item_id=item_id)
             if not opened.success:
                 return opened
-        frame, _ = self._shoot(item_id, "setup", f"subpage-before-{label.lower().replace(' ', '-')}")
+        slug = label.lower().replace(" ", "-")
+        last: WorkflowResult | None = None
+        for attempt in range(max(1, attempts)):
+            last = self._open_subpage_once(label, slug=slug, item_id=item_id, attempt=attempt)
+            if last.success:
+                return last
+        return last
+
+    def _open_subpage_once(self, label: str, *, slug: str, item_id: str,
+                           attempt: int = 0) -> WorkflowResult:
+        """One read-aim-click-witness pass at a content row.  See `open_subpage`."""
+        frame, _ = self._shoot(item_id, "setup", f"subpage-before-{slug}-{attempt}")
         if frame is None:
             return WorkflowResult(False, item_id, "no frame to read the row from")
         box = content_box(self.window)
@@ -555,7 +648,7 @@ class CosmicSettingsWorkflow(Workflow):
             return WorkflowResult(False, item_id, str(error))
         line = find_phrase(before_words, label, region=box)
         if not line:
-            report = {"label": label, "located": False,
+            report = {"label": label, "located": False, "attempt": attempt,
                       "sample": " ".join(item.word for item in before_words[:60]),
                       "note": "the row was not readable; nothing was clicked"}
             if self.artifacts is not None:
@@ -563,7 +656,7 @@ class CosmicSettingsWorkflow(Workflow):
             return WorkflowResult(False, item_id, f"row {label!r} not readable", report)
         aim = control_aim(line[0]["first"].box)
         clicked = self._click_frame(*aim, note=f"sub-page row {label!r}", item_id=item_id)
-        after, _ = self._shoot(item_id, "verify", f"subpage-{label.lower().replace(' ', '-')}")
+        after, _ = self._shoot(item_id, "verify", f"subpage-{slug}-{attempt}")
         if after is None:
             return WorkflowResult(False, item_id, "no frame after clicking the row")
         effect = effect_summary(frame, after, aim)
@@ -574,7 +667,8 @@ class CosmicSettingsWorkflow(Workflow):
         before_set = {item.word.lower() for item in before_words}
         after_set = {item.word.lower() for item in after_words}
         new_words = sorted(after_set - before_set)
-        report = {"label": label, "located": True, "ocr_line": line[0]["line_words"], "aim": list(aim),
+        report = {"label": label, "located": True, "attempt": attempt,
+                  "ocr_line": line[0]["line_words"], "aim": list(aim),
                   "click": clicked, "effect": effect, "hover_only": looks_like_hover(effect),
                   "words_before": len(before_set), "words_after": len(after_set),
                   "new_words": new_words[:40], "active_page": active_page(),

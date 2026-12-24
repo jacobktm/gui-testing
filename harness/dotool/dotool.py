@@ -224,6 +224,28 @@ def mouseto(dest: tuple[float, float] = (0.0, 0.0), dtproc=None, delay: float = 
     return proc
 
 
+def wheel(amount: int = 1, dtproc=None, delay: float = 0.05):
+    """Scroll the wheel by `amount` notches.  Positive scrolls up, negative scrolls down.
+
+    Added 2026-12-24 because the harness had no wheel verb at all, which silently limited every page
+    taller than its window to the part that happened to fit: the Panel page on 10.17.90.120 reads, at the
+    top, `... Gap screen Extend panel edges to` - cut off mid-row at the bottom edge - and its opacity
+    row is below that, so the opacity test reported "the row could not be read".  `dotool --help` on the
+    installed 1.6 lists `wheel AMOUNT` and `hwheel AMOUNT`.  A wheel event goes to whatever is under the
+    pointer, so the pointer has to be inside the scrollable area first: see
+    `CosmicSettingsWorkflow.scroll`, which places it through the same output conversion a click uses.
+    """
+    proc, own = _ensure_process(dtproc)
+    try:
+        proc.stdin.write(f"wheel {int(amount)}\n")
+        proc.stdin.flush()
+        time.sleep(delay)
+    finally:
+        if own:
+            _finish(proc)
+    return proc
+
+
 def click(button: str = "left", dtproc=None, delay: float = 0.05):
     proc, own = _ensure_process(dtproc)
     try:

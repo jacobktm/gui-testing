@@ -14,6 +14,7 @@ from .dotool import (
     right_click,
     send_keys,
     type_text,
+    wheel,
 )
 
 __all__ = [
@@ -32,4 +33,5 @@ __all__ = [
     "right_click",
     "send_keys",
     "type_text",
+    "wheel",
 ]

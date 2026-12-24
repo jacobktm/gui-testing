@@ -191,8 +191,19 @@ def test_the_opacity_row_shows_a_value_that_moves(settings, panel_page):
 
     The opacity row draws its value as text (`100`), so the cleanest witness of all is available: read the
     number, act, read it again.  Skipped when the row cannot be read or the value cannot be moved.
+
+    The row is scrolled to first, because on 10.17.90.120 it sits below the fold: the words read at the
+    top of the Panel page end `... Gap screen Extend panel edges to`, a row cut in half by the bottom edge
+    of the window, and the first run to look reported only "no word matching '100' was read"
+    (run `20261224T210241Z-1d67d5`).
     """
     label = "100"
+    reveal = settings.reveal_word(label, item_id=f"{ADDED_OPACITY}.reveal")
+    if not reveal["found"]:
+        pytest.skip(
+            f"the opacity row could not be brought into view: {reveal['note']}; the bottom of the page "
+            f"reads {reveal['steps'][-1].get('last_words') if reveal['steps'] else 'nothing'} after "
+            f"{reveal['scrolls']} scrolls - a reachability gap, not a statement about the control")
     row = settings._slider_band(label, item_id=ADDED_OPACITY)
     if not row.get("found"):
         pytest.skip(f"the opacity row could not be read: {row.get('note')}; words: {row.get('words')}")

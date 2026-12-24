@@ -222,6 +222,14 @@ def find_phrase(words: Iterable[Word], label: str, *, region: Sequence[int] | No
     other words to the right of the first one, and the score is the number of following tokens
     found on the same line.
 
+    A row may carry more words than the label being searched for, and that is fine: the rule is that
+    every token appears somewhere to the right on the same line, not that the line stops there.
+    Measured on the 24.04 Date & time page on 2026-12-24, the time applet's row draws
+    `Date`(x 806) `&`(840) `time`(854) `applet`(887) `settings`(932) - `find_phrase(words,
+    "Date & time applet")` matches it, and the row was never the problem the way it looked at 21:04
+    that day, when the frames on that page read as `.`, `/` and `~` at conf 41-81 because the box was
+    holding a vertical display arrangement.
+
     Returns `[{"first": Word, "line": [Word, ...], "matched": n, "missing": [...]}]`.
     """
     tokens = _tokens(label)

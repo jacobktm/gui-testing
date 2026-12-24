@@ -10,11 +10,20 @@ time applet`.  The toggle writes one key, `com.system76.CosmicAppletTime/v1/mili
 Settings preview follows it in the same capture: `December 22, 2026 11:47AM` becomes
 `December 22, 2026 11:47`.
 
-The **top panel half did not follow**, and that is the finding this file records rather than hides:
-with the key written and the preview already showing `11:47`, the panel band still read
-`Dec 22, 11:47AM`, at 0 s, 6 s and 15 s after the click.  The panel assertions therefore sit in their
-own test, with the elapsed times in the failure message, so a green preview cannot mask a red panel
-and one run cannot blame the wrong half.
+The **top-panel half did not follow** on the box as it stood in December, and this file records the
+measurement rather than hiding it: with the key written and the preview already showing `11:47`, the
+panel band still read `Dec 22, 11:47AM` at 0 s, 6 s and 15 s after the click, and after a pointer nudge.
+The panel assertions therefore sit in their own test, with the elapsed times in the failure message, so
+a green preview cannot mask a red panel and one run cannot blame the wrong half.  **It did not reproduce
+on a freshly installed box**: run `20261224T185125Z-158626` on a 24.04 install made the same day read
+`Dec 24, 11:52AM` before the toggle and `Dec 24, 11:52` two seconds after it, with
+`cosmic-panel 1.12.0~1797539714~24.04~52b13c3`.  The rebuild changed the box's accumulated config *and*
+its packages at the same time, so which of the two mattered is not recoverable from what is left.
+
+Item 33's control is **not on the Date & time page**, which is why an earlier attempt at it skipped:
+it is inside **Date & time applet**, one level deeper.  Measured 2026-12-24 (probe run
+`20261224T210754Z-13d40d`): that sub-page's own column reads `Date` (y 290), `Day of week` (y 339) and
+**`Seconds`** (x 1142 y 387, conf 96.6) - a row no earlier run had opened.
 
 The **lock-screen half of item 32** is not witnessed: a locked session breaks every other capture in
 the run, and no measured lock-screen capture exists yet.  It is recorded as
@@ -27,7 +36,7 @@ import time
 
 import pytest
 
-from harness.cosmic.state import CONFIG_ROOT, STATE_ROOT, read_config_value
+from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, read_config_value, run_witness)
 
 pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
 
@@ -197,18 +206,128 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
                          config_roots=(CONFIG_ROOT, STATE_ROOT))
 
 
-def test_the_seconds_control_is_located_or_the_gap_is_recorded(settings, clock_page):
-    """Item 33 stays honest until its control is named by the screen, not by the checklist.
+#: the row one level deeper than the Date & time page, and the sub-page that holds it.  Both names come
+#: from what the screen draws, not from the checklist's wording.
+APPLET_PAGE = "Date & time applet"
+SECONDS_ROW = "Seconds"
+#: the time applet's own store.  The seconds key's name is what the first pass of this test has to
+#: discover, so the assertion is about the store, and the discovered key goes in the evidence.
+APPLET_STORE = "com.system76.CosmicAppletTime/v1"
+CLOCK_SECONDS = re.compile(r"\b\d{1,2}:\d{2}:\d{2}\b")
 
-    The Date & time page on this box reads `Time zone / 24-hour time / First day of week / Date &
-    time applet`, with no seconds switch: seconds are applet configuration reached somewhere else, so
-    the locator has to be measured before an assertion about it can mean anything.  The words that
-    were read go into the skip reason, which is the raw material for the next attempt.
+
+@pytest.fixture
+def applet_page(settings, clock_page):
+    """Date & time applet, reached from Date & time, or a skip naming the hop that failed.
+
+    `clock_page` is in the signature because this is a third level: Time & language -> Date & time ->
+    Date & time applet.  An earlier attempt at item 33 searched the middle page and skipped, which is how
+    the control stayed untested for as long as it did.
+    """
+    sub = settings.open_subpage(APPLET_PAGE, item_id=SECONDS)
+    if not sub.success:
+        pytest.skip(f"{APPLET_PAGE!r} did not open from the Date & time page: {sub.summary}")
+    return sub
+
+
+def _seconds_shown(settings, item_id: str) -> dict:
+    """Where a seconds field is being shown right now: the page's own preview and the top panel."""
+    preview = settings.content_words(item_id=item_id).get("text", "")
+    band = settings.panel_band(item_id=item_id)
+    return {"preview": preview, "preview_seconds": bool(CLOCK_SECONDS.search(preview)),
+            "panel": band.get("text"), "panel_seconds": bool(CLOCK_SECONDS.search(band.get("text") or ""))}
+
+
+def test_the_applet_page_names_a_seconds_row(settings, applet_page):
+    """The control exists, and this is what the row is called on screen.
+
+    Measured on 10.17.90.120 on 2026-12-24 (probe run `20261224T210754Z-13d40d`): the sub-page's own
+    column reads `Date` (y 290), `Day of week` (y 339) and `Seconds` (x 1142, y 387, conf 96.6).  Nothing
+    about the row was assumed: the sub-page was opened by its drawn name and its words were read.
     """
     content = settings.content_words(item_id=SECONDS)
     text = content.get("text", "")
-    if "econd" not in text:
-        pytest.skip(f"no seconds control on the Date & time page; words read: {text[:300]!r}")
+    if SECONDS_ROW.lower() not in text.lower():
+        pytest.skip(f"the {APPLET_PAGE!r} page shows no {SECONDS_ROW!r} row; words read: {text[:300]!r}")
+    settings.artifacts.record_test(
+        SECONDS, "passed", f"{APPLET_PAGE!r} offers a {SECONDS_ROW!r} row",
+        metadata={"subpage_opened_by": applet_page.summary, "words": text[:300]})
 
-    result = settings.act("Show seconds", item_id=SECONDS, config_roots=(CONFIG_ROOT, STATE_ROOT))
-    assert result.success, result.summary
+
+def test_toggling_the_seconds_row_changes_the_settings_preview(settings, applet_page):
+    """First half of item 33, asserted as a **change** rather than as "on", because the default is measured.
+
+    The key's name is discovered here, not assumed: the assertion is that the toggle wrote something in
+    the time applet's store, and the keys it touched are recorded so the next version of this test can
+    name one.
+    """
+    before = _seconds_shown(settings, SECONDS)
+    flipped = False
+    try:
+        result = settings.act(SECONDS_ROW, item_id=SECONDS, config_roots=(CONFIG_ROOT, STATE_ROOT))
+        flipped = result.success
+        assert result.success, (
+            f"the {SECONDS_ROW!r} row could not be toggled: {result.summary}; "
+            f"hover_only={result.data.get('hover_only')}")
+
+        keys = [key for diff in result.data["config_diff"].values()
+                for key in diff["appeared"] + diff["changed"]]
+        assert any(APPLET_STORE in key for key in keys), (
+            f"the {SECONDS_ROW!r} row wrote nothing under {APPLET_STORE}; touched {keys}")
+
+        after = _seconds_shown(settings, f"{SECONDS}.after")
+        assert after["preview_seconds"] != before["preview_seconds"], (
+            f"the Settings preview's seconds field did not change when {SECONDS_ROW!r} was toggled "
+            f"({before['preview_seconds']} -> {after['preview_seconds']}).  Before: "
+            f"{before['preview'][:180]!r}  After: {after['preview'][:180]!r}")
+        result.data["seconds_keys_touched"] = keys
+        result.data["preview_before"] = before["preview"][:180]
+        result.data["preview_after"] = after["preview"][:180]
+    finally:
+        if flipped:
+            back = settings.act(SECONDS_ROW, item_id=f"{SECONDS}.revert",
+                                config_roots=(CONFIG_ROOT, STATE_ROOT))
+            restored = _seconds_shown(settings, f"{SECONDS}.restored")
+            if restored["preview_seconds"] != before["preview_seconds"]:
+                print(f"[cosmic] WARNING: the seconds setting was not put back ({back.summary}); "
+                      f"{APPLET_STORE} may need clearing by hand", flush=True)
+
+
+def test_toggling_the_seconds_row_changes_the_top_panel(settings, applet_page):
+    """Second half of item 33: the panel shows the same thing the preview does.
+
+    Its own test, for the reason item 32's split exists: on this UI the preview has followed a time-format
+    change while the panel did not, and one test covering both would report that as "seconds are broken"
+    instead of naming the half that is broken.
+    """
+    before = _seconds_shown(settings, SECONDS)
+    flipped = False
+    readings: list[dict] = []
+    try:
+        result = settings.act(SECONDS_ROW, item_id=SECONDS, config_roots=(CONFIG_ROOT, STATE_ROOT))
+        flipped = result.success
+        assert result.success, f"the {SECONDS_ROW!r} row could not be toggled: {result.summary}"
+
+        elapsed = 0
+        for wait in PANEL_GRACE_SECONDS:
+            time.sleep(max(0.0, wait - elapsed))
+            elapsed = wait
+            band = settings.panel_band(item_id=f"{SECONDS}.panel+{wait}", evidence=True)
+            text = band.get("text") or ""
+            readings.append({"after_seconds": wait, "text": text,
+                             "seconds": bool(CLOCK_SECONDS.search(text))})
+            if CLOCK_SECONDS.search(text) != before["panel_seconds"]:
+                result.data["panel_readings"] = readings
+                return
+
+        versions = run_witness(VERSION_QUERY)["answer"]
+        pytest.fail(
+            f"the top panel's seconds field did not change within {PANEL_GRACE_SECONDS[-1]} s of toggling "
+            f"{SECONDS_ROW!r}: it read {before['panel']!r} before and {readings[-1]['text']!r} after, while "
+            f"the preview read {before['preview'][:120]!r}.  Drawn by: {versions}.  Strip crops of every "
+            f"reading are in this bundle under {SECONDS}.")
+    finally:
+        result.data["panel_readings"] = readings
+        if flipped:
+            settings.act(SECONDS_ROW, item_id=f"{SECONDS}.revert2",
+                         config_roots=(CONFIG_ROOT, STATE_ROOT))

@@ -173,6 +173,71 @@ because losing an artifact must never become a product verdict.  The earlier rea
 surfaced is instructive: the workflow's own `locate` calls pass `""` for the frame path, so the type
 error was unreachable from the suite and only a new caller walked into it.
 
+## Three capability gaps the page work exposed, all of them the harness's
+
+### A display arrangement can be left wrong, and nothing in the suite noticed
+
+After `tests/cosmic-settings/test_display_rearrange.py` passed both of its tests, the box was found
+holding `HDMI-A-1 (0,0) / eDP-1 (0,1080)` — a **vertical** stack, neither of the two horizontal layouts
+those tests move between.  The next capture read `1920x2280` instead of `3840x1200`, and the applet probe
+that ran next produced frames that OCR read as `.`, `/` and `~` at conf 41–81 with `0 px changed`.  That
+is why its two runs at 21:03 and 21:04 look inexplicable: every coordinate in a GUI test is meaningless
+once the layout is not the one the box is supposed to have.
+
+The cause was not established, and `set_positions` is now written so the next occurrence answers it
+itself: it used to fire every `cosmic-randr position` call, **discard the return code and stderr**, and
+re-read once immediately.  It now records each call's exit status and stderr, waits, and re-reads twice,
+so a rejected call and an effect that lands late are told apart.  Related: the test's own restore check is
+deliberately a warning rather than an assertion — correct, since a failed cleanup is not a product fault —
+which is exactly why a failed restore passed unnoticed.  It prints the same evidence now.
+
+### The harness had no wheel
+
+No scroll verb existed anywhere, so every page taller than its window had only ever been read in the part
+that happened to fit.  The measured symptom is the Panel page on this box: at the top, its words end
+`... Gap screen Extend panel edges to` — a row cut in half by the bottom edge of the window — and the
+opacity row was reported as "no word matching '100' was read".  `dotool --help` on the installed 1.6 lists
+`wheel AMOUNT` and `hwheel AMOUNT`, so `harness/dotool` gained `wheel`, and the workflow gained
+`scroll` (pointer placed through the same output conversion a click uses, same refusal rule) and
+`reveal_word` (scroll until a word is readable, recording the last words at each step).
+
+Whether a control is **below the fold** or **not on the page at all** changes a verdict, and before this
+there was no way to ask the question.
+
+### A green test's failure path was a `NameError`
+
+`tests/cosmic-settings/test_time_format.py` called `run_witness(...)` twice, on the failure paths of two
+tests that pass on this box, and never imported it.  Anyone trying to reproduce the panel finding on a box
+where it *does* reproduce would have gotten a stack trace instead of the finding.  Fixed.  The general
+shape is worth keeping: an assertion message is code that runs once a year, on the day it matters most.
+
+## Item 33's control was one level deeper than the search
+
+The seconds toggle is not on the Date & time page.  It is inside **Date & time applet**, and the row's own
+words, read on 2026-12-24 (probe run `20261224T210754Z-13d40d`):
+
+| on the Date & time page | on the Date & time applet page |
+|---|---|
+| the row reads `Date`(x 806) `&`(840) `time`(854) `applet`(887) `settings`(932) at y 633–634, with COSMIC's opening `>` at `[1401, 632]` | its own column reads `Date` (x 1142, y 290), `Day of week` (y 339) and **`Seconds`** (x 1142, y 387, conf 96.6) |
+
+`open_subpage("Date & time applet")` opened it — `26 552 px, 3 new words`.  Two things about that sentence
+are worth keeping, because both looked like blockers at the time:
+
+* the row's words come out **in label order**, so `find_phrase`'s rule (every token of the label to the
+  right on one line, a line may carry more words than the label) already matches it.  A change to the
+  matcher to accept out-of-order words was written, deployed, and reverted: it was justified by the two
+  runs above, whose frames were unreadable for the layout reason, not because the row was strange.
+* what did fail once was the click, not the match: `open_subpage("Date & time")` reported
+  `'Date & time': 0 px, 0 new words` at 21:03 on a row it had just aimed at, while a minute earlier the
+  same call read `17 033 px, 25 new words`.  A first click that changes nothing is real, so
+  `open_subpage` now re-reads and re-aims once, which also means a row that moved is aimed at where it is.
+
+Item 33 therefore went from "skipped, gap" to three tests: the sub-page names a `Seconds` row; toggling it
+changes the Settings preview's seconds field; toggling it changes the top panel's.  The key's name is
+discovered rather than assumed — the assertion is that something was written under
+`com.system76.CosmicAppletTime/v1`, and the keys touched are recorded so the next version of the test can
+name one.
+
 ## Also fixed while working on this page
 
 `go_to_page` takes the **page key**, and looks up the sidebar word (`SIDEBAR_LABELS["displays"]` →

@@ -45,6 +45,19 @@ class Coords:
         "profile_balanced": (0.955, 0.165),
         "profile_performance": (0.955, 0.21),
     }
+    POP_26 = {
+        # Pop!_OS 26.04 (COSMIC) profile rows, in the menu the **battery applet**
+        # opens (the power-button icon there opens a session-only menu).  The x is
+        # measured - the battery-applet icon, located by set-of-mark + effect on
+        # 2026-12-25 (its click grows the 578 px menu at frame x 2200-2560).  The
+        # y values below are provisional reads of that menu and are being
+        # re-measured by scripts/measure_menu_rows.py on the 26.04 box; replace
+        # them with the measured band centres, as was done for POP_24.
+        "open_settings": (0.9627, 0.0097),
+        "profile_battery": (0.9627, 0.115),
+        "profile_balanced": (0.9627, 0.167),
+        "profile_performance": (0.9627, 0.219),
+    }
     UBUNTU_26 = {
         "open_settings": OPEN,
         "extra_click": (0.875, 0.23),

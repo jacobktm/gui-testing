@@ -134,8 +134,17 @@ def test_the_balance_row_moves_the_disc_and_the_channels(settings, sound_page):
         # The middle of the track is the end of the cycle, and it doubles as the restore: from either lean,
         # one press at 0.5 must bring the channels back together.  This failed in no probe; if it fails here,
         # it is the row's own midpoint not meaning anything, which is a product answer.
-        back = settled_state("sink", None, until=lambda s: _centred(_channels(s)),
-                             timeout=6.0)
+        # (The first version of this block *asserted* the centre and never **pressed** it - the loop ends at
+        # 0.7, the channels lean right, and the wait for centring timed out on a press that did not exist:
+        # `left the channels at {'front-left': 34, 'front-right': 40}`, sound-bal2.log, 2026-12-25.  The
+        # failure blamed the row for an actuation of mine that was never sent.  The `finally` restore, which
+        # does press, then put the box back at 40/40 centered - the restore machinery earning its keep while
+        # the test above it was wrong.)
+        centre = settings.press_slider_fraction(BALANCE_ROW, 0.5, item_id=f"{ADDED_WORKS}.centre")
+        if not centre["found"]:
+            pytest.skip(f"the middle of the balance track could not be pressed: {centre.get('note')}")
+        readings["centre-press"] = {"aim": centre["aim"], "disc_x": centre["disc_x"], "ratio": centre["ratio"]}
+        back = settled_state("sink", None, until=lambda s: _centred(_channels(s)))
         readings["centre"] = {"after": _channels(back), "settled": back["settled"], "attempts": back["attempts"]}
         assert back["settled"], (
             f"after pressing left and right, the middle of the track left the channels at {_channels(back)} - "

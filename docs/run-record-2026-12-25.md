@@ -710,3 +710,42 @@ second click on the applet icon is a clean toggle-close.  `locate()`'s verify co
 hard way during the mapping: it must **click** (a diff-only verify can never pass), and `mouseto` takes
 normalized percentages — pixel coordinates are silently clamped to 1.0, which produced two "nothing opened"
 probes before the mechanism was read.
+
+## The 24.04 box grew a second monitor, and the geometry model broke in two places
+
+`./pytest.sh cosmic-settings` on the 24.04 box refused to start: **"Refusing to start: the desktop did not
+respond to the harness"** (changed fraction 0.0001).  The refusal was correct behaviour and the desktop was
+fine — the harness's own frame/click-space model was not.  `cosmic-randr` shows why: the box now has **two
+enabled outputs**, `HDMI-A-1` (ViewSonic VX2370, 1920x1080, scale 1, position 0,0) and `eDP-1` (3840x2400 at
+scale 2, moved to position 1920,0), and `/sys/class/drm/card1-HDMI-A-1/status` says `connected`, so this is a
+real lab change, not a leftover config.
+
+Two separate bugs followed from it:
+
+* **the preflight measured a box on the wrong output.**  Its report read
+  `frames: 3840x1200 px = 1920x1080 click space at 2.0x scale` — a scale factor invented from a width ratio,
+  when 3840 is really *two 1920-wide outputs side by side*.  The click therefore built its menu box at frame
+  x 2591..3840; probing the same click afterwards showed the menu opening at **1560..1920** (icon highlight
+  at 1812,0,40x32) — a thousand pixels to the left, on the output the click actually reaches.  A COSMIC frame
+  is the **logical union** of the outputs while a normalized click is a fraction of **one** output, and this
+  is the same class as the 26.04 `menu_box` bug found the same day; `clicked_output_rect()` now asks
+  `cosmic-randr` (via `harness/display/randr.py`, which already models positions, scales and the frame
+  origin) which output the resolved geometry belongs to, `layout_note()` prints the arrangement instead of
+  inventing a scale, and `menu_box()` takes the rect.  With the fix the same preflight reports
+  `changed fraction in (1295, 16, 1920, 520): 0.2145 — OK`.
+* **`logical_resolution()` returned 960x540 — a panel size belonging to no output.**  `scale_factor()` took
+  the first `Scale:` in the `cosmic-randr` dump (200%, the eDP) and `cosmic_output_mode()` took the first
+  current-mode line (1920x1080, the HDMI — which came first that run); the geometry matched a mode, got
+  divided by the *other* output's scale, and the flavor's `coord_source` — which scales every stored
+  coordinate in a run — reported half the click space.  Which output wins each scan depends on listing order
+  (a later call in the same session returned `scale_factor: 1.0`), so the answer was a coin flip.  It now
+  answers from the structured per-output parse, matching the output whose logical size or physical mode *is*
+  the resolved geometry, and falls back to trusting the resolver rather than mixing two outputs' numbers.
+  The scan-based path survives only where `cosmic-randr` cannot describe the session (the GNOME/X11 boxes).
+
+Two things the episode is worth keeping straight.  The stale content inside the preflight's own frame — a
+Sound-settings window and an applet menu under a clock reading *Dec 28* on a box that booted Dec 24 — is the
+project's known **stale repaint**, not evidence: two fresh captures 3 s apart showed both panel bands live and
+both clocks agreeing.  And the second monitor is not only a hazard: `setup_requirements` lists "the Displays
+items need a second enabled output" as an optional requirement, so this box can now run items the single-panel
+boxes could not.

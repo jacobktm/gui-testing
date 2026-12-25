@@ -346,6 +346,32 @@ def crop_to_monitor(
     return output_path
 
 
+def _origin_monitor_index(monitors: list[dict[str, Any]]) -> int | None:
+    """The monitor at the layout's top-left, or None if the list says nothing.
+
+    COSMIC measures a normalized click against ONE output and draws that output's
+    panel tray - and every menu hanging off it - on that same output, the one at
+    the layout origin.  Measured on both COSMIC boxes on 2026-12-25: on the 24.04
+    box (HDMI 1920x1080 at 0,0 plus a 3840x2400/200% eDP at 1920,0) the flavor's
+    0.955 click opened the applet menu at frame x 1560..1920; on the 26.04 box
+    (2560x1440 at 0,0 plus 1707x1067/2 at 2560,0) the battery-applet click opened
+    its 578 px menu at frame x 2200..2560.  So when the window-based resolver
+    cannot say where the compositor mapped a window, the output a panel click can
+    actually reach is the one at the origin - a better answer than failing the
+    read, which is what the 26.04 power run did five times in a row
+    (item `gui.power_profile_detect`, bundle 20261225T063640Z-4e05f3, and again
+    with the 2026-12-25 applet fix in place: `~/logs/gui-profile-2604.log`).
+    """
+    usable = [m for m in monitors if m.get("x") is not None and m.get("y") is not None]
+    if not usable:
+        return None
+    return min(
+        range(len(monitors)),
+        key=lambda i: (monitors[i].get("x") if monitors[i].get("x") is not None else 1 << 60,
+                       monitors[i].get("y") if monitors[i].get("y") is not None else 1 << 60),
+    )
+
+
 def _resolve_active_index(
     monitors: list[dict[str, Any]],
     active_index: int | None,
@@ -372,8 +398,26 @@ def _resolve_active_index(
     except Exception as exc:
         raise ScreenshotError(f"could not determine active display: {exc}") from exc
     if index is None:
-        raise ScreenshotError(
-            "could not determine active display; pass active_index explicitly"
+        # The window-based resolver could not say where the compositor mapped its
+        # 10x10 probe window.  For a panel applet that is not the end of the road:
+        # COSMIC draws the tray, and the menus hanging off it, on the output the
+        # clicks belong to - the one at the layout origin.  Cropping that is a
+        # stated guess, not a silent one: the reason is logged, and the crop
+        # metadata still reports which index was used.
+        index = _origin_monitor_index(monitors)
+        if index is None:
+            raise ScreenshotError(
+                "could not determine active display; pass active_index explicitly"
+            )
+        import sys
+
+        print(
+            f"[capture] the window resolver found no active display; cropping monitor "
+            f"{index} of {len(monitors)} - the output at the layout origin, which is "
+            f"where COSMIC's panel tray and its menus are (measured 2026-12-25 on both "
+            f"COSMIC boxes)",
+            file=sys.stderr,
+            flush=True,
         )
     return index
 

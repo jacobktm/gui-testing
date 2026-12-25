@@ -34,7 +34,9 @@ of them was real**:
   attribute was never the class's to define;
 * **one name bound to two classes is no answer at all**.  `crops` is a `list[DisplayCrop]` in one function and a
   `DisplayCrops` in another; the checker is per-module and has no scopes, so the honest response is silence, and
-  guessing produced two `crops.append` findings.
+  guessing produced two `crops.append` findings.  The rule has two halves - a name bound to two *classes*, and a
+  name that is class-bound **and** a named container - and both must silence it; dropping the second half at the
+  call site is how those two findings came back on 2026-12-25, this time printed by the pre-commit hook.
 
 What it deliberately does **not** reach: a receiver that is itself an attribute, like `settings.artifacts` in the
 first example above, or a name bound to **what a function returns**.  Resolving those means knowing the declared
@@ -219,7 +221,7 @@ def _bindings(module: ast.Module, classes: set[str]) -> tuple[dict[str, dict[str
 
 
 def check_tree(tree: ast.Module, members: dict[str, set[str]], hush: set[str],
-               bound: dict[str, dict[str, int]]) -> list[tuple[int, str]]:
+               bound: dict[str, dict[str, int]], containers: set[str]) -> list[tuple[int, str]]:
     """`(line, message)` for every attribute read off a typed name whose class does not define it."""
     findings: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -239,6 +241,14 @@ def check_tree(tree: ast.Module, members: dict[str, set[str]], hush: set[str],
             # one function and a `DisplayCrops` in another.  This checker is per-module and deliberately shallow
             # (no scopes), so a multiply-bound name has no single answer, and guessing one produced two findings
             # about `crops.append` on 2026-12-25 out of a set that was already all false positives.
+            continue
+        if node.value.id in containers:
+            # The other half of that same rule, and the half this function originally forgot: `crops` is bound to
+            # **one** repo class (from `crop_displays(...)`, whose return annotation says so) and is also a named
+            # container elsewhere in the module (`crops: list[DisplayCrop] = []`).  Two answers, no scope to tell
+            # which one this read is inside, so silence - and a container's attributes are the collection's
+            # anyway, which the checker knows nothing about.  Dropping this set at the call site is exactly how
+            # the two `crops.append` findings came back and were printed by the pre-commit hook on 2026-12-25.
             continue
         for cls, declared_line in owners.items():
             known = members.get(cls)
@@ -305,8 +315,8 @@ def main(argv: list[str]) -> int:
 
     problems: list[str] = []
     for path, tree in trees.items():
-        bound, _containers = _bindings(tree, classes)
-        for line, message in check_tree(tree, members, hush, bound):
+        bound, containers = _bindings(tree, classes)
+        for line, message in check_tree(tree, members, hush, bound, containers):
             problems.append(f"{path}:{line}: {message}")
 
     for line in sorted(set(problems))[:40]:

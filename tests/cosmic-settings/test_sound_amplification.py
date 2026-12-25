@@ -184,9 +184,15 @@ def test_the_amplification_switch_changes_its_stored_state(settings, sound_page)
                                                  "click": click, "restore": back})
         left = {w: back[w] for w in ("sink", "source") if not back[w]["reached"]}
         if left:
-            print(f"[sound] WARNING: left {sorted(left)} amplification at "
-                  f"{ {w: left[w]['state']['value']!r for w in left} }, the default is off; clicks: "
-                  f"{ {w: len(left[w]['attempts']) for w in left} }", flush=True)
+            # Named dicts, not braces inside the f-string: `f"{ {...value...!r for w in left} }"` put `!r` **inside**
+            # the comprehension, where it is not a conversion specifier but a syntax error - and the tree-compile
+            # gate caught it on the box at collection time (sound-amp5.log, 2026-12-25: "Refusing to start: this
+            # checkout does not compile. test_sound_amplification.py:188: f-string: expecting a valid expression
+            # after '{'"), before any GUI work was spent.
+            stuck = {w: left[w]["state"]["value"] for w in left}
+            clicks = {w: len(left[w]["attempts"]) for w in left}
+            print(f"[sound] WARNING: left {sorted(left)} amplification at {stuck!r}, the default is off; "
+                  f"clicks: {clicks}", flush=True)
 
 
 def test_amplification_raises_the_output_row_and_the_server_agree(settings, sound_page):
@@ -271,8 +277,9 @@ def test_amplification_raises_the_output_row_and_the_server_agree(settings, soun
         back_switch = _restore_switches(settings, item_id=f"{ADDED_CEILING}.restore-switch")
         left = {w: back_switch[w] for w in ("sink", "source") if not back_switch[w]["reached"]}
         if left:
-            print(f"[sound] WARNING: left {sorted(left)} amplification at "
-                  f"{ {w: left[w]['state']['value']!r for w in left} }, the default is off", flush=True)
+            stuck = {w: left[w]["state"]["value"] for w in left}
+            print(f"[sound] WARNING: left {sorted(left)} amplification at {stuck!r}, the default is off",
+                  flush=True)
         settled = device_state("sink")
         if start_level.get("percent") is not None and settled.get("percent") is not None \
                 and abs(settled["percent"] - start_level["percent"]) > 3:

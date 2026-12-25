@@ -152,9 +152,9 @@ if [[ -f scripts/check_attrs.py ]]; then
 fi
 
 if [[ "$FAILED" -ne 0 ]]; then
-    echo "pre-commit: commit refused (${SECONDS - START}s).  Fix the findings above, or use --no-verify" >&2
+    echo "pre-commit: commit refused ($((SECONDS - START))s).  Fix the findings above, or use --no-verify" >&2
     echo "            knowing that nothing was validated." >&2
     exit 1
 fi
-echo "pre-commit: OK - compiles, shell parses, imports bind; advisory checks quiet (${SECONDS - START}s)"
+echo "pre-commit: OK - compiles, shell parses, imports bind; advisory checks quiet ($((SECONDS - START))s)"
 exit 0

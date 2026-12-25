@@ -527,3 +527,66 @@ sink stayed put — and `restored to 27% for the sink (server agreed after 1 rea
   10 read(s)`) and the WARNING reported the source at 75% — a true warning about a box left wrong, again the
   behaviour the earlier fixes demanded.  Box cleanup after the batch: `pactl set-sink-volume …analog-stereo
   40%` and `set-source-volume …85%`, followed by a no-press Sound survey (`~/logs/sound-survey2.log`).
+
+## A confident wrong number: OCR fuses an icon, the model segments it, and the reader's order flips
+
+The `385` survived the plausibility guard, and then survived the confidence gate too.  `sound-vol7.log`: the
+input test's deliberate re-read read `Input volume & 385` again — the same fused word, not one bad crop, so the
+guard's "re-read once" tier did exactly what it was built to do and reported the reading as unusable.  The gate
+that followed (`OCR_DIGIT_CONF = 80`, one digit word believed only above it) was deployed and `sound-vol8.log`
+still printed `value 385 read by OCR`: on that capture the fused word's confidence sat **above** the threshold.
+Confidence cannot separate a clean `85` from `385`, because to tesseract they are one word.
+
+What settled it was the bundle, not another guess.  Bundle `20261225T063127Z-0212b7` already contained the
+model's answer for the same crop, same call shape (`items/…Input_volume.value.reread.value/verify`): the enlarged
+row shown to the model returned
+
+    response: The number displayed next to the microphone icon, situated between the "nput volume" text and
+              the slider bar, is clearly visible.
+    ANSWER: 85
+
+The server said 85, the model said 85, OCR said 385 — and the mechanism is segmentation, not confidence: OCR
+cannot cut a microphone icon away from the number next to it, and the model can.  So `slider_value` now asks the
+**model first** and keeps OCR as the fallback tier (single digit word, conf ≥ 80), with every old refusal kept;
+the model has read every printed number it was asked about on these rows (85, 100, 150, 0, 50) correctly.  The
+answer parse takes the **last** number in the reply, so a stray digit in the model's reasoning sentence cannot
+become the value.  And the `_plausible_value` guard stays as the second net: it is the run-by-run evidence that
+the guard is what kept vol6/vol7/vol8 from aiming at the phantom, and a reading path can regress again.
+
+`slider_value`'s old docstring justified OCR-first with "the thing being read is text" — true, and the wrong
+ordering anyway: text is not only text when an icon sits next to it.  Every inversion in this harness so far has
+come from a measurement that named the mechanism; this one came from a bundle artifact written by the very run
+the phantom corrupted.
+
+## The Balance row, probed before tested — and this server never prints `Balance:`
+
+`probes/sound_rows.py --balance` (`~/logs/sound-bal1.log`) drove the row the probe had measured
+(track `[1187, 390, 167, 24]`, complete, disc centred at ratio 0.497) with presses at fractions 0.3 / 0.7 / 0.5,
+and both questions answered cleanly, separately:
+
+| press | the control (pixels) | the product (`pactl` channels) |
+| --- | --- | --- |
+| 0.3 (x 1237) | disc 1270 → 1236, ratio 0.497 → 0.293 | `{37, 37}` → `{front-left 37, front-right 31}` — the **right** channel dropped |
+| 0.7 (x 1303) | disc 1236 → 1302, ratio → 0.689 | `{37, 31}` → `{31, 37}` — the lean crossed to the other side |
+| 0.5 (x 1270) | disc 1302 → 1269, ratio → 0.491 | `{31, 37}` → `{37, 37}` — centred again |
+
+Three facts for the test writer, all from this one probe:
+
+* **the witness is per-channel percents, never the `Balance:` line** — the parsed `balance` stayed `None`
+  through every press because this server does not print that line at all.  `harness/cosmic/audio.py`'s
+  docstring had claimed the opposite from an untouched-box reading (`Balance: 0.00`); the probe falsified it
+  and the docstring now says what the press measured.
+* **the row prints no number** — the enlarged crop answered `ANSWER: NONE`, the words are
+  `Balance Left … Right` — so there is no target for `set_slider_value`, and the aim has to be a fraction of
+  the pixel-measured track.  That became `press_slider_fraction` (public, same no-blind-aiming rule: press only
+  when the track is complete), which the probe had been duplicating.
+* **the peak channel is preserved** (37 stayed the max through all three presses) — the balance-vs-volume
+  invariant the test asserts: balance redistributes, it does not raise.
+
+The test file that came out of it (`tests/cosmic-settings/test_sound_balance.py`, two tests for the checklist
+item's two claims) needed one correction caught in static review before it ever ran: its "did the volume drag
+move" check compared the settled **mean** channel percent against the row's number, and with the balance leaning
+those legitimately differ — a row at 50 over channels 50/44 means 47, and a tolerance wide enough to survive
+that would be too wide to notice a drag not landing.  The check moved to the loud channel moving toward the
+target.  A mean lies about balance in two directions now, and both were caught only because the first docstring
+bullet about means was already written down.

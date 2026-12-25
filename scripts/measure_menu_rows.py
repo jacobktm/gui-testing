@@ -143,7 +143,7 @@ def main(argv: list[str]) -> int:
         lock screen, not a menu.  Decide that question before any row is judged, by
         comparing frames around the open click, in frame pixels.
         """
-        from gui_preflight import changed_fraction, image_size, menu_box
+        from gui_preflight import changed_fraction, clicked_output_rect, image_size, menu_box
         from harness.screenshots import capture
 
         wf.driver.go_to((0.5, 0.5))
@@ -162,11 +162,21 @@ def main(argv: list[str]) -> int:
             return False, f"cannot capture a frame: {exc}"
         dismiss()
         width, height = image_size(after)
-        box = menu_box(width, height, adjust_coords(clicks[0], src, panel), click_width=src[0])
+        try:
+            from harness.display.randr import cosmic_randr
+
+            outputs = cosmic_randr()
+        except Exception:
+            outputs = []
+        rect = clicked_output_rect(outputs, src, (width, height))
+        box = menu_box(width, height, adjust_coords(clicks[0], src, panel),
+                       click_width=(rect[2] - rect[0]) if rect else src[0], output_rect=rect)
         fraction = changed_fraction(before, after, box)
         return fraction >= MENU_CHANGE_THRESHOLD, (
             f"changed fraction {fraction:.4f} in {box} (frames {width}x{height}, "
-            f"click space {panel[0]}x{panel[1]}, threshold {MENU_CHANGE_THRESHOLD})"
+            f"click space {panel[0]}x{panel[1]}"
+            + (f", clicked output {rect[:2]}..{rect[2:]}" if rect else "")
+            + f", threshold {MENU_CHANGE_THRESHOLD})"
         )
 
     answers, why = desktop_answers()

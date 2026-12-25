@@ -59,7 +59,8 @@ def changed_fraction(path_a: str, path_b: str, box: tuple[int, int, int, int]) -
 
 
 def menu_box(width: int, height: int, click: tuple[float, float],
-             click_width: int | None = None) -> tuple[int, int, int, int]:
+             click_width: int | None = None,
+             output_rect: tuple[int, int, int, int] | None = None) -> tuple[int, int, int, int]:
     """The region a menu opened from `click` would cover, in **frame pixels**.
 
     Anchored at the click and extending down and to the left, because both
@@ -72,23 +73,88 @@ def menu_box(width: int, height: int, click: tuple[float, float],
     desktop to the left of the menu and measured 0.0000 changed - a false
     "desktop cannot be driven" that aborted a run whose desktop was working.
     Normalized click coordinates are fractions of the output, so scaling them by
-    the frame's own size is correct at any scale.
+    the frame's own size is correct at any scale **for a box with one output**.
 
-    ``click_width`` is the width the click's normalization belongs to, when that
-    is NOT the frame width.  Measured on the 26.04 box 2026-12-25: COSMIC
-    normalizes clicks against the **primary output** (2560) while the frame spans
-    every output (4267), so the battery-applet click at norm 0.9627 draws its
-    menu at frame x 2200..2560 - and a box built as `(0.9627 - 0.28) * 4267 =
-    2913 .. 4267` sat in the bare desktop right of the menu and measured 0.0001,
-    a false "desktop cannot be driven" for a desktop whose menu was demonstrably
-    opening.  Pass the click space's width and the box follows the click home.
+    ``click_width``/``output_rect`` cover the multi-output case, measured on both
+    COSMIC boxes on 2026-12-25.  A COSMIC screenshot is the *logical union* of the
+    enabled outputs while a normalized click is a fraction of **one** output - the
+    one the geometry resolver reports, at the frame's origin - so scaling the
+    click by the frame width lands the box on another output entirely.  On the
+    26.04 box (frame 4267, click space 2560) that put the box at 2913..4267 while
+    the menu grew at 2200..2560; on the 24.04 box with a second monitor attached
+    (frame 3840 = two 1920-wide outputs, click space 1920) it put the box at
+    2591..3840 while the menu grew at 1560..1920.  Both read as changed fraction
+    ~0.0001, i.e. "the desktop did not respond", for a desktop whose menu was
+    demonstrably opening.  Pass the clicked output's rect (from `cosmic-randr`,
+    in frame pixels) and the box follows the click home.
     """
-    base = click_width if click_width else width
-    x0 = max(0, int((click[0] - 0.28) * base))
+    left, _top, right, _bottom = output_rect if output_rect else (0, 0, width, height)
+    base = click_width if click_width else (right - left)
+    x0 = max(left, int(left + (click[0] - 0.28) * base))
     y0 = max(0, int(click[1] * height))
-    x1 = min(width, base) if click_width else width
+    x1 = right
     y1 = min(height, int(y0 + 0.42 * height))
     return (x0, y0, x1, y1)
+
+
+def clicked_output_rect(outputs, click_space: tuple[int, int],
+                        frame_size: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    """The rect, in frame pixels, of the output a normalized click belongs to.
+
+    Returns None when the frame is NOT the logical union of the enabled outputs -
+    which is what a single scaled output looks like (the 24.04 panel of 2026-12-14:
+    one output, logical 1920x1200, captured 3840x2400).  In that case the old rule
+    - the click is a fraction of the whole frame - is right, and this says so by
+    returning nothing.
+
+    With two or more outputs a COSMIC frame IS the logical union (26.04: 2560+1707
+    = 4267 x 1440; 24.04 with its second monitor: 1920+1920 = 3840 x 1200), so each
+    output's rect is its position minus the frame origin, in logical pixels 1:1
+    with the frame, and the click belongs to the output the geometry resolver
+    reported.
+    """
+    from harness.display.randr import enabled_outputs, origin
+
+    live = enabled_outputs(outputs)
+    if len(live) < 2:
+        return None
+    o = origin(live)
+    union_w = max(out.position[0] + out.logical[0] for out in live) - o[0]
+    union_h = max(out.position[1] + out.logical[1] for out in live) - o[1]
+    if (union_w, union_h) != tuple(frame_size):
+        return None
+    clicked = next((out for out in live if out.logical == tuple(click_space)), live[0])
+    left, top = clicked.position[0] - o[0], clicked.position[1] - o[1]
+    return (left, top, left + clicked.logical[0], top + clicked.logical[1])
+
+
+def layout_note(outputs, click_space: tuple[int, int],
+                frame_size: tuple[int, int]) -> str:
+    """What the frame actually is, in one honest line.
+
+    The preflight used to print `frames: 3840x1200 px = 1920x1080 click space at
+    2.0x scale` for a frame that is not a scaled single output at all but two
+    outputs side by side, and that single wrong line is what made an unresponsive
+    box look like the only possible diagnosis.
+    """
+    from harness.display.randr import enabled_outputs, origin
+
+    live = enabled_outputs(outputs)
+    if not live:
+        return f"frames: {frame_size[0]}x{frame_size[1]} px (cosmic-randr gave no outputs)"
+    o = origin(live)
+    parts = ", ".join(
+        f"{out.name} {out.logical[0]}x{out.logical[1]} (mode {out.mode[0]}x{out.mode[1]}) "
+        f"@ {out.position[0] - o[0]},{out.position[1] - o[1]} scale {out.scale:g}"
+        for out in live)
+    union = (max(out.position[0] + out.logical[0] for out in live) - o[0],
+             max(out.position[1] + out.logical[1] for out in live) - o[1])
+    if len(live) > 1 and union == tuple(frame_size):
+        return (f"frames: {frame_size[0]}x{frame_size[1]} px = the LOGICAL UNION of "
+                f"{len(live)} outputs [{parts}]; clicks are fractions of one output "
+                f"({click_space[0]}x{click_space[1]}), not of the frame")
+    return (f"frames: {frame_size[0]}x{frame_size[1]} px = {click_space[0]}x{click_space[1]} "
+            f"click space at {frame_size[0] / max(1, click_space[0]):.1f}x scale [{parts}]")
 
 
 def main(argv: list[str]) -> int:
@@ -140,11 +206,22 @@ def main(argv: list[str]) -> int:
         print(f"FAIL: cannot capture a frame: {exc}")
         return 1
     frame_width, frame_height = image_size(before)
-    if (frame_width, frame_height) != (width, height):
-        # The compositor scales the output: the frames are bigger than the click
-        # space.  Anything measured on a frame has to be measured in frame pixels.
+    try:
+        from harness.display.randr import cosmic_randr
+
+        outputs = cosmic_randr()
+    except Exception as exc:
+        outputs = []
+        print(f"cosmic-randr unavailable: {exc}")
+    if outputs:
+        print(layout_note(outputs, (width, height), (frame_width, frame_height)))
+    elif (frame_width, frame_height) != (width, height):
         print(f"frames: {frame_width}x{frame_height} px "
               f"= {width}x{height} click space at {frame_width / width:.1f}x scale")
+    rect = clicked_output_rect(outputs, (width, height), (frame_width, frame_height))
+    if rect:
+        print(f"the click belongs to the output at frame {rect[:2]}..{rect[2:]}: "
+              f"that is where a menu can appear")
 
     def tap(nx: float, ny: float) -> None:
         mouseto((nx, ny))
@@ -164,7 +241,8 @@ def main(argv: list[str]) -> int:
     time.sleep(1.5)
     after = capture(shot_dir / "gui-preflight-after.png").path
 
-    box = menu_box(frame_width, frame_height, target)
+    box = menu_box(frame_width, frame_height, target,
+                   click_width=(rect[2] - rect[0]) if rect else None, output_rect=rect)
     fraction = changed_fraction(before, after, box)
     tap(0.5, 0.5)  # leave the desktop as found
 
@@ -180,7 +258,9 @@ def main(argv: list[str]) -> int:
         "      so this is the only way to see it. Also possible: input injection\n"
         "      is not reaching the compositor (dotool/dotoold, /dev/uinput, the\n"
         "      input group), or this flavor's open coordinate belongs to another\n"
-        f"      release. Sessions found: wayland={display or 'none'}, x11={xdisplay or 'none'}.\n"
+        "      release, or - on a box with more than one output - the output the\n"
+        "      clicks land on has no panel tray drawn while another output does.\n"
+        f"      Sessions found: wayland={display or 'none'}, x11={xdisplay or 'none'}.\n"
         f"      Frames: {before} {after}"
     )
     if args.allow_locked:

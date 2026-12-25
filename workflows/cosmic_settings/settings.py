@@ -1661,6 +1661,7 @@ class CosmicSettingsWorkflow(Workflow):
         box = content_box(self.window)
         words = words_in_region(frame, box)
         tokens = (label or "").lower().split()
+        band_note = None
         if len(tokens) > 1:
             # A multi-word label has to be read **as a phrase**, or the row it names is guessed.  Measured on
             # the Sound page (24.04, probe run `20261225T012201Z-da3269`): the words `Output`(x 782 y 257, the
@@ -1685,6 +1686,30 @@ class CosmicSettingsWorkflow(Workflow):
             label_words = [max(phrase_words, key=lambda word: word.box[0])]
         else:
             label_words = [word for word in words if self._word_matches(word.word, label)]
+            if len(label_words) > 1:
+                # **Two rows carry this word.** Measured on the Sound page (24.04, probe
+                # `20261225T012201Z-da3269`): `Amplification` sits at y 440 under the output section and again at
+                # y 648 under the input one, and both rows switch.  Picking by x would be a coin toss, because
+                # both labels start at the same x.  So: one line wins on x as before, and when the matches are on
+                # **different** lines the topmost is taken - the page's sections run output, then input - with
+                # the choice written into the report so a test can say which row it actuated, and so a witness
+                # can confirm it (the output row writes `amplification_sink`, the input row
+                # `amplification_source`).
+                lines: list[list] = []
+                for word in sorted(label_words, key=lambda item: item.box[1]):
+                    if lines and abs(word.box[1] - lines[-1][0].box[1]) < max(10, word.box[3]):
+                        lines[-1].append(word)
+                    else:
+                        lines.append([word])
+                if len(lines) > 1:
+                    band_note = (f"{len(lines)} lines on this page carry {label!r} "
+                                 f"({'; '.join(str(item[0].box[1]) for item in lines)}); the topmost, "
+                                 f"y {lines[0][0].box[1]}, is used")
+                else:
+                    band_note = None
+                label_words = [min(lines[0], key=lambda word: abs(word.box[0] - box[0]))]
+            else:
+                band_note = None
         if not label_words:
             return {"found": False, "words": [word.word for word in words][:28], "control": label,
                     "note": f"no word matching {label!r} was read on this page"}
@@ -1698,6 +1723,7 @@ class CosmicSettingsWorkflow(Workflow):
         right = box[0] + box[2] - 48
         band = [left, centre_y - height // 2, max(120, right - left), height]
         return {"found": True, "band": band, "control": label, "y": centre_y,
+                "note": band_note,
                 "row_words": " ".join(word.word for word in sorted(row, key=lambda word: word.box[0]))}
 
     @staticmethod
@@ -1820,6 +1846,25 @@ class CosmicSettingsWorkflow(Workflow):
             print(f"  [cosmic] slider {label!r}: no value read - {report['note']}", flush=True)
         return report
 
+    def slider_row(self, label: str, *, item_id: str) -> dict[str, Any]:
+        """The row a slider sits on **and** the number it prints, in one call.
+
+        Tests call this instead of pairing `_slider_band` and `slider_value` themselves: the pair has to be read
+        in that order and re-read after anything moves, and a test that keeps a stale band aims at yesterday's
+        row.  `found: False` carries the locator's reason and the words it did see, which is what a skip message
+        needs to be actionable.
+        """
+        band = self._slider_band(label, item_id=item_id)
+        if not band.get("found"):
+            return {"found": False, "note": band.get("note"), "words": band.get("words"), "control": label}
+        value = self.slider_value(label, item_id=f"{item_id}.value", band=band["band"])
+        # `band_note` stays separate from `note`: the first is the locator saying something the reviewer should
+        # know even on a success - that two rows carry this label and one was chosen - and the second is the
+        # number read failing.  Folding them together would hide the ambiguity behind a clean reading.
+        return {"found": True, "control": label, "band": band["band"], "y": band.get("y"),
+                "row_words": band.get("row_words"), "value": value.get("value"), "by": value.get("by"),
+                "note": value.get("note"), "band_note": band.get("note")}
+
     def set_slider_value(self, label: str, *, target: int, item_id: str,
                          band: Sequence[int] | None = None, max_steps: int = 6,
                          scale: Sequence[float] | None = None,
@@ -1859,7 +1904,12 @@ class CosmicSettingsWorkflow(Workflow):
             # the band: the band is where the words are, and a slider does not start at its label.
             track = self.slider_read(label, item_id=f"{item_id}.press-track", band=band_row)
             span = track.get("track") or track.get("groove")
-            if span and span[2] > 0:
+            # A press is aimed at `left + fraction * width`, so it is only worth one actuation when **both ends**
+            # of the control were seen.  A span made of the accent fill alone has the handle at its right end and
+            # is narrower than the control, and pressing by that span's width is how the input row came to be at
+            # 48 when 80 was aimed (24.04, 2026-12-25): the "track" was a 587 px union of a 3 px grey speck and a
+            # 220 px fill.  Refusing here is not a failure - the drag tier below needs no track at all.
+            if span and span[2] > 0 and track.get("track_complete"):
                 low, high = float(scale[0]), float(scale[1])
                 fraction = (int(target) - low) / (high - low) if high != low else 0.0
                 press_x = int(span[0] + max(0.0, min(1.0, fraction)) * span[2])
@@ -1883,7 +1933,11 @@ class CosmicSettingsWorkflow(Workflow):
                     print(f"  [cosmic] slider {label!r}: the press could not be read back - falling back "
                           f"to drags", flush=True)
             else:
-                report["note"] = ("no track measured, so a press cannot be aimed; " + str(track.get("note")))
+                report["note"] = ("the press cannot be aimed: "
+                                  + ("no span was measured. " if not (span and span[2] > 0)
+                                     else "the span is not both ends of one control - "
+                                          + str(track.get("ratio_note") or track.get("track_note")) + ". ")
+                                  + str(track.get("note")))
         for step in range(max_steps + 1):
             current = self.slider_value(label, item_id=f"{item_id}.aim{step}", band=band_row)
             report["value"] = current.get("value")

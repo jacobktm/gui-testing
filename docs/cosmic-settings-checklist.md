@@ -52,7 +52,7 @@ Two rules follow, and both matter for the framework's `harness/dotool`:
 | dark/light, accent, roundness, density | `CosmicTheme.Mode`, `CosmicTheme.Dark`, `CosmicTheme.Light`, `CosmicTk` are all real namespaces in `~/.config/cosmic` (measured), but none of them had written a key at inventory time, and **which key holds accent / roundness / density is inferred, not located**. Gap 3 below is how they get pinned. |
 | panel, dock, tiling | `CosmicPanel/v1`, `CosmicPanel.Panel/v1`, `CosmicPanel.Dock/v1`, `CosmicComp/v1/autotile_behavior` (present), plus a pixel diff in the panel/dock band |
 | displays | `cosmic-randr list` (position, scale, mode, enabled) and `cosmic-randr mirror/position/mode/enable/disable/kdl` |
-| sound | `wpctl status`, `wpctl get-volume`, `pactl list sinks`, `CosmicSettingsDaemon/v1/default_sink_name` |
+| sound | `pactl get-default-sink`, `pactl list sinks`/`sources` (per-channel `Volume:`, `Balance:`, `Mute:`, `Base Volume:`), `~/.config/cosmic/com.system76.CosmicAudio/v1/amplification_*`, `CosmicSettingsDaemon/v1/default_sink_name`.  `wpctl` is answered by the probe for comparison and is the weaker of the two: `wpctl inspect` gives `audio.channels = "2"` and no per-channel numbers |
 | power | `com.system76.PowerDaemon` (active, `system76-power profile` = `Balanced`), `net.hadess.PowerProfiles ActiveProfile` = `balanced`, `CosmicIdle/v1/{screen_off_time,suspend_*}` |
 | date & time | `timedatectl`, `CosmicAppletTime/v1/{military_time,first_day_of_week}` (both present) |
 | hostname | `hostnamectl --static` (currently `pop-os`) |
@@ -128,20 +128,39 @@ Both need a second output, which the box now has. The page's own words were read
 
 ### Sound (7)
 
-Page words read: `Output volume`, `Output device`, `Balance Left Right`, `Amplification Allows
-raising the volume to 150%`, `Applications`, `Device profiles`.  Devices measured: sink
-`HDA Intel PCH Analog Stereo`, source `HDA Intel PCH Analog Stereo`, plus an `HDA NVidia` device, so
-profile changes have something to change between.
+Page words read (probe `20261225T012201Z-da3269`, 24.04, with the line each sits on):
+`Output volume 40` (y 298), `Output device` (y 348), `Balance Left —●— Right` (y 397, **no number on the row** -
+its ends are the words), `Amplification` (y 440) with its caption `Allows raising the volume to 150%`,
+`Input volume 100` (y 555), a second `Amplification` (y 648), `Applications` (y 734), `Device profiles` (y 806).
+No `Mute` word anywhere on the page, so a mute control there is icon-only and belongs to the set-of-mark path.
+Devices measured: two sinks (`alsa_output.pci-0000_01_00.1.hdmi-stereo` and `…80_1f.3.analog-stereo`) and the
+matching sources, so profile changes have something to change between - and the row under test has to be compared
+with the device `pactl get-default-sink` names, not with whichever alias resolves.
+
+The witness is **`pactl`, not the `wpctl` this table used to predict**: `wpctl inspect @DEFAULT_AUDIO_SINK@` on
+this box answers `audio.channels = "2"` and nothing else channel-shaped, while `pactl list sinks` answers per
+channel (`Volume: front-left: 26214 / 40% / -23.88 dB, front-right: …`), plus `Balance:`, `Mute:` and
+`Base Volume:`.  `harness/cosmic/audio.py` is the one reader of it.
 
 | checkbox | action | witness | verdict |
 | --- | --- | --- | --- |
-| output and input volume sliders work independently | drag each slider | `wpctl get-volume` on the sink and the source, and that moving one leaves the other's value alone | **automatable**; needs the drag verb on a slider |
-| output balance works and is not reset by the volume slider | drag balance, then volume | `wpctl` channel volumes, asserted in that order | **automatable** |
-| amplification toggles work | toggle amplification | `pactl list sinks` base volume / decibels above 0 dB | **automatable** |
+| output and input volume sliders work independently | press each row where its value belongs, then drag if the press missed | the row's printed percent against `pactl`'s per-channel percent, and that a press on one row leaves the other device's percent alone | **automated** as `added.sound_output_volume`, `added.sound_input_volume`, `added.sound_volumes_independent` (`tests/cosmic-settings/test_sound_volume.py`) |
+| output balance works and not reset by the volume slider | press the balance row to one side, then drive the volume row | `pactl`'s **two channel percents** and its `Balance:` - asserted in that order, and the channel *ratio* has to survive the volume change | not automated yet: the row prints no number, so the aim has to come from the track's ends and the assertion has to compare channels, not a percent |
+| amplification toggles work | press the row's label (measured: the label at `[815, 448]` is the point that acts) | **`~/.config/cosmic/com.system76.CosmicAudio/v1/amplification_sink`**, whose value flips.  The witness this table predicted - `Base Volume:` moving above 0 dB - **does not move**: measured 2026-12-25, a click that wrote `amplification_sink: true` left `Base Volume: 65536 / 100% / 0.00 dB` and both channel volumes exactly as they were.  What the switch raises is the ceiling the volume row may reach, which is what its caption says | **automated** as `added.sound_amplification_switch` and `added.sound_amplification_ceiling` (`tests/cosmic-settings/test_sound_amplification.py`) |
 | device profiles change and reflect on the main Sound page | profile control -> another profile | `pactl list cards` active profile + the page's own text after re-OCR | **automatable** |
 | applications using sound appear on the Applications sub-page | start a stream (`pw-play` a wav), open the sub-page | the stream's presence in the page OCR and in `pactl list sink-inputs` | **automatable** |
 | application volume/mute affects only the selected stream | set that stream's slider | that sink-input's volume changed, the others and the sink unchanged | **automatable** |
 | closing a playback stream removes it from the sub-page | let the stream end | gone from both `sink-inputs` and the page OCR | **automatable** |
+
+Two locator facts this page settled, because both would have produced a confident wrong verdict:
+
+* **the two volume rows share the word `volume`** (x 855 on the output row, x 843 on the input one), so a row must
+  be named as the whole phrase - `Output volume`, `Input volume`.  Asking for `Volume` takes the leftmost token,
+  which is the input row: an "output volume" test written that way would have driven the microphone and reported
+  success;
+* **two rows carry the single word `Amplification`**, at y 440 and y 648, both at the same x.  The band locator
+  takes the topmost and says so in its note, and the verdict is confirmed by **which key moved** - the output row
+  writes `amplification_sink`, the input row `amplification_source`.
 
 ### Power & Battery (1)
 

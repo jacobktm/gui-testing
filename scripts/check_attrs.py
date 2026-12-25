@@ -21,24 +21,45 @@ How the class is worked out - the three ways these objects are actually made:
   `Word`s, and `for word in words` binds one;
 * `x = SomeRepoClass(...)`.
 
-Two rules that only exist because the first run on a lab box produced 19 findings and none of them was real:
+Four rules that only exist because the first two runs on a lab box produced 19 findings, then 9, and **not one
+of them was real**:
 
-* **a name annotated `list[X]` / `dict[str, X]` is a container, not an X**: its attributes are the collection's,
+* **a name annotated `list[X]` / `dict[str, X]` is a container, not X**: its attributes are the collection's,
   and this checker knows nothing about builtins.  `_flavors.append` was `list[type["PlatformFlavor"]]` read as
   if `_flavors` were a flavor.  Only what a `for` binds *out of* a container is treated as an element;
 * **a subclass answers what its repo-defined parents answer**.  `_open_settings_window` was called on
-  `ProfileTransitionWorkflow` and defined on `PowerSettingsWorkflow`; Python resolves that, and a checker that
-  reports it is a generator of false positives, which is the one thing that gets a preflight check deleted.
+  `ProfileTransitionWorkflow` and defined on `System76PowerGUIWorkflow`; Python resolves that, and a checker
+  that reports it is a generator of false positives, which is the one thing that gets a preflight check deleted;
+* **every object answers its own dunders**: `f.__name__` over a list of classes is not a finding, because that
+  attribute was never the class's to define;
+* **one name bound to two classes is no answer at all**.  `crops` is a `list[DisplayCrop]` in one function and a
+  `DisplayCrops` in another; the checker is per-module and has no scopes, so the honest response is silence, and
+  guessing produced two `crops.append` findings.
 
 What it deliberately does **not** reach: a receiver that is itself an attribute, like `settings.artifacts` in the
-first example above.  Resolving that means knowing the declared type of a class attribute across modules, which
-is a different and much larger inference, and getting it wrong produces findings that look like the real kind.
-Two of today's three would have been caught; the third stays with the reviewer.
+first example above, or a name bound to **what a function returns**.  Resolving those means knowing the declared
+type of a class attribute or a return value across modules, which is a different and much larger inference, and
+getting it wrong produces findings that look like the real kind.  Two of the three typos that reached lab boxes
+would have been caught; the third stays with the reviewer.
+
+The second limitation is not hypothetical: written on 2026-12-25, `tests/cosmic-settings/test_sound_amplification.py`
+read `result.report` from `settings.act(...)`, and `WorkflowResult`'s fourth field is called `data` - the same
+mistake class as the three it was built for, and this checker cannot see it, because `result` is bound to a call
+and not to a class named in the file.  It was caught by reading `harness/workflows/base.py` before deploying, and
+the rule it points at is the one worth keeping: when a test asks an object for a field, the dataclass that builds
+it gets opened.
 
 Anything it cannot resolve it leaves alone: this is written to be silent rather than clever.  Findings are
 printed and **not fatal**, for the reason the name check's are not - a class that answers attributes it does not
 define, or an attribute attached in another module, is legal Python, and no preflight may stop a measurement run
 on a guess.
+
+Honest status, stated where a reader can hold it to account: as of 2026-12-25 this checker has reported **zero**
+true findings on this repository - its output on the full tree is empty.  It exists for the three attribute
+typos that reached lab boxes on 2026-12-24 (`artifacts.record_test`, `artifacts.directory`,
+`word.confidence`), all three of which are reads off a name bound to a repo class in the same file, which is the
+shape it does check.  A guard that has not yet caught anything is insurance, not a result, and it is wired in as
+printed output rather than as a gate for exactly that reason.
 """
 from __future__ import annotations
 
@@ -208,6 +229,16 @@ def check_tree(tree: ast.Module, members: dict[str, set[str]], hush: set[str],
             continue
         owners = bound.get(node.value.id)
         if not owners or node.attr in KNOWN_ANYWHERE or node.attr in hush:
+            continue
+        if node.attr.startswith("__") and node.attr.endswith("__"):
+            # Every object answers its dunders.  `f.__name__` on a `for` over a list of classes was the second
+            # run's only new finding, and it is not a finding: the attribute is not the class's to define.
+            continue
+        if len(owners) > 1:
+            # One name, several classes, different places in the module - `crops` is a `list[DisplayCrop]` in
+            # one function and a `DisplayCrops` in another.  This checker is per-module and deliberately shallow
+            # (no scopes), so a multiply-bound name has no single answer, and guessing one produced two findings
+            # about `crops.append` on 2026-12-25 out of a set that was already all false positives.
             continue
         for cls, declared_line in owners.items():
             known = members.get(cls)

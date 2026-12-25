@@ -50,6 +50,7 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.artifacts import RunArtifacts  # noqa: E402
+from harness.cosmic.audio import VOLATILE_WITNESSES, WITNESS_COMMANDS as AUDIO_WITNESSES  # noqa: E402
 from harness.cosmic.rows import content_box  # noqa: E402
 from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, run_witness, snapshot_config)  # noqa: E402
 from harness.gui.ocr import OcrUnavailable, words_in_region  # noqa: E402
@@ -64,16 +65,16 @@ CANDIDATES = ("Volume", "Balance", "Mute", "Output", "Input", "Profile", "Port")
 OPEN_MARKS = (">", "›", "v")
 #: written by navigation itself, so it must not be reported as a change this probe caused
 NAVIGATION_KEYS = ("com.system76.CosmicSettings/v1/active_page",)
+#: the queries a Sound-page probe should answer before and after every click.  The `wpctl` ones are kept
+#: alongside the `pactl` ones on purpose: the checklist predicted `wpctl`, and a probe that prints both is what
+#: showed `wpctl inspect` answers only `audio.channels = "2"` while `pactl` answers the per-channel numbers the
+#: balance, mute and amplification items need.  The audio module's own list is the part a **test** asserts on.
 WITNESSES = (
     "wpctl status 2>&1 | head -30",
     "wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>&1",
     "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>&1",
     "wpctl inspect @DEFAULT_AUDIO_SINK@ 2>&1 | grep -iE 'channel|volume|balance|muted' | head -8",
-    "pactl get-default-sink 2>&1",
-    "pactl get-default-source 2>&1",
-    "pactl list sinks 2>&1 | grep -iE 'Name:|Volume:|Balance:|Mute:|Base Volume:' | head -16",
-    "pactl list sources 2>&1 | grep -iE 'Name:|Volume:|Balance:|Mute:' | head -10",
-)
+) + AUDIO_WITNESSES
 
 
 def _brief(record: dict) -> str:
@@ -87,16 +88,36 @@ def _brief(record: dict) -> str:
 
 
 def _witness_moved(before: dict, after: dict) -> list[dict]:
-    """Which witnesses changed, compared on their full stdout rather than the display field."""
+    """Which witnesses changed, compared on their full stdout rather than the display field.
+
+    Witnesses in `VOLATILE_WITNESSES` are skipped: a command that lists the session's clients and pids differs
+    between any two readings, so it can neither show that a control acted nor that the box came back.
+    """
     moved = []
     for command, record in before.items():
+        if any(volatile in command for volatile in VOLATILE_WITNESSES):
+            continue
         other = after.get(command, {})
         if record.get("stdout") != other.get("stdout"):
             moved.append({"command": command, "before": _brief(record), "after": _brief(other)})
     return moved
 
 
-def _toggle(workflow, phrase: str, *, item_id: str, words, box) -> None:
+def _row_aims(words, box, phrase: str) -> dict[str, tuple[int, int]]:
+    """The two candidate points for a switch row, from the words currently on the page."""
+    row_words = [word for word in words
+                 if word.word.lower() in {token.lower() for token in phrase.split()}]
+    if not row_words:
+        return {}
+    first = min(row_words, key=lambda word: word.box[0])
+    line_y = first.box[1]
+    return {
+        "label": (first.box[0] + 10, line_y + 8),
+        "content right edge": (box[0] + box[2] - 12, line_y + 8),
+    }
+
+
+def _toggle(workflow, phrase: str, *, item_id: str, words, box, restore: bool = True) -> None:
     """Find out which point on a switch row the system treats as the switch, by clicking and asking.
 
     Two candidates, and the probe reports both rather than assuming one:
@@ -106,22 +127,17 @@ def _toggle(workflow, phrase: str, *, item_id: str, words, box) -> None:
       and the label may be a plain label.  The x is the content box's own edge, not a guess from ink: the
       probe never aims at a glyph it cannot name.
 
-    Whichever one moved a witness or wrote a key is clicked a second time to put the box back, and the
-    restore's witnesses are printed too - a probe that leaves the box switched is a probe that changes the
-    next run's baseline.
+    Whichever one moved a witness or wrote a key is clicked a second time to put the box back - **after
+    re-reading the page**, because a switch that changes the row's own contents moves the row: measured on the
+    Amplification row (24.04, run of 2026-12-25), the first click wrote
+    `com.system76.CosmicAudio/v1/amplification_sink` and the second click, at the coordinates that had just
+    worked, did not toggle it back.  A probe that leaves the box switched changes the next run's baseline.
     """
-    row_words = [word for word in words
-                 if word.word.lower() in {token.lower() for token in phrase.split()}]
-    if not row_words:
+    aims = _row_aims(words, box, phrase)
+    if not aims:
         print(f"  {phrase!r}: no word on this page matches it, so nothing was clicked", flush=True)
         return
-    first = min(row_words, key=lambda word: word.box[0])
-    line_y = first.box[1]
     original = {command: run_witness(command) for command in WITNESSES}
-    aims = {
-        "label": (first.box[0] + 10, line_y + 8),
-        "content right edge": (box[0] + box[2] - 12, line_y + 8),
-    }
     working: str | None = None
     for name, (aim_x, aim_y) in aims.items():
         before_witnesses = {command: run_witness(command) for command in WITNESSES}
@@ -151,15 +167,39 @@ def _toggle(workflow, phrase: str, *, item_id: str, words, box) -> None:
         print(f"\n  VERDICT for {phrase!r}: neither point acted - the switch is somewhere else, or this "
               f"row is not a switch", flush=True)
         return
-    # Second click: put it back, and report the witnesses that came back with it.
-    aim_x, aim_y = aims[working]
+    if not restore:
+        # `--no-restore` exists because a box can start in the switched state, and then "toggle and toggle back"
+        # leaves it switched: 10.17.90.120 was found with `amplification_sink: true`, left behind by an earlier
+        # probe run whose restore click missed, and what that box needs is **one** click, not two.
+        left = _witness_moved(original, after_witnesses)
+        print(f"\n  VERDICT for {phrase!r}: the {working} acts, and the click was **not** undone; "
+              f"{len(left)} stable witness(es) differ from their starting value", flush=True)
+        for command, record in after_witnesses.items():
+            if command.startswith("pactl"):
+                print(f"    {command} -> {_brief(record)}", flush=True)
+        return
+    # Second click: put it back.  The row is located again first - the coordinates that just worked are not
+    # guaranteed to describe the same row after the row has changed itself.
+    frame, _ = workflow._shoot(f"{item_id}.restore-read", "setup", "switch-row-after")
+    fresh = aims
+    if frame is not None:
+        try:
+            again = _row_aims(words_in_region(frame, box), box, phrase)
+            if again:
+                fresh = again
+                if list(again.values()) != list(aims.values()):
+                    print(f"    NOTE: the row moved after the toggle: {aims} -> {again}", flush=True)
+        except OcrUnavailable:
+            print("    NOTE: the page could not be re-read, so the restore click uses the old coordinates",
+                  flush=True)
+    aim_x, aim_y = fresh[working]
     before_witnesses = {command: run_witness(command) for command in WITNESSES}
     workflow._click_frame(aim_x, aim_y, note=f"restoring {phrase!r} at the {working}",
                           item_id=f"{item_id}.restore")
     after_witnesses = {command: run_witness(command) for command in WITNESSES}
     left = _witness_moved(original, after_witnesses)
     print(f"\n  VERDICT for {phrase!r}: the {working} acts.  "
-          + ("The box is back where it started: the same point restored every witness that moved."
+          + ("Every stable witness that moved has come back to its starting value."
              if not left else
              f"WARNING: {len(left)} witness(es) did not come back to their starting value - "
              f"{' ; '.join(change['command'] for change in left)}"), flush=True)
@@ -172,6 +212,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Read the Sound page, and optionally actuate one switch row.")
     parser.add_argument("--toggle", metavar="WORD", default=None,
                         help="a row label to click and put back, e.g. Amplification")
+    parser.add_argument("--no-restore", action="store_true",
+                        help="with --toggle, click once and leave it: for a box already in the switched state")
     args = parser.parse_args()
 
     artifacts = RunArtifacts.create("/tmp/opencode/sound-rows-runs",
@@ -238,7 +280,8 @@ def main() -> int:
         if args.toggle:
             print(f"\nswitch row {args.toggle!r}: which point on the row the system treats as the switch:",
                   flush=True)
-            _toggle(workflow, args.toggle, item_id=f"{ITEM}.toggle", words=words, box=box)
+            _toggle(workflow, args.toggle, item_id=f"{ITEM}.toggle", words=words, box=box,
+                    restore=not args.no_restore)
         print(f"\nVERDICT: {'sliders found - ' + str(found) + ' row(s) the slider machinery can drive' if found else 'no slider found'}",
               flush=True)
         return 0
@@ -252,8 +295,15 @@ def main() -> int:
         if any(changed.values()) and not args.toggle:
             print(f"WARNING: this probe changed config without actuating anything: {changed}", flush=True)
         elif any(changed.values()):
-            print(f"keys this toggle run left behind (a deliberate actuation, restored by clicking back): "
-                  f"{changed}", flush=True)
+            # This is the diff between the start of the run and its **end**, so a key listed here is a key the box
+            # is still holding differently than it did.  Which is good or bad depending on why the run was asked
+            # for: a `--toggle` run means to undo itself, and a `--no-restore` run exists precisely to leave the
+            # box changed - it is how a box found in the switched state gets one click instead of two.
+            state = ("restored by clicking back, so this line is the round trip that did **not** come back"
+                     if not args.no_restore else
+                     "left as found: --no-restore was asked for, so the switch is now on the other side of "
+                     "where this run started")
+            print(f"keys still different at the end of this run: {changed}  ({state})", flush=True)
         else:
             print("config unchanged by this probe beyond the page tracker navigation itself writes", flush=True)
         artifacts.finalize(status="passed")

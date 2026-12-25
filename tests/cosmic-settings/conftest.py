@@ -68,6 +68,25 @@ def settings(artifacts, cosmic, request):
         workflow.flush_working("failed-" + "-".join(problems))
 
 
+# --------------------------------------------------------------------------- the Sound page
+#: the page key, not the sidebar word: `go_to_page` is answered by
+# `~/.local/state/cosmic/com.system76.CosmicSettings/v1/active_page`, which reads `sound`
+SOUND_PAGE = "sound"
+
+
+@pytest.fixture
+def sound_page(settings):
+    """The Sound page, reached by its page key, before anything aims at it.
+
+    Shared by the Sound tests so that "how this page is reached" is stated once, and so a failure to reach it is
+    the same skip in every one of them.
+    """
+    nav = settings.go_to_page(SOUND_PAGE, item_id="setup.sound_page")
+    if not nav.success:
+        pytest.skip(f"Sound page unreachable: {nav.summary}")
+    return nav
+
+
 # --------------------------------------------------------------------------- auto-hide starting state
 PANEL_AUTOHIDE = "com.system76.CosmicPanel.Panel/v1/autohide"
 DOCK_AUTOHIDE = "com.system76.CosmicPanel.Dock/v1/autohide"

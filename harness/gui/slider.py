@@ -39,6 +39,14 @@ MIN_HANDLE_WIDTH = 6
 #: the grey run a groove line may be, in pixels of vertical thickness
 GROOVE_MIN_THICKNESS = 3
 GROOVE_MAX_THICKNESS = 14
+#: how long the longest line-thin grey run has to be before it is called a groove.  The count of such columns
+#: is not enough: scattered specks add up while describing nothing, and a 3 px speck used as a track's end
+#: turned a 220 px slider into a 587 px one (Sound page's input row, 24.04, 2026-12-25).
+MIN_GROOVE_RUN = 40
+#: how far apart two pieces of the track may sit and still be one track.  A slider's fill and its unfilled
+#: remainder touch, so the real gap tolerance is small; what it has to reject is a piece from somewhere else
+#: on the row.
+TRACK_JOIN_GAP = 24
 #: and how far from the band's own edges a peak may sit.  A control's accent outline is drawn on the panel
 #: edge, so a peak touching the crop is treated as frame decoration, not as the control.
 EDGE_EXCLUDE_PX = 4
@@ -146,14 +154,20 @@ def read_track(img, band: Sequence[int], *, accent: Sequence[int] | None = None)
     line_counts = lines.sum(axis=0)
     line_columns = np.flatnonzero((line_counts >= GROOVE_MIN_THICKNESS)
                                   & (line_counts <= GROOVE_MAX_THICKNESS))
-    if line_columns.size >= 40:
-        first, last = _longest_run(line_columns)
-        record["groove"] = [x + int(first), y, int(last - first + 1), height]
+    first, last = _longest_run(line_columns)
+    run = int(last - first + 1)
+    if run >= MIN_GROOVE_RUN:
+        record["groove"] = [x + int(first), y, run, height]
         record["groove_column_count"] = int(line_columns.size)
     else:
+        # A *count* of line-thin columns is not a groove.  Measured on the Sound page's input row (24.04, run
+        # 20261225T012936Z-4e87c3): 40+ scattered grey columns whose **longest run was 3 px**, reported as
+        # `groove [818,547,3,24]` - a speck 367 px left of the fill's own left edge at 1185.  Taken as the
+        # track's left end it turned a 220 px slider into a 587 px one, and every press aimed with it landed in
+        # the wrong place: the aim for `80` was x 1287, which is 46% of the control's real track.
         record["groove"] = None
-        record["groove_note"] = ("no line-thin grey run of at least 40 columns in the fill's own rows, so the "
-                                 "track's ends are unknown and a ratio would be meaningless")
+        record["groove_note"] = (f"the longest line-thin grey run is {run} column(s), under the "
+                                 f"{MIN_GROOVE_RUN} a groove has to be: what is there is specks, not a track")
 
     handle = record.get("handle")
     groove = record.get("groove")
@@ -165,17 +179,66 @@ def read_track(img, band: Sequence[int], *, accent: Sequence[int] | None = None)
     # `(handle.x - groove.x) / groove.w` reported **0.0**, because the handle sits left of where the grey
     # starts.  At the far end the same formula produced (3848-3281)/11 = 51, clamped to 1.0, so it looked right
     # at both extremes and was wrong everywhere in between - the worst possible failure for a witness.
-    if handle:
-        left = min(value for value in [groove[0] if groove else None, fill[0] if fill else None]
-                   if value is not None) if (groove or fill) else None
-        right = max(value for value in ([groove[0] + groove[2] if groove else None,
-                                         fill[0] + fill[2] if fill else None]) if value is not None) \
-            if (groove or fill) else None
-        if left is not None and right is not None and right > left:
+    # Joining the two pieces has one rule: they have to be **next to each other**.  The Sound page's input row
+    # showed why that is not free - `groove [818,547,3,24]` and `fill [1185,547,220,24]` are not one track's two
+    # halves, and unioning them described a 587 px control that does not exist, so a press aimed at `80` landed
+    # on 48 (x 1287 is 46% of the control's real 220 px track).
+    # Each piece carries its **kind**, because that decides whether a ratio from it means anything.
+    pieces: list[tuple[str, list[int]]] = []
+    if fill:
+        pieces.append(("fill", fill))
+    if groove:
+        pieces.append(("groove", groove))
+    if pieces:
+        pieces.sort(key=lambda item: item[1][0])
+        clusters = [[pieces[0]]]
+        for kind, piece in pieces[1:]:
+            end = max(item[1][0] + item[1][2] for item in clusters[-1])
+            if piece[0] - end <= TRACK_JOIN_GAP:
+                clusters[-1].append((kind, piece))
+            else:
+                clusters.append([(kind, piece)])
+        spans = [(min(item[1][0] for item in cluster), max(item[1][0] + item[1][2] for item in cluster))
+                 for cluster in clusters]
+        chosen = 0
+        if handle and len(spans) > 1:
+            inside = [index for index, (span_left, span_right) in enumerate(spans)
+                      if span_left <= handle["x"] <= span_right]
+            chosen = inside[0] if inside else min(range(len(spans)),
+                                                  key=lambda index: abs(handle["x"] - sum(spans[index]) // 2))
+            record["track_pieces"] = [list(span) for span in spans]
+            # Computed before the f-string: an f-string cannot carry a comprehension split across two adjacent
+            # literals, and the first version of this line was a SyntaxError that stopped the import of
+            # `harness.gui.slider` - which took the probes and the whole cosmic-settings suite down with it
+            # (measured on 10.17.90.120 minutes later, when a deploy of that file made every run fail at
+            # conftest import with `f-string: expecting '}'`).
+            others = [list(span) for index, span in enumerate(spans) if index != chosen]
+            record["track_note"] = (f"{len(spans)} separate pieces on this row, so the one holding the handle "
+                                    f"is the track and {others} are not")
+        left, right = spans[chosen]
+        if right > left:
             record["track"] = [left, y, right - left, height]
-            record["ratio"] = round(max(0.0, min(1.0, (handle["x"] - left) / (right - left))), 3)
-            record["ratio_note"] = ("measured across fill + groove: the groove mask is only the unfilled part "
-                                    "of the track, so the groove alone is not the track")
+            # `track_complete` is the flag a caller needs before it spends an actuation: **both ends of the
+            # control have been seen** only when the groove is part of the chosen span.  It is recorded for the
+            # press tier of `set_slider_value`, which aims at `left + fraction * width` and would press at a
+            # nonsense x on a span that is only the filled part of a track.
+            kinds = {kind for kind, _ in clusters[chosen]}
+            record["track_complete"] = "groove" in kinds
+            if handle:
+                if "groove" in kinds:
+                    record["ratio"] = round(max(0.0, min(1.0, (handle["x"] - left) / (right - left))), 3)
+                    record["ratio_note"] = ("measured across the joined fill + groove: the groove mask is only "
+                                            "the unfilled part of the track, so the groove alone is not the "
+                                            "track, and the fill alone is not either")
+                else:
+                    # A track made of **fill only** has no meaningful ratio: the fill's right end is the handle,
+                    # so the handle sits at 1.0 whether the row reads 5 or 95.  That is the same failure shape as
+                    # the old groove-only divisor - right at an extreme, wrong everywhere between - so the honest
+                    # answer is no number rather than a confident wrong one.  The value still has a witness: the
+                    # number printed on the row.
+                    record["ratio_note"] = ("no ratio: this track is the accent fill alone, whose right end is "
+                                            "the handle itself, so it would read 1.0 at any value; the unfilled "
+                                            "remainder of the track was not found")
     return record
 
 

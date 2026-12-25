@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from harness.artifacts import KeepFailures, KeepLast, RetentionPlan, RunArtifacts, STATUS_SKIPPED
-from harness.artifacts.code_digest import code_digest
+from harness.artifacts.code_digest import code_digest, code_files
 from harness.reboot import (
     ATTEMPT_OVERHEAD,
     NO_PROGRESS_LIMIT,
@@ -125,6 +125,34 @@ def _code_digest() -> dict:
     summary = code_digest(_repo_root())
     print(f"[code] {summary['files']} files, digest {summary['digest']}", flush=True)
     return summary
+
+
+def _compile_problems() -> list[str]:
+    """`file:line: message` for every digest-covered file that will not compile.
+
+    In memory, deliberately: `compile()` imports nothing, executes nothing from the tree and writes no `.pyc`.
+    The point is only to know that a file is unreadable by Python before a session has been armed and a window
+    has been opened.
+
+    Only `.py` files, even though the digest also covers `.sh` - a shell script read as Python is a SyntaxError
+    about the wrong language, and a gate that reports `grant_screenshot_permission.sh` as broken is a gate that
+    will be switched off.  `pytest.sh` already refuses to start on shell that `bash -n` rejects.
+
+    What this cannot catch is a broken `conftest.py`, because pytest has to load that file in order to run this
+    check.  That case is `scripts/check_imports.py` in `pytest.sh`, which parses the whole tree before pytest is
+    invoked at all; this is the layer for the long batches that call pytest directly.
+    """
+    problems: list[str] = []
+    for relpath, path in code_files(_repo_root()):
+        if path.suffix != ".py":
+            continue
+        try:
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
+        except SyntaxError as error:
+            problems.append(f"{relpath}:{error.lineno or '?'}: {error.msg}")
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+    return problems
 
 
 def _git_revision() -> dict:
@@ -360,6 +388,20 @@ def pytest_configure(config):
             "(10.17.*), or set GUI_TESTING_ALLOW_LOCAL=1 if this really is the machine to test on.",
             returncode=2,
         )
+
+    # Nothing else in this session can be trusted if one file in the tree will not compile, and the
+    # alternative proved worse: on 2026-12-25 a malformed f-string in `harness/gui/slider.py` reached a lab box
+    # and the run died at conftest import with `f-string: expecting '}'` - after the box had been armed and a
+    # probe had opened the Settings window, so the batch produced a traceback and no evidence.
+    # `scripts/check_imports.py` reports that error, but only for a run that goes through `pytest.sh`, and the
+    # long batches are run by invoking pytest directly.  This is the same check where it cannot be skipped. It
+    # compiles in memory: nothing is imported, nothing from the tree is executed, and no `.pyc` is written.
+    problems = _compile_problems()
+    if problems:
+        print("Refusing to start: this checkout does not compile.", flush=True)
+        for line in problems:
+            print(f"  {line}", flush=True)
+        pytest.exit("tree does not compile", returncode=2)
 
     # Keep the screen from blanking/locking for the duration of the run.
     # Saving is idempotent so a resumed run (fresh process after a reboot)

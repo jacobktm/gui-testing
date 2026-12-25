@@ -197,8 +197,13 @@ def test_the_panel_size_row_draws_its_handle_where_its_value_is(settings, panel_
     track = state["track"]
     ratio, value = track.get("ratio"), state["size"]
     if ratio is None or not track.get("track"):
-        pytest.skip(f"the track's ends could not be measured, so the handle's position cannot be judged: "
-                    f"{track.get('groove_note') or track.get('note') or 'no fill and no groove in this band'}")
+        # `ratio_note` first: with the groove missing the span exists but is only the filled part of the track,
+        # and saying so is the difference between "the harness could not see anything" and "what it saw cannot
+        # answer this question".  Bound as a variable, not inside the f-string: an expression spanning lines
+        # inside a replacement field is a SyntaxError before Python 3.12, and 22.04 runs 3.10.
+        why = (track.get("ratio_note") or track.get("groove_note") or track.get("note")
+               or "no fill and no groove in this band")
+        pytest.skip(f"the track's ends could not be measured, so the handle's position cannot be judged: {why}")
     expected = expected_ratio(value)
     if expected is None:
         pytest.skip(f"{SIZE_KEY} reads {value!r}, which is not one of the values this control is known to "

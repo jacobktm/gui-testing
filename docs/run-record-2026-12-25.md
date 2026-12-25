@@ -167,10 +167,12 @@ Sink #61
     Base Volume: 65536 / 100% / 0.00 dB
 ```
 
-So the **balance** item is witnessed by the two channel numbers, the **mute** half by `Mute:`, and the
-**amplification** item by `Base Volume` and the dB column - and the volume rows' percents are the same number
-as the row's printed percent, which makes "aim the row, read the sound server" the strongest available
-assertion.  Two adjustments that came out of reading the code rather than running it:
+So the **balance** item is witnessed by the two channel numbers and the **mute** half by `Mute:`.  The
+**amplification** half of that sentence was a prediction, and it has since been measured and withdrawn - see
+"the amplification switch does not move the witness anyone predicted" below.  What survived is the strongest part:
+the volume rows' percents are the same number as the row's printed percent, which makes "aim the row, read the
+sound server" the strongest available assertion.  Two adjustments that came out of reading the code rather than
+running it:
 
 * `run_witness`'s `answer` field is a **display** field - whitespace-collapsed and cut at 200 characters - so a
   `pactl list sinks` block on a box with two sinks is truncated and its newlines are gone.  Anything that
@@ -185,7 +187,7 @@ acted - COSMIC right-aligns a switch, and the label may be a plain label.  `Ampl
 written for, and its state had **not** been measured when the volume tests were, which is why those tests treat
 a row reading above `100` as "the scale is wrong for this box" and skip rather than aim.
 
-## The attribute checker's first run: one crash and nineteen false positives
+## The attribute checker's first two runs: one crash and nineteen false positives, then nine
 
 `scripts/check_attrs.py` had never run anywhere when it ran on 10.17.90.120, and its first output was a
 traceback - `ast.comprehension` carries no `lineno`, so recording a comprehension target crashed the script.
@@ -197,8 +199,213 @@ Its second output was 19 findings and **not one of them was real**:
 * `wf.detect_graphics_mode`, `wf.get_brightness`, `wf.validate_profile` - defined on a **base class**
   (`System76PowerGUIWorkflow`), which Python resolves and the checker did not know about.
 
-Both rules are now in the checker, and the lesson is written where the checker can be judged by it: a preflight
-check that generates false positives gets deleted, so the two rules that suppress noise are load-bearing, not
-polish.  It has produced **zero** true findings so far, against three real attribute typos that reached lab
-boxes on 2026-12-24 (`artifacts.record_test`, `artifacts.directory`, `word.confidence`) - all three of which it
-would now catch, since two of them were reads off names bound to a repo class in the same file.
+Two rules later the same command reported **9**, and reading those nine found two more noise classes, both now
+closed: `f.__name__` over a list of classes (every object answers its dunders - that attribute is not the class's
+to define), and `crops.append` where `crops` is a `list[DisplayCrop]` in one function and a `DisplayCrops` in
+another (the checker is per-module, has no scopes, and a name bound to two classes has no answer to give).
+
+So the honest sentence is this: **as of today the checker has found nothing.**  Its output on the whole tree is
+empty.  It exists for three attribute typos that did reach lab boxes on 2026-12-24 - `artifacts.record_test`,
+`artifacts.directory`, `word.confidence` - all three of them reads off a name bound to a repo class in the same
+file, which is the shape it does check, and it is wired into the preflight as printed output rather than as a
+gate because a guard that has not yet caught anything is insurance, not a result.  What today did establish is
+the shape of the work: four of the five rules in that file exist because a run on a real tree produced a finding
+that was wrong, and a preflight check that cries wolf gets ignored, which is worse than not having it.
+
+## The Sound volume tests' first run: three failures, and every one of them was mine
+
+Run `20261225T012936Z-4e87c3` on 10.17.90.120 (`[code] 145 files, digest 1875910a36c368aa`, log
+`~/logs/sound-vol.log`): **3 failed, 1 passed in 1260.93 s**.  Nothing in it is a product fault.  All three
+failure messages describe my own code, and each one was a *witness* problem rather than a control problem, which
+is the category that matters here: a wrong witness can invent a product fault, and one of these three nearly did.
+
+**1. A regex read `Base Volume:` as a third audio channel.** The parser looked for `name: raw / NN%` anywhere in
+the sink's block, and `Base Volume: 65536 / 100% / 0.00 dB` answers that pattern.  So the sink that was really at
+40% read:
+
+```
+{'front-left': 40, 'front-right': 40, 'volume': 100}     mean -> 60%
+```
+
+and the test failed as *"the 'Output volume' row reads 40 while the sink is at 60%"* - a claim that the page lies
+about the device it is showing, produced entirely by my parse.  Channels are now taken from the `Volume:` line
+only, per line, and `Base Volume:` and `Balance:` have their own fields.
+
+**2. A 3 px grey speck became the left end of a slider.** Yesterday's track fix unions the accent fill with the
+grey groove, and the groove test was a **count** of line-thin columns rather than a **run**.  The input row has
+40+ scattered line-thin grey columns whose longest consecutive run is 3 px, at x 818, and its fill starts at 1185:
+
+```
+groove [818, 547, 3, 24]   fill [1185, 547, 220, 24]   ->  "track" 587 px wide, for a 220 px control
+```
+
+Every press aimed by that span was in the wrong place - the aim for `80` was x 1287, which is 46% of the real
+track and landed on 48 - and the proportional fallback then stopped at 39 after three steps.  Two rules fix it,
+both written into `harness/gui/slider.py`: a groove has to be a **run** of at least `MIN_GROOVE_RUN` columns, and
+the fill and the groove are only one track if they are **adjacent** (`TRACK_JOIN_GAP`); when they are not, the
+span holding the handle is the track and `track_note` says what was rejected.  And because a span made of the fill
+alone has the handle at its right end at *any* value - the same "right at the extremes, wrong in between" shape
+as yesterday's divisor - such a span now yields **no ratio at all**, plus a `ratio_note` saying why, and
+`track_complete: False`, which is what the press tier of `set_slider_value` refuses to aim at.
+
+**3. The independence test compared against a baseline its own earlier half had moved.** It read both devices
+once at the start, then asserted that aiming the input row left the sink where the test found it - and failed
+with *"aiming 'Input volume' also moved the sink: 60% -> 50%"* when what had actually happened was that the
+**output** iteration of the same test had driven the sink and its own restore had stopped short.  Each direction
+now reads both devices immediately before its one press, so the interval being asserted about contains exactly
+one actuation.
+
+Three fixes, no product finding, and one number that survives from that run: `test_the_sound_page_shows_an_output
+_and_an_input_volume_row` **passed**, with the row's printed percents and `pactl`'s per-channel percents agreeing.
+
+## One reader of the sound server, one verb for a slider row
+
+The parse above existed in a test file, and the amplification test needed it too.  It is now
+**`harness/cosmic/audio.py`**: the device-name resolution, the block split, the per-channel/raw/percent/dB
+reading, `Base Volume:`, `Balance:`, `Mute:`, the amplification switch's key, and the witness command list the
+probe also uses.  Its docstring carries the four rules the parse has to keep right (resolve by name; read
+`stdout`, never the 200-character `answer`; channels from the `Volume:` line only; `percent` is a mean and lies
+about balance), so the next caller inherits the measurement instead of rediscovering it.
+
+Alongside it, `CosmicSettingsWorkflow.slider_row(label, item_id=...)`: the row's band **and** the number it
+prints, in one call.  Tests had been pairing `_slider_band` and `slider_value`, which is two chances to keep a
+stale band.
+
+## The amplification switch does not move the witness anyone predicted
+
+`probes/sound_rows.py --toggle Amplification` answered the question the volume tests had had to skip around
+(probe bundles `20261225T015054Z-38d937` and `20261225T015501Z-51c3b8`):
+
+```
+click at the label [815, 448] (reachable=True): 1 witness(es) moved,
+  keys {'/home/system76/.config/cosmic': ['com.system76.CosmicAudio/v1/amplification_sink']}
+VERDICT: the label acts
+```
+
+Three things came out of it, and one of them withdraws a claim this record made earlier today:
+
+* **the label is the switch** - no need to find the switch's own pixels on this row;
+* the switch's witness is **the store key** `com.system76.CosmicAudio/v1/amplification_sink`.  `Base Volume:`
+  stayed at `65536 / 100% / 0.00 dB`, and both channel volumes stayed put, across the toggle.  **The checklist's
+  predicted witness - base volume / dB above 0 - does not move**, so the sentence in this file that said
+  amplification is witnessed by `Base Volume` has been corrected in place.  What the switch raises is the ceiling
+  the row may reach, which is what the row's own caption says (`Allows raising the volume to 150%`);
+* **the second click did not undo the first.** The probe clicked the same coordinates that had just worked and
+  the key stayed `true` - which is how 10.17.90.120 came to be found with amplification on, and why
+  `--no-restore` was added: a box already in the switched state needs **one** click, not two.  With that flag the
+  box came back to `amplification_sink = false`.  A test restoring a switch must re-locate it first, which is
+  what `act()` does on every call and what `tests/cosmic-settings/test_sound_amplification.py` relies on.
+
+**Two rows on this page are labelled `Amplification`** - y 440 under the output section, y 648 under the input
+one, both at the same x.  Picking by x is a coin toss, so the band locator now groups the matches by line, takes
+the **topmost**, and records that it did (`"2 lines on this page carry 'Amplification' (440; 648); the topmost,
+y 440, is used"`).  The verdict then confirms the choice from the state: the output row writes
+`amplification_sink`, the input row `amplification_source`, and a test that sees the wrong key move reports a
+**locator gap** rather than a product result.
+
+`tests/cosmic-settings/test_sound_amplification.py` carries that design: one test asserts the switch flips its
+key (with `Base Volume` printed unchanged, so the reader can see the non-witness), and one drives the output row
+to the ceiling in **both** switch states with the same procedure - so a harness that cannot reach the far end
+shows up as two equal ceilings and a skip, never as a product fault - and asserts what cannot be an aiming
+artifact: if the page reads past 100, `pactl`'s highest channel has to be past 100 and the two numbers have to
+agree.
+
+## A malformed f-string reached a box, so the compile check moved where it cannot be skipped
+
+A batch on 10.17.90.120 produced no evidence at all: `harness/gui/slider.py` had an f-string with a comprehension
+split across two adjacent string literals, which is a `SyntaxError`, and it broke the **import** of
+`harness.gui.slider` - so the probe died at import and pytest died loading `conftest.py`, after the box had been
+armed and a Settings window had been opened.  `scripts/check_imports.py` catches exactly that error, but only for
+a run started through `pytest.sh`, and long batches invoke `pytest` directly over ssh.  Being third-wheeling that
+gate is the bug, so the check now has a place it cannot be skipped: `conftest.pytest_configure` compiles every
+digest-covered `.py` in memory (`compile()`: no imports, no execution, no `.pyc`) and calls `pytest.exit` with the
+`file:line: message` list.  `pytest.sh` gained the matching `bash -n` pass over every script it ships, which is
+what makes the digest's `.sh` coverage mean something at start time too.
+
+Both layers are limited in ways worth stating: the conftest gate cannot catch a broken **conftest.py**, because
+pytest has to load that file to run the gate - that case stays with `pytest.sh` - and the compile pass must skip
+`.sh` files, because reporting a shell script as a Python syntax error is how a gate gets switched off.
+
+Today's static review, which is what those gates are for, found two more before they went anywhere: an `edit` that
+joined two import lines into `code_digestfrom harness.reboot import (` (a SyntaxError of exactly the kind that had
+just reached the box), and a test reading `result.report` from `act()` when `WorkflowResult`'s fourth field is
+`data` - an `AttributeError` at the first click, and a shape `check_attrs.py` cannot see, because `result` is
+bound to a call rather than to a class named in the file.  That limitation is now written in the checker.
+
+## Four passed in 151 seconds, and the two WARNINGs it printed were also mine
+
+The Sound volume tests, re-run with the parse and track fixes (bundle `~/gui-testing/artifacts/20261225T015558Z-2e86c5`,
+log `~/logs/sound-vol3.log`, **`4 passed` in 151.83 s**).  Compare that with the 1260.93 s of the failing run
+(`20261225T012936Z-4e87c3`): the press tier aims once, where the drag cascade needed a read and a drag per step,
+and the whole four-test module went from twenty-one minutes to two and a half.  The numbers that make the pass
+worth believing are the two readings agreeing in the same breath:
+
+```
+'Input volume'  at the target 45 with one press at [1279, 559]   row 70 -> 45   source 70% -> {front-left: 45, front-right: 45}
+'Output volume' aimed at 31: its own sink 51% -> 31%, the other source 70% -> 70%
+'Input volume'  aimed at 50: its own source 70% -> 50%, the other sink 31% -> 31%
+```
+
+and the corrected track arithmetic is what made those presses land: fill `[1185,547,105,24]` + groove
+`[1283,547,112,24]` → track 217 px, handle x 1279 → **ratio 0.448** on a row reading `45`.
+
+Two `WARNING:` lines in that passing run were misleading, and both were mine.  They read
+
+```
+WARNING: 'Output volume' was left away from its starting value (31% vs 51%); restore reached=True value=51
+```
+
+which is self-contradictory, and the contradiction is the tell: the message quoted the reading taken **before**
+the restore press and never re-read after it.  Under it sits a second, real observation - the same pair of numbers
+appears for both rows, which is what a `pactl` read taken immediately after a press returns when the page has
+already drawn the new value and the server has not reported it yet.  So:
+
+* the restore now re-reads and warns only if the device is actually still wrong, printing the settled value when
+  it is right;
+* `harness/cosmic/audio.py: settled_state(which, want)` reads the device until it agrees or a bounded timeout
+  expires, recording `attempts` and `settled`.  A witness that answers late is not evidence that a control did
+  nothing, and it is certainly not evidence that two rows are wired together - which is why the independence test
+  now settles the device it just aimed at and **only then** reads the other one, the order that gives a real
+  cross-device effect its best chance to show up.
+
+## Arming a fresh box was blocked by the wrong interpreter, and by sudo-rs
+
+`pytest.sh --setup-only` had never worked on either rebuilt COSMIC box: `/usr/local/libexec/gui-testing-privileged`
+and `/etc/sudoers.d/gui-testing` were simply absent, so the system76-power CLI suite could not arm sudo and its
+reboot-aware half was unreachable.  Two separate causes, found in order on 10.17.91.235 (26.04):
+
+**1. The requirements preflight asked the wrong interpreter.** It ran `python3 scripts/check_setup.py`, i.e.
+`/usr/bin/python3`, and that module probes whether `cv2` and `numpy` are *importable*.  The box's own `.venv` has
+`cv2 5.1.0` and `numpy 2.5.5` - the same interpreter every test then runs under - while the system python has
+neither.  So the preflight reported `opencv: python module cv2 not importable in /usr/bin/python3`, and because a
+missing **tool** is fatal, `pytest.sh` refused to start **before it could reach the privileged section**.  Every
+fresh box was unarmable because of one word on one line.  The call now uses `$VENV_DIR/bin/python3`: the
+interpreter a requirement has to be satisfied in.
+
+**2. sudo-rs keys its credential to the process, not the terminal.** With the first cause fixed, the run reached
+the helper install and died with `sudo: A terminal is required to authenticate`.  Measured side by side on that
+box (`sudo-rs 0.2.13-0ubuntu1.3`): after `sudo -S -v` in a shell, `sudo -n true` succeeded **in that shell**, in a
+`bash -c` child of it, and 45 seconds later - but **failed inside a script file** run from it.  Classic sudo keys
+its timestamp by tty, which is why priming over an ssh connection has always worked here; sudo-rs keys it by
+process, so priming the shell you ssh into does nothing for `pytest.sh`, which authenticates as its own process.
+The fix is explicit rather than clever: `GUI_TESTING_SUDO_STDIN=1` makes `run_as_root` read the passphrase from
+stdin **once, in the process that will use it**, and every later `sudo -n` in that process reuses it.  It is
+opt-in because this script's stdin is usually a here-doc of commands, and reading a "passphrase" out of that would
+hand a command line to sudo.
+
+With both fixed, the command that had never once worked finished (`rc=0`) and left the box armed:
+
+```
+-rwxr-xr-x root root  384  /usr/local/libexec/gui-testing-privileged
+-r--r----- root root  661  /etc/sudoers.d/gui-testing
+$ sudo -n /usr/local/libexec/gui-testing-privileged status
+{ "desktop": "cosmic", "display_manager": "cosmic-greeter", "autologin_backup": "/var/lib/gui-testing/autologin.json",
+  "passwordless_sudo": true, "boot_recovery_hold": "/var/lib/gui-testing/keep-setup" }
+```
+
+That box also carries `system76-power 1.2.8~1797592678~26.04~03dd74e` at `/usr/bin/system76-power`, so the
+system76-power suite can run there.  One asymmetry to notice **before** writing the power-mode item's second
+witness: `powerprofilesctl` is not on that box, and no code in this harness reads `net.hadess.PowerProfiles` at
+all yet - the `ActiveProfile` witness appears only in the requirement text and the checklist.  So it is not a
+missing package today; it is a witness that has never been written, and whoever writes it will find the tool
+absent on 26.04 and should say so in the requirement list at the same time.

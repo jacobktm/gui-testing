@@ -15,6 +15,13 @@
 # Environment variables:
 #   RUN_DESTRUCTIVE_TESTS=1   enable destructive/reboot tests
 #   GUI_TESTING_ARTIFACTS     override artifacts root directory
+#   GUI_TESTING_SUDO_STDIN=1  arm with no terminal: read the sudo passphrase from stdin once, in this process.
+#                             For a first `--setup-only` on a machine that has never been armed.  Needed because
+#                             sudo-rs (Pop!_OS 26.04) keys its cached credential to the authenticating process,
+#                             so priming in the shell you ssh into does not carry into this script.  Nothing is
+#                             stored and nothing is echoed; a box already armed takes the `sudo -n` path and
+#                             never reads stdin.  Example:
+#                               printf '%s\\n' "$PASS" | ssh box 'cd gui-testing && GUI_TESTING_SUDO_STDIN=1 ./pytest.sh --setup-only'
 
 set -euo pipefail
 
@@ -181,6 +188,23 @@ if [[ -f "$SCRIPT_DIR/scripts/check_imports.py" ]]; then
     fi
 fi
 
+# --- Tree preflight: shell must parse too ---
+# The code digest covers `.sh` files for a reason: a rewritten `scripts/grant_screenshot_permission.sh` once
+# passed a `*.py`-only digest with "code matches" printed (measured 2026-12-24).  The same reasoning applies to
+# starting a run with one: `bash -n` is a parse, not an execution, and unlike the attribute checker there is no
+# legal-program shape it can misread, so this one may be fatal.
+SHELL_SYNTAX=0
+while IFS= read -r -d '' script; do
+    if ! bash -n "$script" 2>"${TMPDIR:-/tmp}/gui-testing-bash-n.log"; then
+        echo "  $script: $(head -1 "${TMPDIR:-/tmp}/gui-testing-bash-n.log")" >&2
+        SHELL_SYNTAX=1
+    fi
+done < <(find "$SCRIPT_DIR/scripts" -name '*.sh' -print0; printf '%s\0' "$SCRIPT_DIR/setup.sh" "$SCRIPT_DIR/pytest.sh")
+if [[ "$SHELL_SYNTAX" -ne 0 ]]; then
+    echo "Refusing to start: this checkout has a shell script that does not parse." >&2
+    exit 1
+fi
+
 # --- Suite requirements: a missing witness tool stops the run, it does not skew it ---
 # Every suite's witnesses are part of that suite: the Sound items assert on `wpctl get-volume`, the
 # time items on `timedatectl`, the Displays items on `cosmic-randr`, and every text-targeted item on
@@ -195,8 +219,14 @@ if [[ -f "$SCRIPT_DIR/scripts/check_setup.py" ]]; then
     # `pytest.sh --setup-only` over an ssh session that had no WAYLAND_DISPLAY, which is precisely the
     # case the "not fatal" WARNING branch below was written for.  The report is still read; only the
     # exit status is ignored.
-    python3 "$SCRIPT_DIR/scripts/check_setup.py" --suite system76-power --suite cosmic-settings \
-        --json > "$REQ_LOG" 2>&1 || true
+    # The venv interpreter, not `python3`: this probe asks whether modules are **importable**, and the modules
+    # belong to the environment a run actually uses.  Measured on a freshly built 26.04 box: `.venv/bin/python3`
+    # imports `cv2` 5.1.0 and `numpy` 2.5.5, while the system `/usr/bin/python3` has neither - so the preflight
+    # reported "opencv: python module cv2 not importable in /usr/bin/python3", `pytest.sh` refused to start, and
+    # `--setup-only` never reached the privileged section that installs the reboot helper and its sudoers rule.
+    # One wrong interpreter was the whole reason fresh boxes could not be armed.
+    "$VENV_DIR/bin/python3" "$SCRIPT_DIR/scripts/check_setup.py" --suite system76-power \
+        --suite cosmic-settings --json > "$REQ_LOG" 2>&1 || true
     BLOCKING=$(jq -r '[.missing[] | select(.kind == "tool" or .kind == "config")] | length' \
         "$REQ_LOG" 2>/dev/null || echo 0)
     WARNINGS=$(jq -r '[.missing[] | select(.kind == "session")] | length' "$REQ_LOG" 2>/dev/null \
@@ -353,9 +383,41 @@ run_as_root() {
     # the caller cannot tell that apart from a denial.
     if sudo -n true 2>/dev/null; then
         sudo -n "$@"
+    elif [[ "${GUI_TESTING_SUDO_STDIN:-0}" == "1" ]] && prime_root_from_stdin; then
+        sudo -n "$@"
     else
         sudo "$@"
     fi
+}
+
+SUDO_PRIMED=false
+prime_root_from_stdin() {
+    # `GUI_TESTING_SUDO_STDIN=1`: arm this machine from a pipe, with no terminal anywhere.  Measured on the
+    # fresh 26.04 box (sudo-rs 0.2.13, 2026-12-25): sudo's cached credential is keyed to the **process** that
+    # authenticated, so priming in the calling shell does nothing for `pytest.sh`, which authenticates as a
+    # different process - `sudo -n true` succeeded in the shell and failed inside this script, and the run died
+    # with "sudo: A terminal is required to authenticate" before it could install the helper.  So the password
+    # is read here, once, by the process that will use it, and every later `sudo -n` in this process reuses it.
+    #
+    # The flag is deliberate: stdin of this script is usually somebody's here-doc of commands, and reading a
+    # "password" from that would feed a command line to sudo.  Nothing is stored, nothing is echoed, and a box
+    # that has already been armed never takes this path, because `sudo -n true` answers first.
+    if $SUDO_PRIMED; then
+        return 0
+    fi
+    local passphrase
+    if ! IFS= read -r -s passphrase; then
+        echo "  GUI_TESTING_SUDO_STDIN=1 was set but stdin held nothing to read." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$passphrase" | sudo -S -p '' true 2>/dev/null; then
+        echo "  the passphrase read from stdin was refused by sudo." >&2
+        return 1
+    fi
+    passphrase=""
+    SUDO_PRIMED=true
+    echo "  authenticated once for this run, from stdin, as asked."
+    return 0
 }
 
 install_privileged_helper() {

@@ -20,15 +20,12 @@ assertable at the strongest level this harness has: aim the row at a number, the
 the sound server.  No verdict here rests on a screenshot, though the row's own crop is archived on both sides of
 every move, because a slider verdict should come with a picture of a disc in a place.
 
-Why the witness is ``pactl`` and not ``wpctl``, which is what the checklist's table predicted:
-``wpctl get-volume @DEFAULT_AUDIO_SINK@`` answers one number (`Volume: 0.40`) and
-``wpctl inspect`` on this box answers ``audio.channels = "2"`` and nothing else channel-shaped.  ``pactl list
-sinks`` answers ``Volume: front-left: 26214 / 40% / -23.88 dB, front-right: …`` plus ``Mute:`` and
-``Base Volume:`` - so the same query carries the balance item's witness (two channel numbers), the mute item's
-(``Mute: yes``) and the amplification item's (base volume above 0 dB).  The default sink and source are resolved
-by name first (``pactl get-default-sink``) because **this box has two sinks** - an HDMI stereo and the analog
-stereo - and a test that compared the page against whichever alias happened to resolve would be checking a
-device the row is not showing.
+The witness is `pactl`, not the `wpctl` the checklist's table predicted, and the reading itself lives in
+`harness/cosmic/audio.py` - that module's docstring carries the measurement (`wpctl inspect` on this box answers
+`audio.channels = "2"` and nothing else channel-shaped, while `pactl list sinks` answers per-channel volume,
+`Balance:`, `Mute:` and `Base Volume:` in one query) and the four rules the parser has to keep right.  The default
+sink and source are resolved **by name**, because this box has two sinks and a test that compared the page against
+whichever alias happened to resolve would be reading a device the row is not showing.
 
 Two more things the page reading settles before a single click is aimed:
 
@@ -44,11 +41,9 @@ in ``finally`` and prints a WARNING rather than asserting when the restoration d
 """
 from __future__ import annotations
 
-import re
-
 import pytest
 
-from harness.cosmic.state import run_witness
+from harness.cosmic.audio import device_state as _device_state, settled_state
 
 pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
 
@@ -61,77 +56,20 @@ ADDED_INDEPENDENCE = "added.sound_volumes_independent"
 OUTPUT_ROW = "Output volume"
 INPUT_ROW = "Input volume"
 #: what the two rows print at each end of their track: `0` at the left end, `100` at the right - the input row
-#: was measured at `100` with its disc at the track's right end (x 1394, fill 220 px, ratio 1.0).  Amplification
-#: would let a row read past 100, and its switch state was **not** measured by the probe, so a value above 100
-#: is treated below as "this scale is wrong for this box" rather than aimed at.
+#: was measured at `100` with its disc at the track's right end (x 1394, fill 220 px, ratio 1.0).  A row reading
+#: above 100 means amplification is on and this scale is wrong for this box, which is said out loud rather than
+#: aimed at; `test_sound_amplification.py` is the file that establishes that state on purpose.
 SCALE = (0, 100)
 
-#: resolved by name before anything is compared: see the module docstring on this box's two sinks
-DEFAULT_SINK = "pactl get-default-sink 2>/dev/null"
-DEFAULT_SOURCE = "pactl get-default-source 2>/dev/null"
-LIST_SINKS = "pactl list sinks 2>/dev/null"
-LIST_SOURCES = "pactl list sources 2>/dev/null"
-
-#: `Volume: front-left: 26214 /  40% / -23.88 dB,   front-right: …` - one entry per channel
-CHANNEL_VOLUME = re.compile(r"(front-[\w-]+|mono|[\w-]+):\s*\d+\s*/\s*(\d+)%", re.IGNORECASE)
-#: `Base Volume: 65536 / 100% / 0.00 dB` - the amplification item's witness, kept in the reading even here
-#: because a test that prints the whole state is a test a reviewer can check
-BASE_VOLUME = re.compile(r"base volume:\s*\d+\s*/\s*(\d+)%", re.IGNORECASE)
-MUTE_LINE = re.compile(r"^mute:\s*(yes|no)", re.IGNORECASE | re.MULTILINE)
-
-
-def _device_state(which: str) -> dict:
-    """The default sink's or source's name, per-channel percents, mute flag and base volume.
-
-    `{}` means no witness - no `pactl`, no default, a server that words its output differently.  Every caller
-    turns that into a skip, because a missing witness is this harness's gap and not the control's.
-
-    This parses `stdout` and never `answer`: `answer` is the witness record's **display** field - whitespace
-    collapsed and cut at 200 characters - which is right for a log line and wrong for a multi-line block.  A
-    `pactl list sinks` answer is longer than 200 characters on a box with two sinks, and collapsed newlines
-    would have made the block split find nothing.
-    """
-    default_query, list_query = ((DEFAULT_SINK, LIST_SINKS) if which == "sink"
-                                 else (DEFAULT_SOURCE, LIST_SOURCES))
-    name = run_witness(default_query)["stdout"].strip()
-    if not name:
-        return {}
-    listing = run_witness(list_query)["stdout"]
-    # Blocks start at `Sink #60` / `Source #61`; split on that heading and keep the one whose Name: is default.
-    blocks = re.split(r"(?m)^(?:Sink|Source) #\d+\s*$", listing)
-    block = next((chunk for chunk in blocks if re.search(rf"(?m)^\s*Name: {re.escape(name)}\s*$", chunk)), None)
-    if block is None:
-        return {"name": name, "note": f"{name} was not found in the output of {list_query!r}"}
-    channels = {channel.lower(): int(percent) for channel, percent in CHANNEL_VOLUME.findall(block)}
-    base = BASE_VOLUME.search(block)
-    mute = MUTE_LINE.search(block)
-    # `percent` is the **mean** of the channel percents, which is the same number as the slider only while the
-    # balance is centred.  A box with the speakers shifted to one side has one channel above and one below the
-    # slider's value, and that is exactly why the balance item cannot be asserted against this field: it has to
-    # compare `channels` itself.  Both boxes were centred when this was measured (`Balance: 0.00`, FL == FR).
-    return {"name": name, "channels": channels,
-            "percent": round(sum(channels.values()) / len(channels)) if channels else None,
-            "base_percent": int(base.group(1)) if base else None,
-            "mute": (mute.group(1).lower() == "yes") if mute else None}
+# The sound-server reading lives in `harness/cosmic/audio.py`, shared with the amplification test and with
+# `probes/sound_rows.py`.  It used to be copied into this file, which is how a parse bug gets to disagree with
+# itself in two places; the four things that parser has to get right - resolve the device by name, read `stdout`
+# not `answer`, take channels from the `Volume:` line only, and treat `percent` as a mean - are documented there.
 
 
 def _row_value(settings, label: str, *, item_id: str) -> dict:
     """The row, its band and the number it prints, or why it could not be had."""
-    band = settings._slider_band(label, item_id=item_id)
-    if not band.get("found"):
-        return {"found": False, "note": band.get("note"), "words": band.get("words")}
-    value = settings.slider_value(label, item_id=f"{item_id}.value", band=band["band"])
-    return {"found": True, "band": band["band"], "row_words": band.get("row_words"),
-            "value": value.get("value"), "by": value.get("by"), "note": value.get("note")}
-
-
-@pytest.fixture
-def sound_page(settings):
-    """The Sound page, reached by its page key, before anything aims at it."""
-    nav = settings.go_to_page("sound", item_id=ADDED_ROWS)
-    if not nav.success:
-        pytest.skip(f"Sound page unreachable: {nav.summary}")
-    return nav
+    return settings.slider_row(label, item_id=item_id)
 
 
 def test_the_sound_page_shows_an_output_and_an_input_volume_row(settings, sound_page):
@@ -197,11 +135,13 @@ def _assert_row_writes_device(settings, label: str, which: str, *, item_id: str)
     aim = row["value"] - 25 if row["value"] >= 50 else row["value"] + 25
     moved = settings.set_slider_value(label, target=aim, item_id=item_id, band=row["band"],
                                       scale=SCALE, max_steps=3)
-    after = _device_state(which)
+    # `settled_state`, not one read: measured on this box, the page draws the new number before `pactl` reports
+    # it, and a single read right after the press answered the *previous* value twice in one run.
+    after = settled_state(which, aim)
     after_row = _row_value(settings, label, item_id=f"{item_id}.after")
     print(f"[sound] {label!r}: aimed at {aim} (reached={moved.get('reached')}), row {row['value']} -> "
-          f"{after_row.get('value')!r}, {which} {before['percent']}% -> {after.get('channels')}; "
-          f"steps {moved.get('steps')}", flush=True)
+          f"{after_row.get('value')!r}, {which} {before['percent']}% -> {after['channels']}; "
+          f"server agreed after {after.get('attempts')} read(s); steps {moved.get('steps')}", flush=True)
     try:
         assert after.get("percent") is not None and abs(after["percent"] - aim) <= 3, (
             f"{label!r} was aimed at {aim} and the row now reads {after_row.get('value')!r}, but the {which} "
@@ -216,11 +156,12 @@ def _assert_row_writes_device(settings, label: str, which: str, *, item_id: str)
         back = settings.set_slider_value(label, target=before["percent"], item_id=f"{item_id}.restore",
                                          band=(after_row.get("band") or row["band"]), scale=SCALE,
                                          max_steps=3)
-        settled = _device_state(which)
+        settled = settled_state(which, before["percent"])
         if settled.get("percent") is None or abs(settled["percent"] - before["percent"]) > 3:
             print(f"[sound] WARNING: the {which} {before['name']} left at {settled.get('channels')}, it was "
                   f"at {before['percent']}% before this test (restore reached={back.get('reached')}, "
-                  f"value={back.get('value')!r})", flush=True)
+                  f"value={back.get('value')!r}, settled={settled.get('settled')} after "
+                  f"{settled.get('attempts')} read(s))", flush=True)
 
 
 def test_the_two_volume_rows_are_independent(settings, sound_page):
@@ -239,31 +180,44 @@ def test_the_two_volume_rows_are_independent(settings, sound_page):
         pytest.skip(f"no witness for one of the devices: sink={sink_before} source={source_before}")
     readings: dict = {"sink": sink_before, "source": source_before}
     try:
-        for label, row, which, other, before in (
-                (OUTPUT_ROW, output, "sink", "source", sink_before),
-                (INPUT_ROW, source, "source", "sink", source_before)):
-            if row.get("value") is None or before.get("percent") is None:
+        for label, row, which, other, _ in (
+                (OUTPUT_ROW, output, "sink", "source", None),
+                (INPUT_ROW, source, "source", "sink", None)):
+            if row.get("value") is None:
+                continue
+            # Both devices are read **immediately before** the aim, not once at the start of the test.  The
+            # first version compared the untouched device against the test's opening reading, and failed with
+            # "aiming 'Input volume' also moved the sink: 60% -> 50%" when the real story was that the *previous*
+            # iteration had driven the sink and its own restore had stopped short.  One press, two readings: the
+            # interval being asserted about has to contain exactly one actuation.
+            own_before, other_before = _device_state(which), _device_state(other)
+            if own_before.get("percent") is None or other_before.get("percent") is None:
                 continue
             aim = row["value"] - 20 if row["value"] >= 40 else row["value"] + 20
             settings.set_slider_value(label, target=aim, item_id=f"{ADDED_INDEPENDENCE}.{label}",
                                       band=row["band"], scale=SCALE, max_steps=3)
-            own_after, other_after = _device_state(which), _device_state(other)
+            # The own device is read until it agrees; the other one is read **after** that, which is the
+            # conservative order for this claim.  A single immediate read could catch the other device before a
+            # cross-device effect had reached the server, and pass independence on a build that has one.
+            own_after = settled_state(which, aim)
+            other_after = _device_state(other)
             readings[f"{label} aimed"] = aim
+            readings[f"{which} before"] = own_before
             readings[f"{which} after"] = own_after
+            readings[f"{other} before"] = other_before
             readings[f"{other} after"] = other_after
-            print(f"[sound] {label!r} aimed at {aim}: its own {which} {before['percent']}% -> "
-                  f"{own_after.get('percent')!r}%, the other {other} stayed at "
+            print(f"[sound] {label!r} aimed at {aim}: its own {which} {own_before['percent']}% -> "
+                  f"{own_after.get('percent')!r}%, the other {other} {other_before['percent']}% -> "
                   f"{other_after.get('percent')!r}%", flush=True)
             if own_after.get("percent") is None or other_after.get("percent") is None:
                 # No answer from a witness is not evidence that a control did nothing, and it is certainly not
                 # evidence that the two rows are wired together.
                 continue
-            untouched_before = (sink_before["percent"] if other == "sink" else source_before["percent"])
-            assert abs(own_after["percent"] - before["percent"]) > 2, (
+            assert abs(own_after["percent"] - own_before["percent"]) > 2, (
                 f"aiming {label!r} at {aim} left its own {which} at {own_after['percent']}% - nothing moved, "
                 f"so independence cannot be judged in this direction")
-            assert abs(other_after["percent"] - untouched_before) <= 2, (
-                f"aiming {label!r} at {aim} also moved the {other}: it went from {untouched_before}% to "
+            assert abs(other_after["percent"] - other_before["percent"]) <= 2, (
+                f"aiming {label!r} at {aim} also moved the {other}: it went from {other_before['percent']}% to "
                 f"{other_after['percent']}%.  The two rows are not independent, which is the second half of "
                 f"this item's claim")
     finally:
@@ -279,9 +233,19 @@ def test_the_two_volume_rows_are_independent(settings, sound_page):
             now = _device_state(which)
             if now.get("percent") is None or abs(now["percent"] - start) <= 3:
                 continue
-            settled = settings.set_slider_value(label, target=start,
-                                                item_id=f"{ADDED_INDEPENDENCE}.{label}.final-restore",
-                                                band=row["band"], scale=SCALE, max_steps=2)
-            print(f"[sound] WARNING: {label!r} was left away from its starting value ({now['percent']}% vs "
-                  f"{start}%); restore reached={settled.get('reached')} value={settled.get('value')!r}",
-                  flush=True)
+            back = settings.set_slider_value(label, target=start,
+                                             item_id=f"{ADDED_INDEPENDENCE}.{label}.final-restore",
+                                             band=row["band"], scale=SCALE, max_steps=2)
+            # The WARNING has to be about the device, read after the restore.  The first version printed the
+            # **pre**-restore reading and said the box was left wrong - twice in one run, on rows that the
+            # restore had in fact reached (`reached=True value=51`, `value=70`), because the reading it quoted
+            # was taken before the press.  A warning that misquotes the box is worse than no warning.
+            landed = settled_state(which, start)
+            if landed.get("percent") is None or abs(landed["percent"] - start) > 3:
+                print(f"[sound] WARNING: {label!r} was left away from its starting value: the {which} reads "
+                      f"{landed.get('channels')} and should be at {start}% (restore reached="
+                      f"{back.get('reached')} value={back.get('value')!r}, settled={landed.get('settled')} "
+                      f"after {landed.get('attempts')} read(s))", flush=True)
+            else:
+                print(f"[sound] {label!r} restored to {landed['percent']}% for the {which} "
+                      f"(server agreed after {landed.get('attempts')} read(s))", flush=True)

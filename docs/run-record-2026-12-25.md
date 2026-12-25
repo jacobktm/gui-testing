@@ -750,6 +750,36 @@ both clocks agreeing.  And the second monitor is not only a hazard: `setup_requi
 items need a second enabled output" as an optional requirement, so this box can now run items the single-panel
 boxes could not.
 
+### The frozen output, and why the click had to move to the other one
+
+"Both outputs are live" was wrong, and the correction matters.  Captures hours apart showed the **HDMI panel
+band frozen on a future date that kept advancing**: `Dec 28 11:35 AM` in the preflight frame of the morning,
+`Dec 28 06:06 PM` in a frame taken late in the day, while the eDP band read the correct Dec 25 time in the
+same frames.  A surface that repaints cannot show a date three days ahead of the box's clock, so the HDMI
+output's composition is stale — the compositor hands that output old pixels.  That is what the harness kept
+measuring as `changed fraction 0.0001`: the click at `0.955` normalized against the HDMI output (it sat at
+the layout origin, so it was the output the geometry resolver reported and the output `dotool` reaches), and
+no amount of clicking a frozen surface changes a frame.
+
+The lab fix is an arrangement change, made with the desktop's own tool and recorded here:
+
+```
+cosmic-randr position eDP-1 0 0        # the live panel: 3840x2400 at 200%, logical 1920x1200
+cosmic-randr position HDMI-A-1 1920 0  # the stale one, kept enabled for the Displays items
+```
+
+(Order matters: asking for `eDP-1 0 0` while HDMI still occupied 0,0 made COSMIC **snap** the eDP to
+`0,1076` to resolve the overlap, so the intended layout needs the other output moved first — measured, not
+theorized.)  The same preflight then reported `geometry: 3840x2400`, `coord_source=(1920, 1200)`, `the click
+belongs to the output at frame (0, 0)..(1920, 1200)` and **`changed fraction 0.2557 — OK`**, which is the
+arrangement every stored 24.04 coordinate was measured against, so `Coords.POP_24`'s rows apply again.
+
+Two reporting bugs surfaced in the same pass and are fixed in `gui_preflight`: the layout line printed
+"clicks are fractions of one output (3840x2400)" — the physical mode, when clicks normalize against the
+**logical** 1920x1200 — and `clicked_output_rect()` only matched an output by logical size, so with the
+resolver reporting a physical mode it fell through to "first output" instead of naming the one the geometry
+belongs to.  Both now take the flavor's coordinate space, which is the thing a click is actually a fraction of.
+
 ## The 26.04 checklist's power items, verified through the panel applet: 12 passed, 0 failed
 
 Two runs on the 26.04 box, both with the flavor's stored applet geometry (`pop-26.04`), both witnessed at the

@@ -112,6 +112,13 @@ def clicked_output_rect(outputs, click_space: tuple[int, int],
     output's rect is its position minus the frame origin, in logical pixels 1:1
     with the frame, and the click belongs to the output the geometry resolver
     reported.
+
+    `click_space` is the flavor's **coordinate space** (`flavor.get_coord_source()`,
+    the logical size clicks are normalized against), not whatever
+    `get_display_resolution()` happened to return: measured on the 24.04 box on
+    2026-12-25 with the eDP at the layout origin, the resolver answered 3840x2400 -
+    that output's physical mode - while clicks normalize against 1920x1200.  Both
+    are matched here so either can name the output.
     """
     from harness.display.randr import enabled_outputs, origin
 
@@ -123,7 +130,10 @@ def clicked_output_rect(outputs, click_space: tuple[int, int],
     union_h = max(out.position[1] + out.logical[1] for out in live) - o[1]
     if (union_w, union_h) != tuple(frame_size):
         return None
-    clicked = next((out for out in live if out.logical == tuple(click_space)), live[0])
+    space = tuple(click_space)
+    clicked = next((out for out in live
+                    if out.logical == space
+                    or (out.mode and (out.mode[0], out.mode[1]) == space)), live[0])
     left, top = clicked.position[0] - o[0], clicked.position[1] - o[1]
     return (left, top, left + clicked.logical[0], top + clicked.logical[1])
 
@@ -214,11 +224,11 @@ def main(argv: list[str]) -> int:
         outputs = []
         print(f"cosmic-randr unavailable: {exc}")
     if outputs:
-        print(layout_note(outputs, (width, height), (frame_width, frame_height)))
+        print(layout_note(outputs, src, (frame_width, frame_height)))
     elif (frame_width, frame_height) != (width, height):
         print(f"frames: {frame_width}x{frame_height} px "
               f"= {width}x{height} click space at {frame_width / width:.1f}x scale")
-    rect = clicked_output_rect(outputs, (width, height), (frame_width, frame_height))
+    rect = clicked_output_rect(outputs, src, (frame_width, frame_height))
     if rect:
         print(f"the click belongs to the output at frame {rect[:2]}..{rect[2:]}: "
               f"that is where a menu can appear")

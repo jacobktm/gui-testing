@@ -167,6 +167,52 @@ def layout_note(outputs, click_space: tuple[int, int],
             f"click space at {frame_size[0] / max(1, click_space[0]):.1f}x scale [{parts}]")
 
 
+def output_rects(outputs, frame_size: tuple[int, int]):
+    """[(name, logical size, rect in frame pixels)] for every enabled output."""
+    from harness.display.randr import enabled_outputs, origin
+
+    live = enabled_outputs(outputs)
+    if not live:
+        return []
+    o = origin(live)
+    rows = []
+    for out in live:
+        left, top = out.position[0] - o[0], out.position[1] - o[1]
+        rows.append((out.name, out.logical, (left, top, left + out.logical[0], top + out.logical[1])))
+    return rows
+
+
+def locate_effect(outputs, frame_size, target, before, after):
+    """Where a click's visible effect really is, measured by frame diff, per output.
+
+    Returns [(output name, frame rect, menu box measured for it, changed fraction)] best first, plus
+    the whole-frame fraction.  Why this exists, measured on the 26.04 box on 2026-12-25: the run
+    resolved the click space as HDMI-A-1 (2560x1440, the output at the layout origin) and reported
+    `changed fraction 0.0000` in HDMI's menu box - "the desktop did not respond" - while the very same
+    pair of frames showed a 359 px menu at frame x 3908..4267 and an applet-icon highlight at
+    4190..4229, both on **eDP-1**, whose logical size is 1707x1067.  COSMIC normalizes a click against
+    one output, and which output that is can change between sessions on the same arrangement, so a
+    resolved click space is a hypothesis.  This turns the hypothesis into a measurement instead of
+    leaving the operator to diff frames by hand, which is what it took to find it.
+    """
+    import cv2
+
+    from harness.gui.framediff import changed
+
+    a, b = cv2.imread(str(before)), cv2.imread(str(after))
+    if a is None or b is None:
+        return [], 0.0
+    _pixels, boxes = changed(a, b)
+    whole = changed_fraction(before, after, (0, 0, frame_size[0], frame_size[1]))
+    rows = []
+    for name, _logical, rect in output_rects(outputs, frame_size):
+        box = menu_box(frame_size[0], frame_size[1], target,
+                       click_width=rect[2] - rect[0], output_rect=rect)
+        rows.append((name, rect, box, changed_fraction(before, after, box)))
+    rows.sort(key=lambda row: -row[3])
+    return rows, whole
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--threshold", type=float, default=0.02,
@@ -260,6 +306,31 @@ def main(argv: list[str]) -> int:
     if fraction >= args.threshold:
         print(f"OK: the desktop responds to the harness ({fraction:.4f} >= {args.threshold})")
         return 0
+
+    # The box said nothing changed.  Before concluding anything about the desktop, ask where the
+    # frame did change: on a multi-output COSMIC session the resolved click space is a hypothesis
+    # about which output a normalized click belongs to, and it can be wrong while the desktop is
+    # working perfectly.
+    rows, whole = locate_effect(outputs, (frame_width, frame_height), target, before, after)
+    if rows and rows[0][3] >= args.threshold:
+        name, out_rect, other_box, best = rows[0]
+        print(
+            f"DIAGNOSIS: the frame DID change - on {name} (frame rect {out_rect[:2]}..{out_rect[2:]}), "
+            f"where this run was not looking.\n"
+            f"      changed fraction {best:.4f} in {other_box}; whole-frame fraction {whole:.4f}.\n"
+            f"      The click space resolved from the display is {src}, but COSMIC normalized this "
+            f"click against {name}: the tray this click reaches is on that output, and every stored "
+            f"coordinate for this desktop was measured against the other one.\n"
+            f"      The desktop is drivable, so this gate passes. Tray-driven items are the ones at "
+            f"risk: re-measure them on this arrangement with scripts/measure_menu_rows.py before "
+            f"trusting them. Measured this way on the 26.04 box on 2026-12-25, where the same menu "
+            f"opened 1700 px away from the box the run was measuring."
+        )
+        return 0
+    if whole >= args.threshold:
+        print(f"DIAGNOSIS: the frame changed by {whole:.4f} all over, but no output's menu box moved "
+              f"- the click landed somewhere and opened no menu (wrong coordinate for this release, "
+              f"or the panel is drawn where the click cannot reach it).")
 
     print(
         "FAIL: clicking the open coordinate changed nothing. Most likely the\n"

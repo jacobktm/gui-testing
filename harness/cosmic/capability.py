@@ -15,15 +15,39 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from typing import Any
 
 from .state import settings_running
 from ..display.randr import cosmic_randr, enabled_outputs
 from ..gui.ocr import tesseract_available
 
-__all__ = ["cosmic_capability"]
+__all__ = ["cosmic_capability", "cosmic_session_evidence"]
 
 REQUIRED_COMMANDS = ("cosmic-settings", "cosmic-randr", "cosmic-screenshot", "dotool", "tesseract")
+
+
+def cosmic_session_evidence(*, timeout: float = 8.0) -> dict[str, Any]:
+    """Positive evidence that a COSMIC compositor is driving a session here.
+
+    `XDG_CURRENT_DESKTOP` describes the environment the **caller** was started with, and a run driven
+    over ssh has none.  Measured on the 24.04 box on 2026-12-25: every one of the 33 items of the
+    COSMIC suite skipped with `desktop is '', not COSMIC`, one line after the same run's GUI preflight
+    had captured a 3840x1200 frame and opened the panel menu (changed fraction 0.2147).  The desktop
+    is not a thing a caller has to assert: `cosmic-comp` is the process that draws the session, and
+    `cosmic-randr` only answers when it can talk to it, so both are asked here.  `pgrep -x`, for the
+    reason recorded in `.state.settings_running` - `-f` matches the harness's own ssh command line.
+    """
+    evidence: dict[str, Any] = {"compositor_running": False, "pids": []}
+    try:
+        done = subprocess.run(["pgrep", "-x", "cosmic-comp"], capture_output=True, text=True,
+                              timeout=timeout)
+        pids = done.stdout.split()
+        evidence["pids"] = pids[:4]
+        evidence["compositor_running"] = done.returncode == 0 and bool(pids)
+    except (OSError, subprocess.SubprocessError) as exc:
+        evidence["pgrep_error"] = str(exc)
+    return evidence
 
 
 def cosmic_capability() -> dict[str, Any]:
@@ -32,9 +56,14 @@ def cosmic_capability() -> dict[str, Any]:
     report: dict[str, Any] = {"ok": False, "reason": "", "problems": problems, "checks": {}}
 
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    evidence = cosmic_session_evidence()
     report["checks"]["desktop"] = desktop
-    if "COSMIC" not in desktop.upper():
-        problems.append(f"desktop is {desktop!r}, not COSMIC")
+    report["checks"]["cosmic_session"] = evidence
+    if "COSMIC" not in desktop.upper() and not evidence["compositor_running"]:
+        # Both ways of knowing are missing.  Either one is enough: the env var is what the desktop
+        # itself set, the process is what a headless caller can measure, and the 2026-12-25 24.04 run
+        # had the second and not the first while its desktop was demonstrably working.
+        problems.append(f"desktop is {desktop!r} and no cosmic-comp process is running")
 
     from ..display.wayland import ensure_wayland_display
 

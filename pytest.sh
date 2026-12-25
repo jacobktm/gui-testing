@@ -327,6 +327,27 @@ fi
 
 # --- GUI preflight: can this session actually be driven? ---
 # A locked COSMIC session is invisible to every query the desktop offers:
+# --- One driver per desktop ---
+# A second harness driving the same pointer corrupts the first run's verdicts in a way
+# nothing can see afterwards: on 2026-12-25 a manual `measure_menu_rows.py` sweep ran
+# against a box that was mid-suite, and the suite finished with a normal-looking verdict
+# table while its profile readbacks were answering the sweep's clicks.  The run marker is
+# how a live run says it is busy, and only a marker stamped with this boot id and
+# refreshed recently counts, so a crash or a reboot never blocks the next run.
+# GUI_TESTING_ALLOW_CONCURRENT=1 overrides, for an operator who knows that run is dead.
+if ! $CLEAN_ONLY && ! $SETUP_ONLY && [[ "${GUI_TESTING_ALLOW_CONCURRENT:-0}" != "1" ]]; then
+    LIVE_RUN="$([[ -x "$VENV_DIR/bin/python3" ]] && PYTHONPATH="$SCRIPT_DIR" "$VENV_DIR/bin/python3" -c 'from harness.reboot.recovery import suite_is_running; marker = suite_is_running(); print(marker.get("run_dir", "") if marker else "")' 2>/dev/null || true)"
+    if [[ -n "$LIVE_RUN" ]]; then
+        echo "" >&2
+        echo "Refusing to start: a test run is already in progress on this machine:" >&2
+        echo "  $LIVE_RUN" >&2
+        echo "  Two drivers on one desktop make both runs meaningless - each one's witnesses" >&2
+        echo "  answer the other's clicks, and the report cannot show it.  Wait for the run to" >&2
+        echo "  finish, or set GUI_TESTING_ALLOW_CONCURRENT=1 if you are sure it is dead." >&2
+        exit 1
+    fi
+fi
+
 # `loginctl` says LockedHint=no even for a session locked by `loginctl
 # lock-session`, cosmic-idle implements only Inhibit/UnInhibit on
 # org.freedesktop.ScreenSaver (no GetActive), and a capture of the lock screen
@@ -338,7 +359,11 @@ fi
 if [[ "${GUI_TESTING_SKIP_GUI_PREFLIGHT:-0}" != "1" ]] && ! $CLEAN_ONLY && ! $SETUP_ONLY; then
     echo ""
     echo "GUI preflight: clicking the desktop's open coordinate and looking for a menu..."
-    if ! "$VENV_DIR/bin/python3" "$SCRIPT_DIR/scripts/gui_preflight.py"; then
+    PREFLIGHT_FLAGS=()
+    if [[ "${GUI_TESTING_ALLOW_CONCURRENT:-0}" == "1" ]]; then
+        PREFLIGHT_FLAGS+=(--allow-concurrent)
+    fi
+    if ! "$VENV_DIR/bin/python3" "$SCRIPT_DIR/scripts/gui_preflight.py" "${PREFLIGHT_FLAGS[@]}"; then
         echo "" >&2
         echo "Refusing to start: the desktop did not respond to the harness." >&2
         echo "  Unlock the session (or fix injection), then start again; or set" >&2

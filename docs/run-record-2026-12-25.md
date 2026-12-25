@@ -938,3 +938,75 @@ The same rule explains the 24.04 arrangement change from earlier today: the HDMI
 **frozen surface** (its clock read *Dec 28 11:35 AM* in the morning frame and *Dec 28 06:06 PM* in an evening
 one, while the eDP band kept correct time), so clicking on that output could never be witnessed at all,
 whatever the coordinates said.
+
+## Two drivers on one desktop: a run I had to throw away, and the guard that came from it
+
+While the 26.04 box was still running `./pytest.sh system76-power` (bundle
+`20261225T215842Z`-class, the third full-suite attempt), I launched a `gui_preflight` +
+`measure_menu_rows` sweep against the same box.  Both drove the same pointer: the sweep opened
+the tray and set profiles while the suite was switching profiles and reading them back.  The
+suite finished with a normal-looking verdict table - passed/failed counts, no anomalies - and is
+**unusable**.  I am discarding it, and this is the finding, not the bundle:
+
+* a second driver on a desktop is a *silent* correctness failure.  Nothing in the harness, the
+  report, or the audit could see it afterwards, because every witness the suite reads is a real
+  system witness - it was just answering a different driver's clicks;
+* the operator (me) is the one who caused it, by running two things at once, which is exactly the
+  kind of mistake a check should make impossible rather than document.
+
+The run marker already existed for a different question - "should the boot-time recovery tear this
+setup down?" - and its answer is the right definition of "a run is in progress": stamped with the
+**current** boot id and refreshed within the marker's age window.  So:
+
+* `recovery.suite_is_running()` returns that marker, or `None` for a marker left by a dead run or an
+  earlier boot (so it never blocks a first run on a fresh boot);
+* `recovery.refuse_if_suite_running(what)` stands in front of the two standalone click drivers,
+  `scripts/gui_preflight.py` and `scripts/measure_menu_rows.py`, and refuses with the run directory,
+  the pid, how fresh the marker is, and the `--allow-concurrent` escape hatch;
+* self-tested in `tests/test_reboot_ladder.py`: a live marker blocks, a marker from another boot does
+  not, a day-old marker does not, the refusal names the run and the override, and the override warns.
+
+## The 26.04 box now runs one output, and the row sweep says why that is the honest choice
+
+`measure_menu_rows.py --y0 0.08 --y1 0.30 --step 0.01` was run against the 26.04 desktop while
+COSMIC was normalizing clicks against **eDP-1** (1707x1067, the 1.5x panel).  It reported:
+
+```
+ click_y              from battery          from performance  row
+  0.0800          battery->battery  performance->performance  (no row)
+  ...
+  0.3000          battery->battery  performance->performance  (no row)
+measured on output: eDP-1 - the output COSMIC normalized the open click against, found by frame diff
+battery / balanced / performance  -> never reached: MISSES its row
+```
+
+Every y in the swept range is a no-op on that output, including the three stored coordinates.  The
+open click did answer (the effect was found on eDP-1), so the menu was opening - it just has a
+**different geometry when drawn on the scaled panel**, and a fraction of a 1440 px output is not a
+fraction of a 1067 px one.  Combined with the drift measured earlier today - the same coordinate
+drawing on HDMI in one session and on eDP in the next, which `cosmic-randr xwayland --primary` did
+not move back - the two-output arrangement makes stored applet coordinates unreliable on this box.
+
+So the lab arrangement for 26.04 is now **one enabled output**, HDMI-A-1 2560x1440 at 0,0 scale 1,
+with eDP-1 disabled (`cosmic-randr disable eDP-1`), which is the arrangement the stored `Coords.POP_26`
+fractions were measured against.  Verified by witness, not assumed:
+
+```
+cosmic-randr list:  HDMI-A-1 (enabled) Position 0,0 Scale 100% Xwayland primary: true
+                    eDP-1 (disabled)
+preflight:  frames 2560x1440 = 2560x1440 click space [HDMI-A-1]
+            clicked (0.9627, 0.0097); changed fraction in (1747, 13, 2560, 617): 0.1596
+            OK: the desktop responds to the harness
+validator:  battery      performance -> click -> battery      HIT
+            balanced     battery     -> click -> balanced      HIT
+            performance  battery     -> click -> performance  HIT
+            3/3 stored coordinates land on their named row
+```
+
+The multi-output coverage the second screen was added for - the two `test_display_rearrange` items -
+lives on the 24.04 box, where it passed.  Keeping 26.04 single-output is a lab decision, recorded
+here, and it is the reason the 26.04 power-applet items can be trusted again: the checklist item is
+"change the profile in the panel applet", and it does not require a second monitor.
+
+Owed: one clean `./pytest.sh system76-power` on that arrangement at digest `6ef65b0`, with nothing
+else driving the box.

@@ -111,6 +111,9 @@ def main(argv: list[str]) -> int:
         print("FAIL: this flavor declares no click to open its power menu")
         return 1
     column = args.x if args.x is not None else adjust_coords(clicks[0], src, panel)[0]
+    # Which output COSMIC actually normalizes this session's clicks against, discovered by
+    # effect below rather than assumed from the display resolver.
+    tray: dict[str, object] = {"output": None}
 
     handler = System76Power(artifacts=None)
     wf = System76PowerGUIWorkflow(artifacts=None)
@@ -172,11 +175,43 @@ def main(argv: list[str]) -> int:
         box = menu_box(width, height, adjust_coords(clicks[0], src, panel),
                        click_width=(rect[2] - rect[0]) if rect else src[0], output_rect=rect)
         fraction = changed_fraction(before, after, box)
-        return fraction >= MENU_CHANGE_THRESHOLD, (
+        if fraction >= MENU_CHANGE_THRESHOLD:
+            from gui_preflight import output_rects
+
+            names = {row[2]: row[0] for row in output_rects(outputs, (width, height))}
+            tray["output"] = names.get(rect) if rect else f"the whole frame ({width}x{height})"
+            return True, (
+                f"changed fraction {fraction:.4f} in {box} (frames {width}x{height}, "
+                f"click space {panel[0]}x{panel[1]}"
+                + (f", clicked output {rect[:2]}..{rect[2:]}" if rect else "")
+                + f", threshold {MENU_CHANGE_THRESHOLD})"
+            )
+
+        # The resolved click space says the menu cannot be there.  Ask the frames where it
+        # is: on a multi-output COSMIC session COSMIC may normalize the click against an
+        # output other than the one the display resolver reports (measured on the 26.04 box
+        # on 2026-12-25: click space HDMI-A-1, menu drawn 1700 px away on eDP-1).  When it
+        # does, this sweep is still valid - the clicks and the bands are normalized the same
+        # way the compositor normalizes them - but the numbers belong to that output, and
+        # saying so is the difference between a measurement and a coincidence.
+        from gui_preflight import locate_effect
+
+        rows, whole = locate_effect(outputs, (width, height), adjust_coords(clicks[0], src, panel),
+                                    before, after)
+        if rows and rows[0][3] >= MENU_CHANGE_THRESHOLD:
+            name, out_rect, other_box, best = rows[0]
+            tray["output"] = name
+            return True, (
+                f"the resolved click space {src} missed (fraction {fraction:.4f} in {box}), "
+                f"but the click drew its menu on {name} (frame rect {out_rect[:2]}..{out_rect[2:]}): "
+                f"fraction {best:.4f} in {other_box}, whole-frame {whole:.4f}. The bands measured "
+                f"here belong to {name}, not to the output the display resolver named."
+            )
+        return False, (
             f"changed fraction {fraction:.4f} in {box} (frames {width}x{height}, "
             f"click space {panel[0]}x{panel[1]}"
             + (f", clicked output {rect[:2]}..{rect[2:]}" if rect else "")
-            + f", threshold {MENU_CHANGE_THRESHOLD})"
+            + f", threshold {MENU_CHANGE_THRESHOLD}; whole-frame {whole:.4f}"
         )
 
     answers, why = desktop_answers()
@@ -264,6 +299,10 @@ def main(argv: list[str]) -> int:
               f"({'restored' if ok else 'NOT restored'} from {saved_level})")
 
     print("\nmeasured bands (click-space y; 1.00 = the bottom of the click space):")
+    if tray.get("output"):
+        print(f"  measured on output: {tray['output']} - the output COSMIC normalized the open "
+              f"click against, found by frame diff. A band is a fraction of THAT output: stored "
+              f"coordinates for this desktop are only valid while the tray is drawn there.")
     for name, values in sorted(bands.items()):
         low, high = values[0], values[-1]
         center = (low + high) / 2

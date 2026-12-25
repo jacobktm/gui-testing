@@ -1817,17 +1817,14 @@ class CosmicSettingsWorkflow(Workflow):
     def slider_value(self, label: str, *, item_id: str, band: Sequence[int] | None = None) -> dict[str, Any]:
         """Read the number a slider row prints, and say how it was read.
 
-        OCR first, the model second, because the thing being read is text - it just is not text this OCR
-        keeps.  Measured on 10.17.90.120 (24.04, run `20261224T234532Z-a084c7`): the Panel page's
-        `Background opacity` row prints its value as a **single digit** sitting between the label and the
-        handle, `2` before a drag and `0` after it, and tesseract drops single characters - the row's words
-        come back as `Background opacity` with no number in them at all.  The first version of that witness
-        therefore reported "the row reads 'Background opacity' with no number in it" while the frames showed
-        a legible digit, which is a perception gap presenting itself as a missing value.
-
-        The crop is enlarged before the model sees it: the band is 24 px tall and the digit about 14 of those,
-        which is the size at which OCR loses it, and a model shown the same raw pixels is not being given a
-        fairer chance than the one that already failed.
+        The model first, OCR second.  That order was inverted by measurement, not taste - see the block below:
+        on the Sound page's Input row OCR **fuses** the mic icon and the printed `85` into one confidently
+        wrong word `385`, while the model reads the same enlarged crop correctly.  What has not changed is why
+        the value gets a crop at all: the band is 24 px tall and a digit about 14 of those, the size at which
+        this tesseract drops single characters entirely - the Panel page's opacity row printed `2`, then `0`,
+        and the row's words came back with no number in them at all (run `20261224T234532Z-a084c7`), which is
+        a perception gap presenting itself as a missing value.  A raw crop shown to the model at 1x gives it
+        no fairer a chance than the OCR that already failed, so the crop is enlarged 3x first.
         """
         import cv2
 
@@ -1848,57 +1845,116 @@ class CosmicSettingsWorkflow(Workflow):
         digit_confs = [word.conf for word in words if word.word.strip().isdigit()]
         report["words"] = [word.word for word in words]
         report["digit_words"] = digits
-        # A lone digit word is accepted from OCR only at a confidence worth believing, and the Input row is why.
-        # Measured on this box (sound-survey3.log and sound-vol7.log): the row printed 85 and OCR read **`385`**
-        # - the mic icon, itself OCR'd as `&` at x 1125, had its right edge fused onto the number, whose word box
-        # starts at x 1147, just left of the track at x 1185 - at conf **70.1**.  The same run read the clean
-        # `Output volume` digits fine, and the model read every printed number asked of it (100, 150, 0) on the
-        # enlarged crops, so the low-confidence number goes to the model, exactly like the no-digits case: this
-        # is the same perception gap, arriving as a wrong value instead of a missing one.
+        # The **model first**, OCR second - and not by taste.  The order used to be the other way (this is
+        # text, and text is OCR's job), and the Sound page's Input row inverted it with a measurement
+        # (2026-12-25, bundle `20261225T063127Z-0212b7`): the row printed `85` next to its microphone icon,
+        # and OCR **fused** icon and number into one word `385` - the mic icon OCR'd as `&` at x 1125, the
+        # fused word box starting at x 1147 just left of the track at x 1185 - at conf 70.1 in one capture
+        # and above the 80 confidence gate in another, so the gate fixed the low case and lost the high one
+        # (sound-vol8.log: `value 385 read by OCR` still, and the test skipped on its re-read too).  Shown the
+        # same enlarged crop through the same call, the model answered `ANSWER: 85`: "the number displayed
+        # next to the microphone icon".  The difference is not confidence - it is that OCR does not segment
+        # an icon away from a number and the model does.  Every printed number the model has been asked about
+        # on these rows (85, 100, 150, 0, 50) it has read correctly, and a wrong number here is worse than a
+        # missing one: it aims presses (a phantom 385 drove a whole independence direction in vol6).
+        crop = crop_box(frame, row)
+        if crop is not None and crop.size:
+            crop = cv2.resize(crop, (crop.shape[1] * 3, crop.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
+            path = Path(scratch_dir()) / f"slider-value-{label}-{int(time.time() * 1000)}.png".replace(" ", "_")
+            cv2.imwrite(str(path), crop)
+            raw, _detection = ask_about_sheet(
+                str(path),
+                "This is one row of a settings page, enlarged: a label, an icon, a printed number, and a "
+                "slider with a round handle. The icon or its parts can look like characters - do NOT answer "
+                "with a digit that is part of an icon; the value is plain printed text, usually right next to "
+                "the icon. Read the number that is printed between the label and the slider. Reply in two "
+                "parts: one short sentence of reasoning, then a final line exactly `ANSWER: <number>`, or "
+                "`ANSWER: NONE` if no such number is printed.",
+                artifacts=self.artifacts, item_id=item_id, phase="verify", step="slider-value",
+                # One path, in one slot.  Handing the same file as both `active` and `annotated` looks harmless and
+                # is not: `save_screenshot` **moves** its source, so the first slot took the crop into the bundle and
+                # the second reported `[artifacts] SoM annotation missing` (measured on 10.17.91.235, probe run
+                # 20261224T235609Z).  This is the image the model was shown, so it belongs in the annotation slot.
+                extra={"band": list(row), "control": label, "marks": "none - the question is what number is "
+                                                                    "printed, not which mark holds it",
+                       "ocr_words": report["words"], "scale": 3})
+            answers = re.findall(r"answer\s*:?\s*(-?\d{1,3})\b", (raw or "").lower())
+            if answers:
+                # The **last** number in the reply, because the required shape is one sentence of reasoning and
+                # then `ANSWER: <number>`: a stray digit in the reasoning ("the number has two digits") must not
+                # become the value, and only the final line is the answer.
+                report.update({"value": int(answers[-1]), "by": "model", "raw": raw})
+                print(f"  [cosmic] slider {label!r} value {report['value']} read by the model "
+                      f"(OCR row words {report['words']!r})", flush=True)
+                return report
+            report["raw"] = raw
+            report["model_note"] = f"the model read no number (reply {str(raw)[:120]!r})"
+        else:
+            report["model_note"] = "the row could not be cropped to ask the model"
+
+        # OCR is now the fallback tier, with every old refusal kept: a single digit word only, at a confidence
+        # worth believing, and several different numbers on a row still going unanswered.  It reads fine where
+        # there is no icon to fuse with (`Output volume`'s 37 read clean while the neighbouring Input row
+        # fused its mic icon into `385`) - it is just no longer trusted first, because when it fuses it is
+        # confidently wrong, and confidence cannot tell the two cases apart.
         if len(set(digits)) == 1 and digit_confs and min(digit_confs) >= OCR_DIGIT_CONF:
             report.update({"value": int(digits[0]), "by": "ocr"})
-            print(f"  [cosmic] slider {label!r} value {report['value']} read by OCR "
+            report["note"] = f"{report.get('model_note', 'no model call')}; value taken from the OCR fallback " \
+                             f"(single digit word at conf {min(digit_confs):.1f})"
+            print(f"  [cosmic] slider {label!r} value {report['value']} read by OCR as fallback "
                   f"(row words {report['words']!r})", flush=True)
             return report
-        if len(set(digits)) == 1:
-            report["note"] = (f"OCR read only {digits[0]}, but at conf {min(digit_confs):.1f}, below the "
-                              f"{OCR_DIGIT_CONF} this harness trusts a printed number at - asking the model")
-        elif digits:
-            # More than one number on the line, and nothing in the row says which one is the value: guessing
-            # here would look exactly like a successful read in the bundle, so the model gets the crop instead.
-            report["note"] = f"{len(set(digits))} different numbers on the row ({digits}), so OCR cannot say " \
-                             f"which one is the value - asking the model"
-
-        crop = crop_box(frame, row)
-        if crop is None or not crop.size:
-            report["note"] = "the row could not be cropped to ask the model"
-            return report
-        crop = cv2.resize(crop, (crop.shape[1] * 3, crop.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
-        path = Path(scratch_dir()) / f"slider-value-{label}-{int(time.time() * 1000)}.png".replace(" ", "_")
-        cv2.imwrite(str(path), crop)
-        raw, _detection = ask_about_sheet(
-            str(path),
-            "This is one row of a settings page, enlarged: a label, then a number, then a slider with a "
-            "round handle. Read the number that is printed between the label and the slider. Reply in two "
-            "parts: one short sentence of reasoning, then a final line exactly `ANSWER: <number>`, or "
-            "`ANSWER: NONE` if no number is printed.",
-            artifacts=self.artifacts, item_id=item_id, phase="verify", step="slider-value",
-            # One path, in one slot.  Handing the same file as both `active` and `annotated` looks harmless and
-            # is not: `save_screenshot` **moves** its source, so the first slot took the crop into the bundle and
-            # the second reported `[artifacts] SoM annotation missing` (measured on 10.17.91.235, probe run
-            # 20261224T235609Z).  This is the image the model was shown, so it belongs in the annotation slot.
-            extra={"band": list(row), "control": label, "marks": "none - the question is what number is "
-                                                                "printed, not which mark holds it",
-                   "ocr_words": report["words"], "scale": 3})
-        answer = re.search(r"answer\s*:?\s*(-?\d{1,3})\b", (raw or "").lower())
-        if answer:
-            report.update({"value": int(answer.group(1)), "by": "model", "raw": raw})
-            print(f"  [cosmic] slider {label!r} value {report['value']} read by the model (OCR read "
-                  f"{report['words']!r})", flush=True)
+        if digits:
+            report["note"] = f"{report.get('model_note', 'no model call')}; OCR saw numbers " \
+                             f"({sorted(set(digits))}) but none can be trusted as the value"
         else:
-            report["raw"] = raw
-            report["note"] = f"neither OCR nor the model read a number (reply {str(raw)[:120]!r})"
-            print(f"  [cosmic] slider {label!r}: no value read - {report['note']}", flush=True)
+            report["note"] = f"{report.get('model_note', 'no model call')}; OCR saw no digits either"
+        print(f"  [cosmic] slider {label!r}: no value read - {report['note']}", flush=True)
+        return report
+
+    def press_slider_fraction(self, label: str, fraction: float, *, item_id: str,
+                              band: Sequence[int] | None = None) -> dict[str, Any]:
+        """Press a slider at `fraction` (0..1) of its **pixel-measured** track, reading the row either side.
+
+        This exists for rows `set_slider_value` cannot aim at, and the Balance row is one: it prints **no number**
+        (probe `probes/sound_rows.py --balance`, `~/logs/sound-bal1.log`, 2026-12-25 - the enlarged crop answered
+        `ANSWER: NONE`, and the row's words are `Balance Left … Right`), so there is no target to aim and no scale
+        to aim it with.  The only honest aim is a fraction of the track the fill and groove themselves measure,
+        and that is what the probe drove successfully: fractions 0.3 / 0.7 / 0.5 landed ratios 0.293 / 0.689 /
+        0.491 on a track it measured at [1187, 390, 167, 24].
+
+        The no-blind-aiming rule carries over unchanged: the press is attempted only when the track is
+        **complete** - fill adjacent to groove, the join measured to matter because pressing a fill-only span
+        lands on pixels outside the track.  A refusal returns the pixel report with the reason: that is a
+        reading gap, and callers must report it as one.
+        """
+        report: dict[str, Any] = {"control": label, "fraction": round(float(fraction), 3)}
+        if band is None:
+            found = self._slider_band(label, item_id=f"{item_id}.band")
+            if not found.get("found"):
+                report.update({"found": False, "note": f"the row band was not found: {found.get('note')}",
+                               "words": found.get("words")})
+                return report
+            band = found["band"]
+        report["band"] = list(band)
+        before = self.slider_read(label, item_id=f"{item_id}.pixels-before", band=band)
+        report["before"] = before
+        span, centre_y = before.get("track"), band[1] + band[3] // 2
+        if not span or not before.get("track_complete"):
+            report.update({"found": False,
+                           "note": f"the track is not complete, so no fraction of it can be pressed: fill "
+                                   f"{before.get('fill')} groove {before.get('groove')} "
+                                   f"{before.get('track_note') or before.get('ratio_note') or ''}"})
+            return report
+        aim = [int(span[0] + min(1.0, max(0.0, float(fraction))) * span[2]), centre_y]
+        clicked = self._click_frame(*aim, note=f"{label} at {fraction} of its track", item_id=f"{item_id}.press")
+        after = self.slider_read(label, item_id=f"{item_id}.pixels-after", band=band)
+        report.update({"found": True, "aim": aim, "reachable": clicked.get("reachable"), "after": after,
+                       "disc_x": [(before.get("handle") or {}).get("x"), (after.get("handle") or {}).get("x")],
+                       "ratio": [before.get("ratio"), after.get("ratio")]})
+        print(f"  [cosmic] slider {label!r} pressed at {aim} (fraction {report['fraction']}): disc "
+              f"{report['disc_x'][0]} -> {report['disc_x'][1]}, ratio {report['ratio'][0]} -> "
+              f"{report['ratio'][1]}", flush=True)
         return report
 
     def slider_row(self, label: str, *, item_id: str) -> dict[str, Any]:

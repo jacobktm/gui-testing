@@ -30,7 +30,11 @@ Four things this file exists to get right, each measured on a lab box rather tha
   `20261225T012936Z-4e87c3`).
 * **`percent` is a mean, and means lie about balance.** It equals the slider's number only while the balance is
   centred.  A box with the speakers shifted has one channel above and one below, so the balance item must compare
-  `channels` itself.  Both lab boxes were centred when this was measured (`Balance: 0.00`, FL == FR).
+  `channels` itself - and it must, for a harder reason than rounding: on this box's server the `Balance:` line the
+  sample shows is **not printed at all**.  Pressing the Balance row produced `front-left: 37 / front-right: 31`
+  while the parsed `balance` stayed `None` (probe `~/logs/sound-bal1.log`, 2026-12-25).  The field stays in the
+  parse because servers that print it are servers this harness may meet again, but a balance verdict reads
+  `channels`, never `balance`.
 """
 from __future__ import annotations
 
@@ -149,8 +153,14 @@ SETTLE_POLL_S = 0.7
 
 
 def settled_state(which: str, want_percent: int | None, *, tolerance: int = 2,
-                  timeout: float = SETTLE_TIMEOUT_S) -> dict[str, Any]:
-    """Read the device until it reports `want_percent`, or until `timeout`.
+                  timeout: float = SETTLE_TIMEOUT_S,
+                  until: "Any" = None) -> dict[str, Any]:
+    """Read the device until it agrees, or until `timeout`.
+
+    Agreement is `want_percent` by default - what a volume row settles to.  Controls without a single number
+    to settle to (the Balance row: its witness is a *relation* between two channels, not one percent) pass
+    `until`, a predicate on the state dict, and it replaces the percent test: the same patience, the same
+    `attempts`/`settled` evidence, a different question.
 
     A slider's verdict is read from the sound server, and the server can answer the *previous* value for a moment
     after the page has drawn the new one.  Asking once right after a click is how a working control gets reported
@@ -158,15 +168,20 @@ def settled_state(which: str, want_percent: int | None, *, tolerance: int = 2,
     server took, and `settled: False` says it never got there - which is a finding about the control, not about
     the timing.
     """
+    def agrees(state: dict[str, Any]) -> bool:
+        if until is not None:
+            return bool(until(state))
+        got = state.get("percent")
+        return want_percent is None or got is None or abs(got - want_percent) <= tolerance
+
     deadline = time.monotonic() + timeout
     attempts = 0
     state: dict[str, Any] = {}
     while True:
         attempts += 1
         state = device_state(which)
-        got = state.get("percent")
-        if want_percent is None or got is None or abs(got - want_percent) <= tolerance:
-            state["settled"] = want_percent is None or got is None or abs(got - want_percent) <= tolerance
+        if agrees(state):
+            state["settled"] = True
             state["attempts"] = attempts
             return state
         if time.monotonic() >= deadline:

@@ -1,29 +1,44 @@
 """Pop!_OS 26.04 flavor (COSMIC, second generation).
 
-Measured on the 26.04 lab box (10.17.91.235) on 2026-12-25 by clicking every tray
-icon and diffing the frames — the tray icons have no names OCR can read, so they
-were mapped by *what each click opens*, which is also the harness rule for
-unnamed controls.  The frame is 4267x1440 (VP2771 2560x1440 at scale 1, NE160QDM
-1707x1067 at scale 2 beside it) and the tray icons sit at x 3965..4243, y~14:
+Measured on the 26.04 lab box (10.17.91.235) on 2026-12-25 by clicking tray
+icons and diffing frames - the icons have no names OCR can read, so they are
+mapped by *what each click opens*, which is also the harness rule for unnamed
+controls.  Two geometries matter and they are NOT the same:
 
-  battery applet  x 4108  -> the quick menu, 578 px tall: Battery / Balanced /
+* frames come back 4267x1440 (HDMI-A-1 2560x1440 at scale 1, NE160QDM
+  1707x1067 at scale 2 beside it);
+* `driver.click_at` normalizes against the **primary output** - the sweep
+  resolved src=dst=(2560, 1440) - so norm 0.9627 is frame pixel 2465, not 4108.
+
+The panel draws a tray segment at the right edge of every output, and the quick
+menus hang off the segment on the primary (the battery-applet menu occupies
+frame x 2200..2560, y 40..618).  The segment that clicks can reach is the
+primary's, icons at frame x 2300..2550:
+
+  battery applet  x 2463  -> the quick menu, 578 px tall: Battery / Balanced /
                               High Performance rows (a check beside the current
                               one), display + keyboard brightness sliders, a
                               discrete-GPU notice, "Power & Battery settings..."
-  notification    x 4141/4175 -> a short (150 px) Do-Not-Disturb style menu
-  power button    x 4209/4243 -> session-only menu (Settings... / Lock Screen /
+  notification    x 2497  -> a 150 px Do-Not-Disturb style menu
+  power button    x 2529  -> session-only menu (Settings... / Lock Screen /
                               Log Out / DND, screenshare, power icons)
 
-Nothing at the x the 24.04 flavor uses (0.955 -> 4075 px on this layout) opens a
-profile menu: that lands between the wifi and battery icons, and the short menu
-it toggles is why the 26.04 power-suite run of 2026-12-25 (bundle
-20261225T063640Z-4e05f3) shows a notification panel and no profiles at all —
-the checklist item is validated through the **panel applet**, so the applet is
-what this flavor has to open, and it is the battery icon that serves it here.
+Nothing at the x the 24.04 flavor uses opens a profile menu on this release:
+0.955 lands left of the battery icon and toggles the short DND-style menu, which
+is the "notification panel" every frame of the failed 26.04 power-suite run
+(bundle 20261225T063640Z-4e05f3) showed - the checklist item is validated
+through the **panel applet**, and on 26.04 the applet is the battery icon.
 
-The y values below are provisional reads of the opened menu's rows and are being
-re-measured by `scripts/measure_menu_rows.py` on this box before they are trusted;
-the x 0.9627 column is measured (it is the located battery-icon centre).
+Row bands measured 2026-12-25 by the measure_menu_rows procedure - profile reset
+over the CLI, menu opened with the click below, one y clicked, `system76-power
+profile` read back, each y tried from `battery` AND `performance` so a miss
+cannot look like a hit:
+
+  Battery       0.090 .. 0.120   (center 0.105)
+  Balanced      0.130 .. 0.150   (center 0.140)
+  High Perform. 0.160 .. 0.190   (center 0.175)
+
+with a dead/settings zone from 0.20 down to the sliders.
 """
 
 from __future__ import annotations
@@ -47,12 +62,11 @@ class Pop26Flavor(PlatformFlavor):
         return cosmic_coord_source()
 
     def get_open_clicks(self) -> list[tuple[float, float]]:
-        # The battery applet icon, located by set-of-mark + model on 2026-12-25
-        # (SoM mark centres span x 3965..4243; the icon whose click grows a
-        # 578 px menu with the profile rows sits at x 4108, y 14 of a 4267x1440
-        # frame) and confirmed again by this file's first sweep.  It is NOT the
-        # power-button icon the name suggests: that one opens a session-only
-        # menu with no profile rows.
+        # The battery-applet icon: norm 0.9627 of the primary output's 2560 px is
+        # frame x 2463, measured by click+frame-diff on 2026-12-25 (the click
+        # grows the 578 px menu holding the profile rows).  It is NOT the
+        # power-button icon the name suggests: that one (frame x 2529) opens a
+        # session-only menu with no profile rows.
         return [(0.9627, 0.0097)]
 
     def get_profile_coords(self, profile: str) -> tuple[float, float] | None:

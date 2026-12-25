@@ -58,7 +58,8 @@ def changed_fraction(path_a: str, path_b: str, box: tuple[int, int, int, int]) -
     return lit / total
 
 
-def menu_box(width: int, height: int, click: tuple[float, float]) -> tuple[int, int, int, int]:
+def menu_box(width: int, height: int, click: tuple[float, float],
+             click_width: int | None = None) -> tuple[int, int, int, int]:
     """The region a menu opened from `click` would cover, in **frame pixels**.
 
     Anchored at the click and extending down and to the left, because both
@@ -72,10 +73,20 @@ def menu_box(width: int, height: int, click: tuple[float, float]) -> tuple[int, 
     "desktop cannot be driven" that aborted a run whose desktop was working.
     Normalized click coordinates are fractions of the output, so scaling them by
     the frame's own size is correct at any scale.
+
+    ``click_width`` is the width the click's normalization belongs to, when that
+    is NOT the frame width.  Measured on the 26.04 box 2026-12-25: COSMIC
+    normalizes clicks against the **primary output** (2560) while the frame spans
+    every output (4267), so the battery-applet click at norm 0.9627 draws its
+    menu at frame x 2200..2560 - and a box built as `(0.9627 - 0.28) * 4267 =
+    2913 .. 4267` sat in the bare desktop right of the menu and measured 0.0001,
+    a false "desktop cannot be driven" for a desktop whose menu was demonstrably
+    opening.  Pass the click space's width and the box follows the click home.
     """
-    x0 = max(0, int((click[0] - 0.28) * width))
+    base = click_width if click_width else width
+    x0 = max(0, int((click[0] - 0.28) * base))
     y0 = max(0, int(click[1] * height))
-    x1 = width
+    x1 = min(width, base) if click_width else width
     y1 = min(height, int(y0 + 0.42 * height))
     return (x0, y0, x1, y1)
 

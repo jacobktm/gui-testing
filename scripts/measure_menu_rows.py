@@ -162,7 +162,7 @@ def main(argv: list[str]) -> int:
             return False, f"cannot capture a frame: {exc}"
         dismiss()
         width, height = image_size(after)
-        box = menu_box(width, height, adjust_coords(clicks[0], src, panel))
+        box = menu_box(width, height, adjust_coords(clicks[0], src, panel), click_width=src[0])
         fraction = changed_fraction(before, after, box)
         return fraction >= MENU_CHANGE_THRESHOLD, (
             f"changed fraction {fraction:.4f} in {box} (frames {width}x{height}, "

@@ -638,3 +638,59 @@ other boxes.
 Ordering note the run settled by accident: the suite's own cleanup (autologin off, idle timers back) had to
 finish before the box could be re-armed for GUI work — `scripts/watch_and_arm_gui.sh`'s marker-based wait is
 exactly that ordering, and the 26.04 box was back to READY with the idle keys `None` minutes after the run.
+
+## Balance and the input-volume claim go green on 24.04, and the model-first value read proves itself
+
+`artifacts/20261225T092223Z-f356d0` and `20261225T092039Z-346564` (logs `sound-bal3.log`, `sound-vol10.log`):
+**balance 2 passed, volume module 4 passed**, box left at exactly the baseline (sink 40/40, source 100%-base
+with the 85% source restored, amplification keys `false`).  Both runs fixed a fault of mine found by reading
+a failure against the source, not against a product claim:
+
+* **balance** (`sound-bal2.log` → `sound-bal3.log`): the first version asserted "the middle of the track
+  centres the channels" **without ever pressing the middle** — the loop ended at 0.7 and the settle timed out
+  on an actuation that was never sent.  With the press added the whole cycle is witnessed in one log: presses
+  at fractions 0.3/0.7/0.5 move the disc 1270→1236→1302→1269 with the pixel ratio tracking 0.497→0.293→0.689→0.491,
+  channels lean and re-centre, and the finally-restore needs no WARNING.  The per-channel preservation half
+  (balance must not move the peak channel) passed on its own merits already in bal2.
+* **input volume** (`sound-vol9.log` → `sound-vol10.log`): the model-first value read worked as designed from
+  the first run — `value 85 read by the model (OCR row words ['&', '385', 'volume', 'put'])` — the OCR fusion
+  with the mic icon is still printed, now as evidence rather than as verdict.  vol9's failure was **this
+  harness's reach, not the row's**: the drag's button-down landed 73 px off the handle, the press-jump moved
+  the value before the drag, and the halved-gain cascade stopped at 47 while aimed at 60 — with row and
+  server agreeing at **every step** (24/24, 33/33, 47/47).  The verdict was rewritten to witness the item's
+  actual claim: row and device must move together and still agree afterwards, and the aim tolerance is
+  asserted only when the machinery reports it landed.  vol10 then passed the input half outright:
+  `Input volume aimed at 65: its own source 85% -> 65%, the other sink 20% -> 20%` — cross-device isolation
+  witnessed too, since the output row's test had left its sink at 20.
+
+## The 26.04 panel applet, mapped by effect: the checklist item lives on the battery icon
+
+The checklist item validates a profile change **through the panel applet**, so re-driving it through the
+Settings page would have witnessed the wrong thing — the correction mattered, and the probe went to the tray.
+Icons have no OCR names, so the 26.04 tray was mapped by **click + frame-diff** (the same rule as every
+unnamed control): clicking each set-of-mark candidate in the tray band and measuring what menu grows.
+The box's tray band is x 3965..4243 at y~14 of the 4267x1440 frame, and the menus all anchor at frame
+x 2200..2560 — which is why crops at the right edge kept showing "no menu": the menu hangs on the *other*
+output.  Map, each entry confirmed by a changed-pixel count:
+
+* **battery applet, x 4108 (norm 0.9627)** — the 578 px quick menu: `Battery / Balanced / High Performance`
+  rows with a check beside the current one, display and keyboard brightness sliders, a discrete-GPU notice,
+  "Power & Battery settings...".  This is the applet the checklist means, and it holds exactly the three
+  profiles.
+* **x 4141/4175** — a 150 px Do-Not-Disturb style menu.  **x 0.955 — where the 24.04 flavor aims (px 4075) —
+  lands next to these**: the stored clicks of the failed 26.04 run were toggling *this* menu, which is the
+  "notification panel" the bundle frames showed.  No re-measured y at that x could ever have hit a profile
+  row: on this release the rows are not in that menu at all.
+* **power-button icon, x 4209/4243** — session-only menu (Settings... / Lock Screen / Log Out / three icons);
+  no profiles despite the name.  The SoM+model pass independently named this icon correctly.
+
+`harness/platform/popos/pop26.py` (new flavor, matches `pop-26.04`) opens the battery applet; `Coords.POP_26`
+carries the measured x and three provisional y values, and `scripts/measure_menu_rows.py` — written for
+exactly this, its docstring names 26.04 — is sweeping y 0.09..0.27 with the daemon as witness to replace them
+with band centres, the same procedure that produced POP_24's numbers.  Two hazards the map exposes for that
+sweep and for runs: this menu is **horizontally wide** (a center dismissal at (0.5, 0.5) is at frame x 2133,
+10 px left of the menu's left edge — on this layout the dismissal barely misses it), and its brightness
+sliders sit inside the sweep range, which is why the sweep saves and restores the backlight.  `locate()`'s
+verify contract was re-learned the hard way during the mapping: it must **click** (a diff-only verify can
+never pass), and `mouseto` takes normalized percentages — pixel coordinates are silently clamped to 1.0,
+which produced two "nothing opened" probes before the mechanism was read.

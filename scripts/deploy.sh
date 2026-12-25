@@ -22,8 +22,6 @@ if [[ $# -lt 1 ]]; then
 fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Everything that decides a verdict, in the same order conftest._code_digest hashes it.
-DIGEST_PATHS=(harness handlers workflows scripts probes tests conftest.py pytest.ini pyproject.toml setup.sh pytest.sh)
 
 for host in "$@"; do
     echo "== $host"
@@ -32,54 +30,24 @@ for host in "$@"; do
         --exclude '__pycache__' \
         "$REPO/" "$host:gui-testing/"
 
-    # Prove it, rather than trusting rsync's exit code: compare the digest of the code on the box
-    # with the digest here.  A bundle's `code_digest` is computed the same way, so the number this
-    # prints is the number the run will record.
+    # Prove it, rather than trusting rsync's exit code: compare the digest of the code on the box with the
+    # digest here.  Both sides run **the same module** (`harness/artifacts/code_digest.py`), because two
+    # implementations of one idea drift apart and their numbers then mean different things: until 2026-12-25
+    # this script hashed `tests` in list order while conftest hashed it last, so the same 144 files gave
+    # `45196523f67d5448` here and `ee31d744f2f402e1` in the run's own bundle.  The number printed below is the
+    # number a run on that box records, which is the point of printing it.
     remote="$(ssh -o ConnectTimeout=25 -o ConnectionAttempts=3 "$host" \
         "cd gui-testing && python3 - <<'PY'
-import hashlib, pathlib
-root = pathlib.Path('.')
-paths = '''${DIGEST_PATHS[*]}'''.split()
-# Same suffix set and same ordering as conftest._code_digest, or the two numbers mean different
-# things: conftest._digest_dir_files is the definition this mirrors.
-SUFFIXES = ('.py', '.sh')
-def dir_files(base):
-    if not base.is_dir():
-        return []
-    return sorted(p for p in base.rglob('*') if p.suffix in SUFFIXES and '__pycache__' not in p.parts)
-files = []
-for name in paths:
-    base = root / name
-    if base.is_dir():
-        files += dir_files(base)
-    elif base.is_file():
-        files.append(base)
-digest = hashlib.sha256()
-for path in files:
-    digest.update(f'{path.as_posix()}\0{path.stat().st_size}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n'.encode())
-print(f'{len(files)} {digest.hexdigest()[:16]}')
+import sys
+sys.path.insert(0, '.')
+from harness.artifacts.code_digest import summary_line
+print(summary_line('.'))
 PY")"
-    local_digest="$(python3 - "$REPO" "${DIGEST_PATHS[@]}" <<'PY'
-import hashlib, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-SUFFIXES = ('.py', '.sh')
-def dir_files(base):
-    if not base.is_dir():
-        return []
-    return sorted(p for p in base.rglob('*') if p.suffix in SUFFIXES and '__pycache__' not in p.parts)
-files = []
-for name in sys.argv[2:]:
-    base = root / name
-    if base.is_dir():
-        files += dir_files(base)
-    elif base.is_file():
-        files.append(base)
-digest = hashlib.sha256()
-for path in files:
-    data = path.read_bytes()
-    rel = path.relative_to(root).as_posix()
-    digest.update(f"{rel}\0{path.stat().st_size}\0{hashlib.sha256(data).hexdigest()}\n".encode())
-print(f"{len(files)} {digest.hexdigest()[:16]}")
+    local_digest="$(python3 - "$REPO" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from harness.artifacts.code_digest import summary_line
+print(summary_line(sys.argv[1]))
 PY
 )"
     echo "  local code:  $local_digest"

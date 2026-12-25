@@ -45,6 +45,12 @@ SUBPAGE = "Panel"
 ROW = "Opacity"
 #: substrings that mark a store key as this control's, so the right one is found rather than guessed
 KEY_FILTERS = ("alpha", "opacity", "background")
+#: what the row prints at each end of its track, measured on both boxes: `0` with the disc at the left end and
+#: `100` with it at the right.  The store keeps a **fraction** (`0.46` while the row read `46`), which is why
+#: aiming talks about the printed number and the report keeps both.
+SCALE = (0, 100)
+#: written by navigation itself, so it must not appear in a "this probe changed nothing" claim
+NAVIGATION_KEYS = ("com.system76.CosmicSettings/v1/active_page",)
 
 
 def store_keys(workflow) -> dict:
@@ -119,11 +125,16 @@ def main() -> int:
         # that loop in the probe is how the two would drift apart and one of them start lying.
         start = snapshot_config(CONFIG_ROOT)
         aimed = workflow.set_slider_value(ROW, target=args.target, item_id=f"{ITEM}.set",
-                                          band=row["band"])
+                                          scale=SCALE, band=row["band"])
         print(f"  aiming: {aimed['steps']}", flush=True)
         final = workflow.slider_value(ROW, item_id=f"{ITEM}.final", band=row["band"])
         print(f"  final value: {final.get('value')!r} (wanted {args.target})", flush=True)
-        print(f"  store diff: {diff_config(start, snapshot_config(CONFIG_ROOT))}", flush=True)
+        moved = diff_config(start, snapshot_config(CONFIG_ROOT))
+        # Navigation itself writes the settings app's page tracker, so it is excluded here rather than being
+        # reported as though this probe had actuated something it did not.
+        moved = {kind: [key for key in keys if not any(skip in key for skip in NAVIGATION_KEYS)]
+                 for kind, keys in moved.items()}
+        print(f"  store diff: {moved}", flush=True)
         verdict = ("set" if aimed.get("reached") else
                    f"aimed, not reached - {aimed.get('note') or 'no reason recorded'}")
         print(f"  VERDICT: {verdict}", flush=True)

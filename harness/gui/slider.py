@@ -157,8 +157,25 @@ def read_track(img, band: Sequence[int], *, accent: Sequence[int] | None = None)
 
     handle = record.get("handle")
     groove = record.get("groove")
-    if handle and groove and groove[2] > 0:
-        record["ratio"] = round(max(0.0, min(1.0, (handle["x"] - groove[0]) / groove[2])), 3)
+    fill = record.get("fill")
+    # The track is the groove **plus** the fill, and this is where a wrong formula hid for a whole day.  The
+    # groove mask is line-thin grey, and the filled part of the track is accent, not grey, so at a mid-range
+    # value `groove` is only the stretch to the right of the handle: measured on 10.17.90.120 at the row's own
+    # `45`, `fill [1153,713,119,24]` and `groove [1272,713,123,24]`, handle x 1261 - and the ratio that used
+    # `(handle.x - groove.x) / groove.w` reported **0.0**, because the handle sits left of where the grey
+    # starts.  At the far end the same formula produced (3848-3281)/11 = 51, clamped to 1.0, so it looked right
+    # at both extremes and was wrong everywhere in between - the worst possible failure for a witness.
+    if handle:
+        left = min(value for value in [groove[0] if groove else None, fill[0] if fill else None]
+                   if value is not None) if (groove or fill) else None
+        right = max(value for value in ([groove[0] + groove[2] if groove else None,
+                                         fill[0] + fill[2] if fill else None]) if value is not None) \
+            if (groove or fill) else None
+        if left is not None and right is not None and right > left:
+            record["track"] = [left, y, right - left, height]
+            record["ratio"] = round(max(0.0, min(1.0, (handle["x"] - left) / (right - left))), 3)
+            record["ratio_note"] = ("measured across fill + groove: the groove mask is only the unfilled part "
+                                    "of the track, so the groove alone is not the track")
     return record
 
 

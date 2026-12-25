@@ -1660,11 +1660,36 @@ class CosmicSettingsWorkflow(Workflow):
             return {"found": False, "note": "no frame to read the page from", "control": label}
         box = content_box(self.window)
         words = words_in_region(frame, box)
-        label_words = [word for word in words if self._word_matches(word.word, label)]
+        tokens = (label or "").lower().split()
+        if len(tokens) > 1:
+            # A multi-word label has to be read **as a phrase**, or the row it names is guessed.  Measured on
+            # the Sound page (24.04, probe run `20261225T012201Z-da3269`): the words `Output`(x 782 y 257, the
+            # section heading), `Output`(806 y 299, the slider row), `Output`(806 y 348, the device row) and
+            # `volume`(855 y 298) all answer a containment match for `Output volume`, so a "leftmost word wins"
+            # anchor would have aimed at the heading.  And the two sliders share the word `volume` - `Output
+            # volume 40` at y 298, `Input volume 100` at y 556 - so asking for `Volume` alone gets whichever
+            # sits furthest left, the input row, and an "output volume" test written that way would have driven
+            # the microphone while reporting success.
+            lines = find_phrase(words, label)
+            phrase_words: list = []
+            if lines:
+                phrase_words = [word for word in lines[0]["line"]
+                                if any(self._word_matches(word.word, token) for token in tokens)]
+            if not phrase_words:
+                near = [f"{word.word}@{word.box[0]},{word.box[1]}" for word in words
+                        if any(self._word_matches(word.word, token) for token in tokens)][:10]
+                return {"found": False, "words": [word.word for word in words][:28], "control": label,
+                        "note": (f"no line carries all of {label!r}; the tokens appear at "
+                                 f"{', '.join(near) or 'nowhere'} - aiming at one of them alone would aim at "
+                                 f"a heading or the wrong row")}
+            label_words = [max(phrase_words, key=lambda word: word.box[0])]
+        else:
+            label_words = [word for word in words if self._word_matches(word.word, label)]
         if not label_words:
             return {"found": False, "words": [word.word for word in words][:28], "control": label,
                     "note": f"no word matching {label!r} was read on this page"}
-        anchor = min(label_words, key=lambda word: abs(word.box[0] - box[0]))
+        anchor = (label_words[0] if len(label_words) == 1
+                  else min(label_words, key=lambda word: abs(word.box[0] - box[0])))
         centre_y = anchor.box[1] + anchor.box[3] // 2
         row = [word for word in words
                if abs((word.box[1] + word.box[3] // 2) - centre_y) < max(10, anchor.box[3])]
@@ -1797,20 +1822,29 @@ class CosmicSettingsWorkflow(Workflow):
 
     def set_slider_value(self, label: str, *, target: int, item_id: str,
                          band: Sequence[int] | None = None, max_steps: int = 6,
+                         scale: Sequence[float] | None = None,
                          methods: Sequence[str] = ("drag",)) -> dict[str, Any]:
-        """Bring a slider's printed value to `target`, re-reading after every drag.
+        """Bring a slider's printed value to `target`, re-reading after every move.
 
         Aiming at a **number** rather than at a distance is the only honest way to set these rows, because
         nothing on the row states its range: `Background opacity` shows a bare `2` with no minimum, maximum or
-        tick labels anywhere, so a "drag 120 px left" is a guess about pixels that happen to be near the
-        handle.  Each step drags proportionally to how far the value still is from the target, clamped to the
-        groove's measured width so one step can never run off the end, and then **re-reads the row** - the
-        step is scored by the value it produced, which is also what makes a value already at its floor look
-        like what it is: the first version of the opacity test dragged left from a row sitting at `0` and
-        reported "no method moved it", when the real answer was that it cannot go below zero.
+        tick labels anywhere, so "drag 120 px left" is a guess about pixels that happen to be near the handle.
 
-        Refuses to aim blind: if the value cannot be read, every further drag is a guess and the row is left
-        where it is, with the reason in the report.
+        Two tiers, in the order the control's own behaviour earns:
+
+        * **press where the value belongs**, when `scale` names the range the row prints (`(0, 100)` for the
+          opacity row, measured: the untouched box draws `100` with the disc at the track's right end, and the
+          store holds `0.46` while the row reads `46`).  This works because these controls **jump the value to
+          where the press lands** - measured twice on 2026-12-24, once when a click 40 px from the disc moved
+          it 46 px, once when a restore press aimed at the groove's middle took a row sitting at `4` to about
+          `50` before its drag had even begun.
+        * **proportional drags**, re-read after each, when no range is known or the press did not land.  The
+          gain is halved on overshoot, and a value that cycles is stopped rather than nudged forever: the
+          first proportional-only restore ping-ponged `46 -> 4 -> 46` through all six steps for exactly the
+          jump-on-press reason above.
+
+        Refuses to aim blind: if the value cannot be read, the row is left where it is with the reason in the
+        report.
         """
         band_row = band if band else (self._slider_band(label, item_id=item_id).get("band"))
         report: dict[str, Any] = {"control": label, "target": int(target), "steps": [],
@@ -1820,6 +1854,36 @@ class CosmicSettingsWorkflow(Workflow):
         if not band_row:
             report["note"] = "the row could not be read, so it cannot be aimed at a value"
             return report
+        if scale and len(scale) == 2:
+            # One press at the position the range implies.  The track comes from the row's own pixels, not from
+            # the band: the band is where the words are, and a slider does not start at its label.
+            track = self.slider_read(label, item_id=f"{item_id}.press-track", band=band_row)
+            span = track.get("track") or track.get("groove")
+            if span and span[2] > 0:
+                low, high = float(scale[0]), float(scale[1])
+                fraction = (int(target) - low) / (high - low) if high != low else 0.0
+                press_x = int(span[0] + max(0.0, min(1.0, fraction)) * span[2])
+                press_y = int(band_row[1] + band_row[3] // 2)
+                self._click_frame(press_x, press_y, note=f"pressing the {label} groove at the {target} position",
+                                  item_id=f"{item_id}.press")
+                time.sleep(0.6)
+                landed = self.slider_value(label, item_id=f"{item_id}.press-read", band=band_row)
+                report["steps"].append({"press_at": [press_x, press_y], "value": landed.get("value"),
+                                        "by": landed.get("by"), "track": span, "scale": list(scale)})
+                if landed.get("value") is not None:
+                    report["value"] = landed["value"]
+                    if landed["value"] == int(target):
+                        report["reached"] = True
+                        print(f"  [cosmic] slider {label!r} at the target {target} with one press at "
+                              f"{[press_x, press_y]}", flush=True)
+                        return report
+                    print(f"  [cosmic] slider {label!r}: the press at {[press_x, press_y]} landed on "
+                          f"{landed['value']}, wanted {target} - falling back to drags", flush=True)
+                else:
+                    print(f"  [cosmic] slider {label!r}: the press could not be read back - falling back "
+                          f"to drags", flush=True)
+            else:
+                report["note"] = ("no track measured, so a press cannot be aimed; " + str(track.get("note")))
         for step in range(max_steps + 1):
             current = self.slider_value(label, item_id=f"{item_id}.aim{step}", band=band_row)
             report["value"] = current.get("value")

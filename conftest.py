@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from harness.artifacts import KeepFailures, KeepLast, RetentionPlan, RunArtifacts, STATUS_SKIPPED
+from harness.artifacts.code_digest import code_digest
 from harness.reboot import (
     ATTEMPT_OVERHEAD,
     NO_PROGRESS_LIMIT,
@@ -102,56 +103,26 @@ def _ensure_run(config) -> RunArtifacts:
     return run
 
 
-CODE_DIGEST_DIRS = ("harness", "handlers", "workflows", "scripts", "probes")
-CODE_DIGEST_FILES = ("conftest.py", "pytest.ini", "pyproject.toml", "setup.sh", "pytest.sh")
-# Shell as well as Python.  The shell under `scripts/` decides what a run does - the session gate,
-# the launch chain, the permission grant - but this digest globs `*.py`, so changing one of them
-# left the digest untouched.  Measured 2026-12-24: a rewritten `scripts/grant_screenshot_permission.sh`
-# was deployed, `scripts/deploy.sh` printed "code matches", and the box then ran the *previous* copy
-# of that script.  That is the same confusion this digest exists to catch, so the shell is inside it.
-CODE_DIGEST_SUFFIXES = (".py", ".sh")
-
-
-def _digest_dir_files(base: Path) -> list[Path]:
-    """The digest-bearing files under one directory, in the order both digest sides must use."""
-    if not base.is_dir():
-        return []
-    return sorted(path for path in base.rglob("*")
-                  if path.suffix in CODE_DIGEST_SUFFIXES and "__pycache__" not in path.parts)
+# The digest of "the code that produced this verdict" is defined once, in
+# `harness/artifacts/code_digest.py`, and `scripts/deploy.sh` calls that same definition on both sides of a
+# deploy.  It used to have two: conftest hashed `tests` **last** while the deployer hashed it in list order, so
+# one tree produced `144 ee31d744f2f402e1` in the bundle and `144 45196523f67d5448` from `deploy.sh`
+# (measured 2026-12-25).  Nothing was wrong with the box - two definitions of one idea were, and a reader
+# comparing the two numbers would have thrown away a good run.
 
 
 def _code_digest() -> dict:
     """A content digest of the code under test, recorded in every run bundle.
 
-    Measured 2026-12-22: a batch of COSMIC Settings tests failed with an error that had already been
-    fixed locally, because `rsync -a` compared mtimes and skipped the fixed file - the box ran old
-    code while the checkout said otherwise.  A digest in the bundle makes that class of confusion
-    checkable after the fact: two runs that claim the same version either agree or do not.  Test
-    files are included, because a changed assertion changes a verdict just as much as changed code.
+    Measured 2026-12-22: a batch of COSMIC Settings tests failed with an error that had already been fixed
+    locally, because `rsync -a` compared mtimes and skipped the fixed file - the box ran old code while the
+    checkout said otherwise.  A digest in the bundle makes that class of confusion checkable after the fact:
+    two runs that claim the same version either agree or do not.
+
+    The computation itself is in `harness/artifacts/code_digest.py` so that `scripts/deploy.sh` compares a
+    deploy against the number this function records, rather than against its own re-implementation.
     """
-    import hashlib
-
-    root = _repo_root()
-    files: list[tuple[str, int]] = []
-    for name in CODE_DIGEST_DIRS:
-        for path in _digest_dir_files(root / name):
-            files.append((str(path.relative_to(root)), path.stat().st_size))
-    for name in CODE_DIGEST_FILES:
-        path = root / name
-        if path.is_file():
-            files.append((name, path.stat().st_size))
-    for path in _digest_dir_files(root / "tests"):
-        files.append((str(path.relative_to(root)), path.stat().st_size))
-
-    digest = hashlib.sha256()
-    for relpath, size in files:
-        try:
-            payload = (root / relpath).read_bytes()
-        except OSError:
-            digest.update(f"{relpath}:unreadable".encode("utf-8"))
-            continue
-        digest.update(f"{relpath}\0{size}\0{hashlib.sha256(payload).hexdigest()}\n".encode("utf-8"))
-    summary = {"algorithm": "sha256", "files": len(files), "digest": digest.hexdigest()[:16]}
+    summary = code_digest(_repo_root())
     print(f"[code] {summary['files']} files, digest {summary['digest']}", flush=True)
     return summary
 

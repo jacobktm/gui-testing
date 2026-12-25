@@ -21,6 +21,15 @@ How the class is worked out - the three ways these objects are actually made:
   `Word`s, and `for word in words` binds one;
 * `x = SomeRepoClass(...)`.
 
+Two rules that only exist because the first run on a lab box produced 19 findings and none of them was real:
+
+* **a name annotated `list[X]` / `dict[str, X]` is a container, not an X**: its attributes are the collection's,
+  and this checker knows nothing about builtins.  `_flavors.append` was `list[type["PlatformFlavor"]]` read as
+  if `_flavors` were a flavor.  Only what a `for` binds *out of* a container is treated as an element;
+* **a subclass answers what its repo-defined parents answer**.  `_open_settings_window` was called on
+  `ProfileTransitionWorkflow` and defined on `PowerSettingsWorkflow`; Python resolves that, and a checker that
+  reports it is a generator of false positives, which is the one thing that gets a preflight check deleted.
+
 What it deliberately does **not** reach: a receiver that is itself an attribute, like `settings.artifacts` in the
 first example above.  Resolving that means knowing the declared type of a class attribute across modules, which
 is a different and much larger inference, and getting it wrong produces findings that look like the real kind.
@@ -49,14 +58,20 @@ KNOWN_ANYWHERE = {
 }
 
 
-def _annotation_class(node: ast.expr | None, classes: set[str]) -> str | None:
-    """The repo class an annotation points at, through `list[X]`, `dict[str, X]` and `X | None`."""
+def _annotation_class(node: ast.expr | None, classes: set[str]) -> tuple[str, bool] | None:
+    """The repo class an annotation points at, and whether the annotation makes it a **container**.
+
+    `list[Word]` names a list *of* Words, and an attribute read off that list belongs to `list` - which this
+    checker knows nothing about.  A container binding must therefore never be judged against the element class,
+    and that is why the first run of this script reported 19 findings without one true one among them:
+    `_flavors.append` was `_flavors: list[type["PlatformFlavor"]]` being read as if `_flavors` were a flavor.
+    """
     if node is None:
         return None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         return _annotation_class(node.left, classes)
     if isinstance(node, ast.Name):
-        return node.id if node.id in classes else None
+        return (node.id, False) if node.id in classes else None
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:                        # a forward reference: `-> "list[Word]"`
             return _annotation_class(ast.parse(node.value, mode="eval").body, classes)
@@ -67,7 +82,7 @@ def _annotation_class(node: ast.expr | None, classes: set[str]) -> str | None:
         for element in reversed(elements):        # a mapping's value type is the interesting half
             found = _annotation_class(element, classes)
             if found:
-                return found
+                return (found[0], True)           # the annotation wraps it: a container, not an element
     return None
 
 
@@ -106,13 +121,17 @@ def _attributes_assigned_somewhere(trees: list[ast.Module]) -> set[str]:
     return assigned
 
 
-def _bindings(module: ast.Module, classes: set[str]) -> dict[str, dict[str, int]]:
-    """`name -> {class: first line it was bound to it}`, for the locals this file makes inferable.
+def _bindings(module: ast.Module, classes: set[str]) -> tuple[dict[str, dict[str, int]], set[str]]:
+    """`(name -> {class: line bound}, names that hold a **container** of a repo class)`.
 
     Per module and deliberately shallow: one binding, then use.  A name rebound to another type is not tracked,
-    and a name whose type cannot be resolved produces no findings at all.
+    and a name whose type cannot be resolved produces no findings at all.  Containers are kept separate because
+    their attributes are the collection's (`append`, `sort`) while the elements a `for` pulls out of them are
+    what have the fields worth checking - conflating the two is how the first run of this script reported
+    nineteen findings and not one real one.
     """
     bound: dict[str, dict[str, int]] = {}
+    container_of: dict[str, str] = {}
     returns: dict[str, ast.expr] = {}
     for node in ast.walk(module):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
@@ -121,41 +140,61 @@ def _bindings(module: ast.Module, classes: set[str]) -> dict[str, dict[str, int]
     def record(name: str, cls: str, line: int) -> None:
         bound.setdefault(name, {}).setdefault(cls, line)
 
-    def class_of(node: ast.expr) -> str | None:
+    def resolved(node: ast.expr) -> tuple[str, bool] | None:
+        """The repo class behind an expression, and whether the expression is a container of it."""
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 if node.func.id in classes:
-                    return node.func.id                             # Cls(...)
+                    return (node.func.id, False)                    # Cls(...)
                 return _annotation_class(returns.get(node.func.id), classes)     # a function defined here
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
                     and node.func.value.id in classes:
-                return node.func.value.id                           # Cls.create(...)
+                return (node.func.value.id, False)                  # Cls.create(...)
             return None
         if isinstance(node, ast.Name):
+            if node.id in container_of:
+                return (container_of[node.id], True)
             owners = bound.get(node.id)
-            return next(iter(owners)) if owners else None
+            return (next(iter(owners)), False) if owners and len(owners) == 1 else None
         return None
+
+    def object_class(node: ast.expr) -> str | None:
+        found = resolved(node)
+        return found[0] if found and not found[1] else None
+
+    def element_class(node: ast.expr) -> str | None:
+        found = resolved(node)
+        return found[0] if found and found[1] else None
 
     for node in ast.walk(module):
         if isinstance(node, ast.Assign):
-            cls = class_of(node.value)
+            cls = object_class(node.value)
             if cls:
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         record(target.id, cls, node.lineno)
+            else:
+                element = element_class(node.value)
+                if element:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            container_of[target.id] = element
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            cls = _annotation_class(node.annotation, classes)
-            if cls:
-                record(node.target.id, cls, node.lineno)
+            found = _annotation_class(node.annotation, classes)
+            if found and not found[1]:
+                record(node.target.id, found[0], node.lineno)
+            elif found:
+                container_of[node.target.id] = found[0]
         elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-            cls = class_of(node.iter)
+            cls = element_class(node.iter)
             if cls:
                 record(node.target.id, cls, node.lineno)
         elif isinstance(node, ast.comprehension) and isinstance(node.target, ast.Name):
-            cls = class_of(node.iter)
+            cls = element_class(node.iter)
             if cls:
-                record(node.target.id, cls, node.lineno)
-    return bound
+                # `ast.comprehension` carries no line number of its own; the target it binds does.
+                record(node.target.id, cls, node.target.lineno)
+    return bound, set(container_of)
 
 
 def check_tree(tree: ast.Module, members: dict[str, set[str]], hush: set[str],
@@ -209,14 +248,34 @@ def main(argv: list[str]) -> int:
     classes = {node.name for tree in trees.values() for node in ast.walk(tree)
                if isinstance(node, ast.ClassDef)}
     members: dict[str, set[str]] = {name: set() for name in classes}
+    bases: dict[str, set[str]] = {}
     for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases.setdefault(node.name, set()).update(
+                    base.id for base in node.bases
+                    if isinstance(base, ast.Name) and base.id in classes)
         for cls, own in _class_members(tree).items():
             members.setdefault(cls, set()).update(own)
+    # A subclass answers everything its repo-defined parents answer.  Skipping this turns every inherited
+    # method into a finding, which is how the first run reported `_flavors.append`-shaped noise next to
+    # `_open_settings_window` calls that resolve fine in Python.  Non-repo bases (abc.ABC, Exception) are
+    # simply absent, which is correct: nothing is known about them, and absence never produces a finding.
+    def with_ancestors(cls: str, seen: frozenset[str] = frozenset()) -> set[str]:
+        if cls in seen:
+            return set()
+        own = set(members.get(cls, set()))
+        for parent in bases.get(cls, ()):
+            own |= with_ancestors(parent, seen | {cls})
+        return own
+
+    members = {cls: with_ancestors(cls) for cls in classes}
     hush = _attributes_assigned_somewhere(list(trees.values()))
 
     problems: list[str] = []
     for path, tree in trees.items():
-        for line, message in check_tree(tree, members, hush, _bindings(tree, classes)):
+        bound, _containers = _bindings(tree, classes)
+        for line, message in check_tree(tree, members, hush, bound):
             problems.append(f"{path}:{line}: {message}")
 
     for line in sorted(set(problems))[:40]:

@@ -37,6 +37,9 @@ import pytest
 from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, diff_config, run_witness,
                                   snapshot_config)
 
+#: these tests change the panel: its stored size, its stored opacity, and therefore the strip on screen
+pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
+
 ADDED_SIZE = "added.panel_size_slider"
 ADDED_OPACITY = "added.panel_opacity_slider"
 #: the key the size control owns.  `S` was written by the first interaction on 2026-12-23, and a later one
@@ -51,6 +54,11 @@ SIZE_QUERY = "for f in ~/.config/cosmic/com.system76.CosmicPanel*/v1/size; do tr
 #: the first interaction creates the file.
 OPACITY_KEY = "com.system76.CosmicPanel.Panel/v1/opacity"
 OPACITY_QUERY = "for f in ~/.config/cosmic/com.system76.CosmicPanel*/v1/opacity; do tr -d '\\n' < $f; done"
+#: what the row prints at each end of its track: `0` with the disc at the left end (measured on the 24.04 box,
+#: handle x 1162 in a track of 1153..1395) and `100` with it at the right (measured on the untouched 26.04 box,
+#: handle x 3848, `ratio 1.0`).  The **store** holds a fraction, not the percent: the key read `0.46` while the
+#: row read `46`, which is the kind of thing an assertion has to know before it compares the two.
+OPACITY_SCALE = (0, 100)
 SIZE_LADDER = ("XS", "S", "M", "L")
 #: how far a four-stop control's disc may sit from the position its value implies, as a fraction of the
 #: groove.  Generous on purpose: the two ends have no slack to give (a stop at the end has nothing beside
@@ -167,13 +175,20 @@ def test_the_panel_size_control_can_be_operated(settings, panel_page):
 
 
 def test_the_panel_size_row_draws_its_handle_where_its_value_is(settings, panel_page):
-    """The finding, kept red until the row is fixed: the handle's position must show the stored size.
+    """The disc's place on the track has to show the stored size, because clicking the track sets it.
 
-    Measured on 10.17.90.120 (cosmic-settings 1.12.0~1796414287~24.04~5a98461, cosmic-panel
-    1.12.0~1796686839~24.04~5e11c96): `size=S` with the disc at **ratio 0.751** of the groove, and the panel
-    drawn 72 px tall with 10 px text.  The consequence the watcher saw is the reason this is worth a test:
-    clicking the groove resizes the panel to *the click*, so a row that shows `S` in the wrong place silently
-    resizes the panel the wrong way.
+    This started as a suspected product fault and the suspicion did not survive its own measurement.  The
+    number it was written from - `size=S` with the disc at **ratio 0.751** of the groove (10.17.90.120,
+    cosmic-settings 1.12.0~1796414287~24.04~5a98461, cosmic-panel 1.12.0~1796686839~24.04~5e11c96) - was
+    computed as `(handle.x - groove.x) / groove.width`, and that formula is wrong: the grey groove mask is
+    only the **unfilled** part of the track, so at a mid-range value the divisor was the stretch to the
+    right of the handle.  Re-measured on a clean install with the corrected track (fill + groove), the row
+    agreed with its value and this test passed - see `docs/run-record-2026-12-24.md`.
+
+    What is kept is the assertion, which is worth having regardless of that history: clicking the track
+    resizes the panel to *the click*, so a row that draws its value in the wrong place silently resizes the
+    panel the wrong way.  The ladder's stops are where the words `Small`/`Medium`/`Large` sit, and
+    `RATIO_SLACK` says how far a disc may sit from the stop it names.
     """
     label = "Size"
     state = _state(settings, label, "position")
@@ -181,21 +196,22 @@ def test_the_panel_size_row_draws_its_handle_where_its_value_is(settings, panel_
         pytest.skip(f"the size row could not be read: {state['row'].get('note')}")
     track = state["track"]
     ratio, value = track.get("ratio"), state["size"]
-    if ratio is None or not track.get("groove"):
-        pytest.skip(f"the groove's ends could not be measured, so the handle's position cannot be judged: "
-                    f"{track.get('groove_note') or track.get('note')}")
+    if ratio is None or not track.get("track"):
+        pytest.skip(f"the track's ends could not be measured, so the handle's position cannot be judged: "
+                    f"{track.get('groove_note') or track.get('note') or 'no fill and no groove in this band'}")
     expected = expected_ratio(value)
     if expected is None:
         pytest.skip(f"{SIZE_KEY} reads {value!r}, which is not one of the values this control is known to "
                     f"label ({'/'.join(SIZE_LADDER)}), so no handle position is expected")
 
     low, high = expected
-    print(f"[slider] {SIZE_KEY}={value!r}, disc at ratio {ratio} of groove {track.get('groove')} "
-          f"(expected between {low} and {high}); strip {state['strip_height_px']} px, text "
-          f"{state['text_height_px']} px at y {state['text_y']}", flush=True)
+    print(f"[slider] {SIZE_KEY}={value!r}, disc at ratio {ratio} of track {track.get('track')} "
+          f"(fill {track.get('fill')}, groove {track.get('groove')}); expected between {low} and {high}; "
+          f"strip {state['strip_height_px']} px, text {state['text_height_px']} px at y {state['text_y']}",
+          flush=True)
     assert low <= ratio <= high, (
-        f"{SIZE_KEY} is {value!r} but the row draws its handle at ratio {ratio} of the groove "
-        f"(x={track['handle']['x']}, groove {track['groove']}). Expected it between {low} and {high}, i.e. "
+        f"{SIZE_KEY} is {value!r} but the row draws its handle at ratio {ratio} of the track "
+        f"{track['track']} (x={track['handle']['x']}). Expected it between {low} and {high}, i.e. "
         f"at the stop the labels promise (the ladder is {'/'.join(SIZE_LADDER)}). "
         f"at the end/middle the labels promise. Consequence: a click anywhere on the groove sets the panel to "
         f"the click rather than stepping it, which is how a move toward `Small` made the panel bigger on "
@@ -293,6 +309,7 @@ def test_the_opacity_row_shows_a_value_that_moves(settings, panel_page):
             # the honest shape: the box's state is reported, not silently left adrift.
             back = settings.set_slider_value(label, target=start["value"],
                                              item_id=f"{ADDED_OPACITY}.restore", max_steps=3,
+                                             scale=OPACITY_SCALE,
                                              band=(after_row.get("band") or row["band"]))
             time.sleep(0.8)
             key_now = _opacity_value()

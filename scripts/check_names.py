@@ -28,7 +28,12 @@ from pathlib import Path
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", "artifacts", "node_modules"}
 DUNDER = {"__name__", "__file__", "__doc__", "__spec__", "__loader__", "__package__", "__builtins__",
-          "__debug__", "__annotations__"}
+          "__debug__", "__annotations__",
+          # Implicit on Python 3.14 (the 26.04 box's interpreter), loaded by every module with deferred
+          # annotations and bound by no file - the setup preflight there printed it against eleven files as
+          # "read as a global but never bound".  A name the interpreter provides is not a NameError waiting
+          # to happen, which is the only thing this checker reports.
+          "__conditional_annotations__"}
 
 
 def _module_bindings(table: symtable.SymbolTable) -> set[str]:

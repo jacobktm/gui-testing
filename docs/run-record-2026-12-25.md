@@ -590,3 +590,51 @@ those legitimately differ — a row at 50 over channels 50/44 means 47, and a to
 that would be too wide to notice a drag not landing.  The check moved to the loud channel moving toward the
 target.  A mean lies about balance in two directions now, and both were caught only because the first docstring
 bullet about means was already written down.
+
+## The system76-power suite on 26.04 after the rebuild: the integrated finding corroborated, and a GUI half that never opened the page
+
+`artifacts/20261225T063640Z-4e05f3` (run spans reboots; resumed segments in `resume/pytest-output.log`):
+**25 passed, 15 failed, 13 skipped** of 53.  Everything brightness-related is green on 26.04, including
+`test_brightness_preserved_across_reboot` and `cli.graphics_power` (the `graphics power off` wedge that
+failed in the pre-rebuild 26.04 run `20261221T182038Z-004ef6` did not recur), and 11 of 12 CLI graphics
+transitions.  The 15 failures sort into exactly two causes, neither of which is what the summary bar looks
+like:
+
+* **product finding, now seen on two installations — `graphics integrated` selects `compute`.**  All three
+  failing transitions are *to integrated*, and the bundle's command records are identical each time:
+  `graphics` answers `hybrid` (or `nvidia`/`compute`), `graphics integrated` runs with **rc=0** taking 17.5 s,
+  and the following two queries both answer **`compute`**.  Three attempts, six confirmations, no timing
+  explanation — and the pre-rebuild box of 2026-12-21 had recorded the same "every `->integrated` transition
+  ending in compute" before the reinstall, so this is consistent across two 26.04 installations and absent
+  on the 24.04 machine.  "Regression in `system76-power 1.2.8~…~26.04`" and "this hardware's firmware has no
+  integrated state" still cannot be separated from two boxes; recorded as a finding with its repro line
+  rather than guessed.  A second consequence is honest bookkeeping: `integrated_to_nvidia` and friends
+  "passed" while their precondition query said `compute` — they ran off a state the previous failure had
+  left, which is the suite's leniency, and those passes do not witness integrated.
+* **harness gap — the GUI profile machinery never opened the Power page on COSMIC 26.04.**  The five
+  `cli_profile_reflected` failures and the failing `gui.power_profile_transition` cells share one frame of
+  evidence: the bundle's full-screen capture at the moment of the model read shows **no Settings window at
+  all** — just the desktop with a "Do Not Disturb" notification panel open in the top-right corner.  The
+  hardcoded per-flavor chip coordinates (`flavor.get_profile_coords`: battery y 0.12, balanced y 0.165,
+  performance y 0.21, all x 0.955) were clicking inside that panel.  The pattern the numbers showed before
+  the frame did — transitions *to balanced* "verified", transitions to anything else not — is an artifact of
+  other steps moving the profile, not of a working click, and those passes count as nothing.  This is the
+  Ubuntu-era open-by-indicator-click path meeting a COSMIC page it was never pointed at, and it is fixed the
+  way the Sound page was: **probe the page first** (what the 26.04 Power page really holds), then drive it
+  with the machinery that reads pages, not with stored coordinates.
+  Related but separate: five consecutive attempts inside one item failed the active-display crop with
+  "could not determine active display" while a manual re-run of the same call seconds later worked — the
+  GTK handshake window in `get_display()` had a 250 ms budget and COSMIC 26.04 under suite load exceeded it.
+  Raised to 1500 ms; the poll still exits the instant the monitor is known.
+
+Two tooling facts worth having written down: 26.04 ships **no `powerprofilesctl` binary**, yet
+`net.hadess.PowerProfiles` is on the system bus **owned by `system76-power` itself** (`:1.9`,
+`com.system76.PowerDaemon.service`), and the CLI path the harness actually uses — `system76-power
+profile` — works, which is why `test_power_profiles_can_be_queried_and_set` passed.  The checklist's
+predicted tool is absent while its function is present: a packaging fact about the release, not a missing
+feature.  The 13 skips are the GNOME-extension reflection items and the GUI graphics transitions, as on the
+other boxes.
+
+Ordering note the run settled by accident: the suite's own cleanup (autologin off, idle timers back) had to
+finish before the box could be re-armed for GUI work — `scripts/watch_and_arm_gui.sh`'s marker-based wait is
+exactly that ordering, and the 26.04 box was back to READY with the idle keys `None` minutes after the run.

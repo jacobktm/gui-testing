@@ -91,7 +91,14 @@ def get_display():
         window.set_decorated(False)
         window.set_default_size(10, 10)
         window.connect("realize", lambda w: GLib.timeout_add(60, inspect))
-        GLib.timeout_add(250, Gtk.main_quit)
+        # 1500 ms, not the 250 ms this started with.  On COSMIC 26.04 the compositor can take longer than
+        # 250 ms to finish mapping even a 10x10 window when the machine is busy, and when this gives up it
+        # returns {} - which upstream shows up as "could not determine active display" and killed every
+        # visual read of one GUI profile test (five attempts, every one, while a manual re-run of the exact
+        # same call worked seconds later: a race, not a broken path - bundle 20261225T063640Z-4e05f3, item
+        # gui.power_profile_detect, 2026-12-25).  The loop still polls every 60 ms and quits the moment the
+        # monitor is known, so the raise costs time only on machines that would have failed anyway.
+        GLib.timeout_add(1500, Gtk.main_quit)
         window.show_all()
         Gtk.main()
     except Exception:

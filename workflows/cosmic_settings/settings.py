@@ -495,12 +495,21 @@ class CosmicSettingsWorkflow(Workflow):
 
     def act(self, control: str, *, item_id: str, witnesses: Sequence[str] = (),
             revert: str | None = None, group: Sequence[str] = (),
-            config_roots: Sequence[Path] = (CONFIG_ROOT,)) -> WorkflowResult:
+            config_roots: Sequence[Path] = (CONFIG_ROOT,),
+            below: str | None = None) -> WorkflowResult:
         """Change one named control and record what the system says before and after.
 
         `success` means a witness moved or a config key was written.  A frame that looks different is
         never sufficient: the click can land on a heading (116 px hover, no state) and still change
         pixels.
+
+        `below` disambiguates a label the page draws **more than once**.  Measured on 2026-12-25, the Sound page
+        draws `Amplification` at y 440 (the output section) and at y 648 (the input one), each writing its own key,
+        and `find_phrase` orders its candidates by how well the line supports the label - which is equally well for
+        both, so the one it happened to return first was the lower row and the test wrote the wrong device's key.
+        Asking for `Amplification` with `below="Output volume"` means "the one under that heading", which is what
+        a person reading the page would say, and the choice is recorded in the report and confirmed afterwards by
+        which key moved.
         """
         if not self.window:
             opened = self.open_settings(item_id=item_id)
@@ -537,6 +546,32 @@ class CosmicSettingsWorkflow(Workflow):
             return WorkflowResult(False, item_id, f"control {control!r} not readable", report)
 
         aim = control_aim(line[0]["first"].box)
+        chosen_note = None
+        if below:
+            # The anchor is found as a **phrase**, exactly the way the control itself is.  Matching only its last
+            # word looked reasonable and is provably wrong on the measured page: with `below="Input volume"`,
+            # last-word matching finds `volume` first inside `Output volume` at y 291 - above **both**
+            # `Amplification` rows - and would then pick y 440, the sink's row, for the source switch.  A
+            # candidate line carrying the whole anchor phrase is the row the anchor names, and the choice among
+            # the control's candidates is "the nearest one under it".
+            anchor = find_phrase(region, below, region=box)
+            if not anchor:
+                return WorkflowResult(False, item_id,
+                                      f"{below!r}, which was to disambiguate {control!r}, was not readable as a "
+                                      f"phrase on this page - candidates for the control were at "
+                                      f"{[entry['first'].box[1] for entry in line]} and nothing was clicked")
+            anchor_y = min(entry["first"].box[1] for entry in anchor)
+            under = [entry for entry in line if entry["first"].box[1] > anchor_y]
+            if not under:
+                return WorkflowResult(False, item_id,
+                                      f"no candidate line for {control!r} sits below {below!r} at y {anchor_y} "
+                                      f"(candidates at {[entry['first'].box[1] for entry in line]})")
+            chosen = min(under, key=lambda entry: entry["first"].box[1])
+            chosen_note = (f"{len(line)} lines carry {control!r} "
+                           f"({[entry['first'].box[1] for entry in line]}); the one below {below!r} at y "
+                           f"{anchor_y} is the line at y {chosen['first'].box[1]}")
+            line = [chosen] + [entry for entry in line if entry is not chosen]
+            aim = control_aim(chosen["first"].box)
         group_boxes = []
         for sibling in group:
             found = find_phrase(region, sibling, region=box)
@@ -559,6 +594,8 @@ class CosmicSettingsWorkflow(Workflow):
         hover = looks_like_hover(effect)
         report = {"control": control, "located": True,
                   "ocr_line": line[0]["line_words"],
+                  "candidates_y": [entry["first"].box[1] for entry in line],
+                  "below": below, "choice": chosen_note,
                   "box": list(line[0]["first"].box), "aim": list(aim), "click": clicked,
                   "effect": effect, "hover_only": hover,
                   "config_diff": diffs, "witnesses_before": before_witnesses,

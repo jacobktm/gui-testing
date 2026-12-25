@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import pytest
 
-from harness.cosmic.audio import amplification, device_state
+from harness.cosmic.audio import amplification, device_state, settled_state
 from harness.cosmic.state import CONFIG_ROOT, STATE_ROOT
 
 pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
@@ -48,8 +48,10 @@ pytestmark = [pytest.mark.cosmic, pytest.mark.destructive]
 ADDED_SWITCH = "added.sound_amplification_switch"
 ADDED_CEILING = "added.sound_amplification_ceiling"
 
-#: the row's label, as drawn - twice, which is the reason every assertion below names a key rather than a row
+#: the two rows that carry this one label, and the heading each sits under - the only thing that tells them
+#: apart, since both are drawn at the same x and both write a key of their own
 AMPLIFICATION_ROW = "Amplification"
+SECTION_OF = {"sink": "Output volume", "source": "Input volume"}
 #: what the row's own caption promises the switch is for, quoted from the page reading
 PROMISE = "Allows raising the volume to 150%"
 OUTPUT_ROW = "Output volume"
@@ -79,21 +81,28 @@ def _moved(before: dict, after: dict) -> list[str]:
     return [which for which in before if before[which]["value"] != after[which]["value"]]
 
 
-def _press_switch(settings, *, item_id: str) -> dict:
-    """One click on the row, through the verb that re-locates first, with the system's answers either side."""
+def _press_switch(settings, which: str, *, item_id: str) -> dict:
+    """One click on the switch row **under the right heading**, with the system's answers either side.
+
+    `which` selects the `below=` anchor: measured on 2026-12-25 (`~/logs/sound-amp4.log`), a click aimed at the
+    first candidate `find_phrase` returned landed at `[847, 655]` - the input section's row - and wrote
+    `amplification_source`, because both rows support the one-word label equally well and the candidate order
+    says nothing about which section a row belongs to.
+    """
     result = settings.act(AMPLIFICATION_ROW, item_id=item_id, witnesses=(KEY_WITNESS, SINK_WITNESS),
-                          config_roots=(CONFIG_ROOT, STATE_ROOT))
+                          config_roots=(CONFIG_ROOT, STATE_ROOT), below=SECTION_OF[which])
     # `data`, not `report`: `act()` builds `WorkflowResult(success, item_id, summary, report)` positionally, and
     # the fourth field of that dataclass is named `data`.  Asking for `report` here would raise AttributeError at
     # the first click and turn a working control into a broken test.
     report = result.data or {}
     return {"success": result.success, "summary": result.summary, "aim": report.get("aim"),
-            "box": report.get("box"), "ocr_line": report.get("ocr_line"),
+            "box": report.get("box"), "ocr_line": report.get("ocr_line"), "which": which,
+            "candidates_y": report.get("candidates_y"), "choice": report.get("choice"),
             "located": report.get("located", False)}
 
 
-def _set_switch(settings, want: bool, *, item_id: str, attempts: int = 3) -> dict:
-    """Put the **sink** switch where the test needs it, establishing the precondition rather than trusting it.
+def _set_switch(settings, which: str, want: bool, *, item_id: str, attempts: int = 3) -> dict:
+    """Put one named switch where the test needs it, establishing the precondition rather than trusting it.
 
     `attempts` rather than one click because the one measured failure mode of this row is a click that does not
     land: the probe's restore click did not take the box back.  Returns the path it took, which is what a WARNING
@@ -101,12 +110,25 @@ def _set_switch(settings, want: bool, *, item_id: str, attempts: int = 3) -> dic
     """
     path = []
     for attempt in range(attempts):
-        current = amplification("sink")
+        current = amplification(which)
         if current["on"] == want:
             return {"reached": True, "attempts": path, "state": current}
-        path.append(_press_switch(settings, item_id=f"{item_id}.attempt{attempt}"))
-    final = amplification("sink")
+        path.append(_press_switch(settings, which, item_id=f"{item_id}.attempt{attempt}"))
+    final = amplification(which)
     return {"reached": final["on"] == want, "attempts": path, "state": final}
+
+
+def _restore_switches(settings, *, item_id: str) -> dict:
+    """Put **both** switches back to their default (off), and report each one's outcome.
+
+    Both, not just the one a test named: measured on 2026-12-25, the run whose locator aimed at the first
+    candidate left `amplification_source: true` on the box, because the click landed on the input row while the
+    test only ever restored the sink row.  A change the next run inherits reads as the state of the machine.
+    Off is the store default (COSMIC keys are absent until they differ from default), and switches are restored
+    to their default, not to whatever the box happened to hold when the test started.
+    """
+    return {which: _set_switch(settings, which, False, item_id=f"{item_id}.{which}")
+            for which in ("sink", "source")}
 
 
 def test_the_amplification_switch_changes_its_stored_state(settings, sound_page):
@@ -116,14 +138,14 @@ def test_the_amplification_switch_changes_its_stored_state(settings, sound_page)
     earlier probe run whose restore click missed, so a test that assumed off would have been measuring a click
     that turns it off.
     """
-    start_setup = _set_switch(settings, False, item_id=f"{ADDED_SWITCH}.setup")
+    start_setup = _set_switch(settings, "sink", False, item_id=f"{ADDED_SWITCH}.setup")
     start = _both_switches()
     if not start_setup["reached"]:
         settings.artifacts.record_item(ADDED_SWITCH, metadata={"setup": start_setup, "start": start})
         pytest.skip(f"cannot establish the precondition this item needs: the sink amplification switch could "
                     f"not be turned off (start {start['sink']}, clicks {start_setup['attempts']})")
 
-    click = _press_switch(settings, item_id=f"{ADDED_SWITCH}.click")
+    click = _press_switch(settings, "sink", item_id=f"{ADDED_SWITCH}.click")
     after = _both_switches()
     moved = _moved(start, after)
     print(f"[sound] {AMPLIFICATION_ROW!r}: clicked at {click.get('aim')} on the line {click.get('ocr_line')!r}; "
@@ -136,10 +158,11 @@ def test_the_amplification_switch_changes_its_stored_state(settings, sound_page)
                         f"witness ({click['summary']}) - where the switch actually is on this row is this "
                         f"harness's gap, not the control's verdict")
         assert "sink" in moved, (
-            f"the click on {AMPLIFICATION_ROW!r} wrote {moved} - the {moved[0]} switch, not the sink's - so the "
-            f"single-word label located the wrong one of the two rows that carry it.  Aiming was at "
-            f"{click.get('aim')} on the line {click.get('ocr_line')!r}.  This is a locator gap: the item cannot "
-            f"be judged for the output device until the row is told apart from its twin")
+            f"the click on {AMPLIFICATION_ROW!r} anchored below {SECTION_OF['sink']!r} wrote {moved} - the "
+            f"{moved[0]} switch, not the sink's.  Aiming was at {click.get('aim')}; the page offers "
+            f"{AMPLIFICATION_ROW!r} at {click.get('candidates_y')} and the anchor chose "
+            f"{click.get('choice')!r}.  This is a locator gap: the item cannot be judged for the output device "
+            f"until the anchor picks the right one of the two rows that carry the label")
         assert after["sink"]["on"] != start["sink"]["on"], (
             f"the sink switch's key read {start['sink']['value']!r} then {after['sink']['value']!r}: the key "
             f"exists on both sides and did not change value, so the click did not actuate the switch it named")
@@ -150,17 +173,20 @@ def test_the_amplification_switch_changes_its_stored_state(settings, sound_page)
                     f"`Base Volume:` did not move, so the checklist's predicted witness is not this switch's "
                     f"witness on this box")
     finally:
-        # Restored to the switch's **default** (off), not to whatever the box happened to hold: the same rule
-        # `autohide_off` follows, and the reason is the same - a box found switched on was left that way by an
-        # earlier run whose restore missed, and carrying that forward makes the next run's readings somebody
-        # else's artifact.  `start` is read after the setup click for that reason.
-        back = _set_switch(settings, False, item_id=f"{ADDED_SWITCH}.restore")
+        # Restored to the switch's **default** (off), both of them: the same rule `autohide_off` follows - a box
+        # found switched on was left that way by an earlier run whose restore missed, and carrying that forward
+        # makes the next run's readings somebody else's artifact.  `start` is read after the setup click for the
+        # same reason.  Both rows, not just this test's: the measured failure of the first version is a click
+        # that landed on the input row while only the sink row was restored.
+        back = _restore_switches(settings, item_id=f"{ADDED_SWITCH}.restore")
         settings.artifacts.record_item(ADDED_SWITCH,
                                        metadata={"start": start, "after": after, "moved": moved,
                                                  "click": click, "restore": back})
-        if not back["reached"]:
-            print(f"[sound] WARNING: left the sink amplification switch at {back['state']['value']!r}, it was "
-                  f"{start['sink']['value']!r} before this test; clicks: {back['attempts']}", flush=True)
+        left = {w: back[w] for w in ("sink", "source") if not back[w]["reached"]}
+        if left:
+            print(f"[sound] WARNING: left {sorted(left)} amplification at "
+                  f"{ {w: left[w]['state']['value']!r for w in left} }, the default is off; clicks: "
+                  f"{ {w: len(left[w]['attempts']) for w in left} }", flush=True)
 
 
 def test_amplification_raises_the_output_row_and_the_server_agree(settings, sound_page):
@@ -200,12 +226,12 @@ def test_amplification_raises_the_output_row_and_the_server_agree(settings, soun
                 "base": state.get("base")}
 
     try:
-        off_setup = _set_switch(settings, False, item_id=f"{ADDED_CEILING}.off")
+        off_setup = _set_switch(settings, "sink", False, item_id=f"{ADDED_CEILING}.off")
         if not off_setup["reached"]:
             pytest.skip(f"cannot establish amplification off to measure the unamplified ceiling: "
                         f"{off_setup['state']}")
         readings["off"] = drive(PLAIN_SCALE, "drive-off")
-        on_setup = _set_switch(settings, True, item_id=f"{ADDED_CEILING}.on")
+        on_setup = _set_switch(settings, "sink", True, item_id=f"{ADDED_CEILING}.on")
         if not on_setup["reached"]:
             pytest.skip(f"cannot establish amplification on, so the claim {PROMISE!r} cannot be tested: "
                         f"{on_setup['state']} (clicks {on_setup['attempts']})")
@@ -239,10 +265,14 @@ def test_amplification_raises_the_output_row_and_the_server_agree(settings, soun
                     f"{readings['off']['row_value']!r} at {readings['off']['max_channel']}%")
     finally:
         settings.artifacts.record_item(ADDED_CEILING, metadata={"readings": readings})
-        back_switch = _set_switch(settings, start_switch["on"], item_id=f"{ADDED_CEILING}.restore-switch")
-        if not back_switch["reached"]:
-            print(f"[sound] WARNING: left the sink amplification switch at {back_switch['state']['value']!r}, "
-                  f"it was {start_switch['value']!r} before this test", flush=True)
+        # Both switches to their default (off), as in the switch test: this test is the one most likely to leave
+        # a switch on - it needs the sink one on mid-test - and the measured pollution (a run left
+        # `amplification_source: true` because only the sink was restored) is what a restore has to cover.
+        back_switch = _restore_switches(settings, item_id=f"{ADDED_CEILING}.restore-switch")
+        left = {w: back_switch[w] for w in ("sink", "source") if not back_switch[w]["reached"]}
+        if left:
+            print(f"[sound] WARNING: left {sorted(left)} amplification at "
+                  f"{ {w: left[w]['state']['value']!r for w in left} }, the default is off", flush=True)
         settled = device_state("sink")
         if start_level.get("percent") is not None and settled.get("percent") is not None \
                 and abs(settled["percent"] - start_level["percent"]) > 3:

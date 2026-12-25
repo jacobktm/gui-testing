@@ -409,3 +409,47 @@ witness: `powerprofilesctl` is not on that box, and no code in this harness read
 all yet - the `ActiveProfile` witness appears only in the requirement text and the checklist.  So it is not a
 missing package today; it is a witness that has never been written, and whoever writes it will find the tool
 absent on 26.04 and should say so in the requirement list at the same time.
+
+## No hosted CI, by policy — and the hook that enforces it
+
+The project's validation rule was settled: **no GitHub Actions, no hosted CI of any kind; every static check
+runs locally.**  It is now machinery, not just a preference:
+
+* `hooks/pre-commit` (tracked; installed per clone with `scripts/install_hooks.sh`, which sets
+  `core.hooksPath`) runs the `pytest.sh` preflight's gates at commit time: compile every digest-covered `.py`
+  in memory, `bash -n` every digest-covered `.sh`, resolve every local import — all fatal — and print
+  `check_names.py`/`check_attrs.py` as WARNINGs, fatal-advisory split identical to the runner's.  Coverage
+  comes from the one `code_files()` definition, so the hook validates exactly the set a bundle's digest
+  covers.  It is a pure parse — no venv, no network, nothing executed from the tree.
+* the hook treats a `.github/` directory as a **fatal finding**: the policy cannot drift in by someone adding
+  a workflow file quietly.
+* `docs/testing.md`'s old "Continuous Integration" boilerplate (Xvfb, headless CI) is replaced by the policy
+  section; headless *lab* runs arm with `--setup-only` instead.
+
+The value showed up within the hour, statically: the first version of `act()`'s new `below=` anchor matched
+the anchor's **last word**, and on the Sound page that word (`volume`) first appears inside `Output volume`
+at y 291 — above both `Amplification` rows — so `below="Input volume"` would have picked the sink's row for
+the source switch, the same wrong-row bug one level up.  The anchor is now found as a **phrase** through
+`find_phrase`, the same locator the slider machinery already proves works on those two rows every run.
+
+## The amplification module's first run: two failures, both the harness's, and one box to clean up
+
+`~/logs/sound-amp4.log` (10.17.90.120, 2 failed in 391.47 s):
+
+* `NameError: settled_state is not defined` — the deployed tree predated the import fix in
+  `test_sound_amplification.py`.  A deploy-digest mismatch in time, not in content: the batch started from
+  the tree deployed minutes earlier, and the fix landed after that deploy.
+* the locator gap the module was written to catch: `find_phrase` offered the **lower** `Amplification` row,
+  the click landed at `[847, 655]` and wrote `amplification_source` — the input row's key.  The test failed
+  as designed ("This is a locator gap: the item cannot be judged for the output device…") rather than
+  inventing a product fault.
+
+The run also left the box with `amplification_source: true`, because the test only ever restored the **sink**
+switch — a restore that covers one of two twins is a leak.  `_restore_switches` now puts **both** back to the
+default (off), in both tests' `finally`, and every press names its section through `below=SECTION_OF[which]`
+(`sink` → `Output volume`, `source` → `Input volume`).
+
+The volume module's confirmation run (`~/logs/sound-vol4.log`) was killed by its own 900 s budget mid-test —
+the last completed action was correct (`server agreed after 1 read(s)`, the false WARNINGs gone), so the next
+batch gives it 1800 s.  The box needs its default sink back at 40% (the batch left it mid-drive) before the
+next measurement run.

@@ -124,6 +124,22 @@ Set it to either name to override.
 RUN_DESTRUCTIVE_TESTS=0 ./pytest.sh
 ```
 
+### 4. Validation (local only — no hosted CI)
+
+This project uses no GitHub Actions and no hosted CI of any kind.  Static validation of the tree runs on
+your machine, twice over:
+
+```bash
+# once per clone: git starts validating every commit
+./scripts/install_hooks.sh
+```
+
+`hooks/pre-commit` then compiles every digest-covered `.py` in memory, parses every digest-covered `.sh`
+with `bash -n`, resolves every local import (fatal), and prints the name/attribute checkers as WARNINGs
+without blocking on them.  It executes nothing from the tree and needs no venv.  `pytest.sh` repeats the
+same gates at run time, plus the suite's witness-tool requirements.  See
+[`docs/testing.md`](docs/testing.md) — "Validation Policy".
+
 ## How It Works
 
 ### Vision-Based UI Detection (Set-of-Mark)

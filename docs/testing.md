@@ -368,13 +368,23 @@ Workflows and harness code often print debug info to stdout/stderr which is capt
 9. **Add retries where needed** - Workflows often have built-in retries
 10. **Clean up** - Framework handles most cleanup, but be mindful of system state
 
-## Continuous Integration
+## Validation Policy: local only, no hosted CI
 
-For CI/headless environments:
-- Use `RUN_DESTRUCTIVE_TESTS=0` to skip reboot/GUI tests
-- Ensure the configured LLM server (Ollama or Strata) is accessible
-- May need virtual display (Xvfb) for GUI tests
-- Some tests require physical hardware (backlight, GPU switching)
+**This project deliberately uses no hosted CI — no GitHub Actions, no workflow files, no runners — and
+`hooks/pre-commit` refuses a `.github/` directory so the policy cannot drift in silently.**  Every static
+check of the tree runs entirely locally:
+
+* `hooks/pre-commit` (install once per clone with `./scripts/install_hooks.sh`) — compiles every
+  digest-covered `.py` in memory, `bash -n`s every digest-covered `.sh`, resolves every local import
+  (fatal), and runs the name/attribute checkers as printed WARNINGs.  It is a pure parse: no venv, no
+  network, no execution of the tree.
+* the `pytest.sh` preflight — the same gates again at run time, plus the witness-tool requirements, which
+  can only be checked on the machine that will run the suite.
+
+Validation on the *lab boxes* is not CI: it is measurement, on real hardware, and the rules for it live in
+`docs/run-record-*.md`.  For a run that must start where sudo cannot prompt (ssh, a timer), arm the box with
+`./pytest.sh --setup-only` rather than inventing a hosted pipeline — including `GUI_TESTING_SUDO_STDIN=1` on
+Pop!_OS 26.04, whose sudo-rs keys its credential to the authenticating process.
 
 ## Performance Tips
 

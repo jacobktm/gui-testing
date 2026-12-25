@@ -50,7 +50,8 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.artifacts import RunArtifacts  # noqa: E402
-from harness.cosmic.audio import VOLATILE_WITNESSES, WITNESS_COMMANDS as AUDIO_WITNESSES  # noqa: E402
+from harness.cosmic.audio import (VOLATILE_WITNESSES, WITNESS_COMMANDS as AUDIO_WITNESSES, device_state,
+                                  settled_state)  # noqa: E402
 from harness.cosmic.rows import content_box  # noqa: E402
 from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, run_witness, snapshot_config)  # noqa: E402
 from harness.gui.ocr import OcrUnavailable, words_in_region  # noqa: E402
@@ -208,16 +209,92 @@ def _toggle(workflow, phrase: str, *, item_id: str, words, box, restore: bool = 
             print(f"    {command} -> {_brief(record)}", flush=True)
 
 
+def _balance(workflow, *, item_id: str, phrase: str = "Balance") -> None:
+    """Press the balance row at points along its own track, and say what the disc and the server each did.
+
+    This row prints **no number** - the page draws `Balance  Left —●— Right`, where the ends are words - so the
+    harness cannot aim at a value and read it back the way the volume rows do.  What it can do is press at a
+    fraction of the track the pixels describe, and then ask two separate questions, because the answer to one is
+    not the answer to the other:
+
+    * **did the control move?** - the disc, read from the accent pixels.  If it did not, the press missed, and
+      that is this harness's gap;
+    * **did the product change?** - `pactl`'s `Balance:` and its **two channel percents**, which is where an
+      off-centre balance is actually recorded.
+
+    A test that only asked the second question could not tell a dead control from a missed click, and a test that
+    only asked the first would pass on a slider that draws a disc and sends nothing.
+    """
+    band = workflow._slider_band(phrase, item_id=f"{item_id}.band")
+    if not band.get("found"):
+        print(f"  {phrase!r}: no row band - {band.get('note')}; words {band.get('words')}", flush=True)
+        return
+    print(f"  {phrase!r} band {band['band']} row {band.get('row_words')!r}"
+          + (f" ({band.get('note')})" if band.get("note") else ""), flush=True)
+    first = workflow.slider_read(phrase, item_id=f"{item_id}.pixels", band=band["band"], evidence_crop=True)
+    print(f"  pixels: fill {first.get('fill')} groove {first.get('groove')} handle {first.get('handle')}\n"
+          f"          track {first.get('track')} ratio {first.get('ratio')} complete "
+          f"{first.get('track_complete')} {first.get('ratio_note') or first.get('track_note') or ''}", flush=True)
+    span = first.get("track")
+    if not span or not first.get("track_complete"):
+        print("  VERDICT: no complete track measured, so no press was aimed - the row's ends are not both "
+              "visible to the slider machinery", flush=True)
+        return
+    centre_y = band["band"][1] + band["band"][3] // 2
+    start = device_state("sink")
+    print(f"  sink before any press: balance {start.get('balance')} channels {start.get('channels')} "
+          f"percent {start.get('percent')}", flush=True)
+    previous_pixels = first
+    for fraction in (0.3, 0.7, 0.5):
+        aim = [int(span[0] + fraction * span[2]), centre_y]
+        before = device_state("sink")
+        clicked = workflow._click_frame(*aim, note=f"balance at {fraction} of its track",
+                                        item_id=f"{item_id}.press-{int(fraction * 100)}")
+        after_pixels = workflow.slider_read(phrase, item_id=f"{item_id}.pixels-{int(fraction * 100)}",
+                                            band=band["band"])
+        after = settled_state("sink", None)
+        # Compared with the **previous** press's reading, not the first one: the question is what this press did,
+        # and measuring press three against the untouched row would report the same movement three times.
+        disc_before = (previous_pixels.get("handle") or {}).get("x")
+        disc_after = (after_pixels.get("handle") or {}).get("x")
+        channels_before = {name: channel["percent"] for name, channel in (before.get("channels") or {}).items()}
+        channels_after = {name: channel["percent"] for name, channel in (after.get("channels") or {}).items()}
+        print(f"\n  press {aim} (fraction {fraction}, reachable={clicked.get('reachable')})", flush=True)
+        print(f"    disc x {disc_before} -> {disc_after}   (the control: "
+              f"{'moved' if disc_after not in (None,) and disc_before != disc_after else 'did NOT move'})",
+              flush=True)
+        print(f"    balance {before.get('balance')} -> {after.get('balance')}   channels {channels_before} -> "
+              f"{channels_after}   (the product: "
+              f"{'changed' if channels_before != channels_after else 'did NOT change'})", flush=True)
+        print(f"    track now {after_pixels.get('track')} ratio {after_pixels.get('ratio')}", flush=True)
+        if after_pixels.get("handle"):
+            previous_pixels = after_pixels
+    settled = settled_state("sink", None)
+    channels = {name: channel["percent"] for name, channel in (settled.get("channels") or {}).items()}
+    print(f"\n  VERDICT for {phrase!r}: see the three presses above.  The box was left at balance "
+          f"{settled.get('balance')} channels {channels}; it started at balance {start.get('balance')} "
+          f"{ {name: channel['percent'] for name, channel in (start.get('channels') or {}).items()} }",
+          flush=True)
+    if settled.get("balance") != (start.get("balance")):
+        print("  WARNING: the last press (the middle of the track) did not put the balance back where it "
+              "started", flush=True)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Read the Sound page, and optionally actuate one switch row.")
+    parser = argparse.ArgumentParser(description="Read the Sound page, and optionally actuate one switch row "
+                                                 "or probe the balance row.")
     parser.add_argument("--toggle", metavar="WORD", default=None,
                         help="a row label to click and put back, e.g. Amplification")
     parser.add_argument("--no-restore", action="store_true",
                         help="with --toggle, click once and leave it: for a box already in the switched state")
+    parser.add_argument("--balance", action="store_true",
+                        help="press the Balance row at points along its track, and report what the disc did "
+                             "against what pactl's channels and Balance: say - the two are different questions")
     args = parser.parse_args()
 
     artifacts = RunArtifacts.create("/tmp/opencode/sound-rows-runs",
-                                    metadata={"probe": "sound_rows", "toggle": args.toggle})
+                                    metadata={"probe": "sound_rows", "toggle": args.toggle,
+                                              "balance": args.balance})
     print(f"BUNDLE {artifacts.run_dir}", flush=True)
     workflow = CosmicSettingsWorkflow(artifacts=artifacts)
     workflow.close_settings(item_id=ITEM)
@@ -282,6 +359,10 @@ def main() -> int:
                   flush=True)
             _toggle(workflow, args.toggle, item_id=f"{ITEM}.toggle", words=words, box=box,
                     restore=not args.no_restore)
+        if args.balance:
+            print("\nbalance row: presses along its own track, with the disc and the sound server asked "
+                  "separately:", flush=True)
+            _balance(workflow, item_id=f"{ITEM}.balance")
         print(f"\nVERDICT: {'sliders found - ' + str(found) + ' row(s) the slider machinery can drive' if found else 'no slider found'}",
               flush=True)
         return 0
@@ -292,7 +373,7 @@ def main() -> int:
                                      if config_before[root].get(key) != config_after[root].get(key)
                                      and not any(skip in key for skip in NAVIGATION_KEYS))
                    for root in (CONFIG_ROOT, STATE_ROOT)}
-        if any(changed.values()) and not args.toggle:
+        if any(changed.values()) and not (args.toggle or args.balance):
             print(f"WARNING: this probe changed config without actuating anything: {changed}", flush=True)
         elif any(changed.values()):
             # This is the diff between the start of the run and its **end**, so a key listed here is a key the box

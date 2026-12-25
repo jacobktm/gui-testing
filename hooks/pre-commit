@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# hooks/pre-commit — validate this checkout locally, before a commit is created.
+#
+# **This project uses no hosted CI at all, and this gate is what enforces that.**  No GitHub Actions, no
+# workflows directory, no runner: everything below is a static parse that runs on the machine doing the
+# commit, with no network, and a `fatal` verdict stops the commit.  A `.github/` directory in the tree is
+# itself a fatal finding - if the policy ever genuinely changes, that change belongs in a commit message
+# and in this header, not silently in a new directory.
+#
+# This is the commit-time twin of the `pytest.sh` preflight: the same gates, the same fatal/advisory split,
+# the same invocation of the same scripts.  Moving them earlier is the whole point.  Every defect these
+# gates exist for - the SyntaxError that reached a probe and killed a whole suite at import, the three
+# attribute typos and the unbound name that reached lab boxes on 2026-12-24 - was found *after* a machine
+# had been armed and minutes of GUI work spent, because nothing between an edit and a lab run checked the
+# tree.  A commit is the earliest moment a whole, coherent tree exists.
+#
+# What is checked:
+#   fatal     the tree contains no `.github/` (no hosted CI, by policy)
+#   fatal     every digest-covered `.py` compiles in memory - the gate conftest.py gained, run earlier
+#   fatal     every digest-covered `.sh` parses (`bash -n`, a parse and not an execution)
+#   fatal     `scripts/check_imports.py` - every local `from <repo module> import <name>` binds
+#   advisory  `scripts/check_names.py`, `scripts/check_attrs.py` - printed as WARNINGs and never fatal,
+#             exactly as in pytest.sh: a name installed at runtime is legal, and a check that can produce
+#             false positives must never be able to stop work on one.
+#
+# Coverage comes from `harness/artifacts/code_digest.py` - the one definition of "the code that produced
+# this verdict" - so the set this hook validates is the set a bundle's digest covers, and a file that can
+# change a verdict cannot be skipped.  Nothing here imports or executes anything from the tree beyond that
+# stdlib-only module: the compile is `compile()` in memory and the checkers are AST passes, which is why
+# the hook runs on a plain system `python3` with no venv - the same claim the digest module makes about
+# itself, and the same one deploy.sh proved on boxes with no venv activated.
+#
+# It checks the working tree, not the staged index; this repo commits whole trees, and git's own escape
+# hatch for the rare exception is `git commit --no-verify`.
+#
+# Install with `scripts/install_hooks.sh` (it sets core.hooksPath to this directory).
+set -uo pipefail   # deliberately not -e: the advisory checks must run even after a gate printed, and each
+                   # fatal gate decides its own exit so the developer sees every problem in one pass.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT" || exit 1
+
+START=$SECONDS
+FAILED=0
+note_fatal() { echo "pre-commit: $1" >&2; FAILED=1; }
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "pre-commit: python3 not found, so the tree cannot be validated.  Install python3, or" >&2
+    echo "commit with --no-verify knowing the gates below never ran." >&2
+    exit 1
+fi
+
+# --- The policy: no hosted CI directory, full stop ---
+if [[ -e "$ROOT/.github" ]]; then
+    note_fatal "$ROOT/.github exists.  This project runs no GitHub Actions and no hosted CI: validation"
+    echo "  lives in this hook and in the pytest.sh preflight.  Remove the directory, or change the policy"
+    echo "  deliberately - in the commit message, and in this header - rather than by adding files." >&2
+fi
+
+# --- Gate 1: the python the digest covers must compile (fatal) ---
+# The same in-memory compile conftest.py runs at pytest_configure, and the same reasoning: a SyntaxError
+# discovered on a lab box ends the run at collection, after the box was armed - and it is the one defect
+# class the AST checkers cannot see, because a file that does not parse produces no AST at all.
+COMPILE_LOG="${TMPDIR:-/tmp}/gui-testing-precommit-compile.log"
+if ! python3 - > "$COMPILE_LOG" 2>&1 <<'PY'
+import sys
+sys.path.insert(0, '.')
+from harness.artifacts.code_digest import code_files  # stdlib-only by design
+problems, compiled = [], 0
+for relpath, path in code_files('.'):
+    if path.suffix != '.py':
+        continue
+    compiled += 1
+    try:
+        compile(path.read_text(encoding='utf-8'), str(path), 'exec')
+    except SyntaxError as error:
+        problems.append(f"  {relpath}:{error.lineno}: {error.msg}")
+    except (OSError, UnicodeDecodeError) as error:
+        problems.append(f"  {relpath}: unreadable: {error}")
+if problems:
+    print("\n".join(problems))
+    print(f"{len(problems)} file(s) of {compiled} do not parse")
+    raise SystemExit(1)
+print(f"OK: {compiled} python file(s) compile")
+PY
+then
+    note_fatal "this checkout has python that does not compile:"
+    sed 's/^/  /' "$COMPILE_LOG" >&2
+    # Everything below needs the tree to parse - checkers that walk ASTs of broken files report the break,
+    # not the finding they were written for - so stop here, the way pytest.sh stops.
+    exit 1
+fi
+
+# --- Gate 2: the shell the digest covers must parse (fatal) ---
+# Same list as the digest and as the pytest.sh preflight, taken from the same code_files() call rather than
+# re-derived with find: two definitions of one file set are how the two digests disagreed on 2026-12-25.
+SH_LIST="${TMPDIR:-/tmp}/gui-testing-precommit-sh.list"
+SH_ERR="${TMPDIR:-/tmp}/gui-testing-precommit-sh.err"
+if ! python3 - > "$SH_LIST" 2> "$SH_ERR" <<'PY'
+import sys
+sys.path.insert(0, '.')
+from harness.artifacts.code_digest import code_files
+for _, path in code_files('.'):
+    if path.suffix == '.sh':
+        sys.stdout.buffer.write(path.as_posix().encode() + b'\0')
+PY
+then
+    note_fatal "could not list the shell files the digest covers:"
+    sed 's/^/  /' "$SH_ERR" >&2
+    exit 1
+fi
+BASH_N_LOG="${TMPDIR:-/tmp}/gui-testing-precommit-bash-n.log"
+while IFS= read -r -d '' script; do
+    if ! bash -n "$script" 2> "$BASH_N_LOG"; then
+        echo "  $script: $(head -1 "$BASH_N_LOG")" >&2
+        note_fatal "this checkout has a shell script that does not parse."
+    fi
+done < "$SH_LIST"
+
+# --- Gate 3: local imports must resolve (fatal) ---
+# check_imports.py parses and resolves against the tree; it never imports the tree.  Fatal for the reason
+# it was written (a re-export missing from an __init__ ends a run at conftest import, on the box).
+IMPORT_LOG="${TMPDIR:-/tmp}/gui-testing-precommit-imports.log"
+if [[ -f scripts/check_imports.py ]]; then
+    if ! python3 scripts/check_imports.py "$ROOT" > "$IMPORT_LOG" 2>&1; then
+        note_fatal "this checkout's imports do not resolve:"
+        sed 's/^/  /' "$IMPORT_LOG" >&2
+    fi
+else
+    note_fatal "scripts/check_imports.py is missing - the import gate cannot be skipped silently."
+fi
+
+# --- Advisory: the two checkers that are printed, never fatal, exactly as in pytest.sh ---
+if [[ -f scripts/check_names.py ]]; then
+    NAMES_LOG="${TMPDIR:-/tmp}/gui-testing-precommit-names.log"
+    python3 scripts/check_names.py harness workflows tests probes scripts conftest.py \
+        > "$NAMES_LOG" 2>&1 || true
+    if grep -q "never bound" "$NAMES_LOG"; then
+        echo "pre-commit: WARNING: names read without being bound (a NameError waiting on an unexercised path):" >&2
+        grep "never bound" "$NAMES_LOG" | sed 's/^/  /' >&2
+    fi
+fi
+if [[ -f scripts/check_attrs.py ]]; then
+    ATTRS_LOG="${TMPDIR:-/tmp}/gui-testing-precommit-attrs.log"
+    python3 scripts/check_attrs.py harness workflows tests probes conftest.py \
+        > "$ATTRS_LOG" 2>&1 || true
+    if grep -q "defines no" "$ATTRS_LOG"; then
+        echo "pre-commit: WARNING: attributes read off classes that do not define them (an AttributeError waiting):" >&2
+        grep "defines no" "$ATTRS_LOG" | sed 's/^/  /' >&2
+    fi
+fi
+
+if [[ "$FAILED" -ne 0 ]]; then
+    echo "pre-commit: commit refused (${SECONDS - START}s).  Fix the findings above, or use --no-verify" >&2
+    echo "            knowing that nothing was validated." >&2
+    exit 1
+fi
+echo "pre-commit: OK - compiles, shell parses, imports bind; advisory checks quiet (${SECONDS - START}s)"
+exit 0

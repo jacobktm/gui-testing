@@ -61,7 +61,12 @@ ITEM = "added.sound_rows"
 PAGE = "sound"
 #: words that name a control worth probing on this page, from the checklist's own claims.  These are
 #: **candidates to look for**, not assertions: whatever the page draws is reported whether or not it matches.
-CANDIDATES = ("Volume", "Balance", "Mute", "Output", "Input", "Profile", "Port")
+#: The labels to survey, in reading order.  The two volume **phrases** are listed explicitly: the single word
+#: `Volume` resolves to the topmost line that carries it - the Output row - so a survey of candidates alone
+#: never read the Input row at all, and could not answer why that row printed 385 while the source sat at 85%
+#: (sound-vol6.log, 2026-12-25; the same gap on the Sound page's *switch* rows is what `Amplification`-twice
+#: taught).  A survey must read the page the way the tests address it.
+CANDIDATES = ("Volume", "Output volume", "Input volume", "Balance", "Mute", "Output", "Input", "Profile", "Port")
 #: what COSMIC draws on a row that opens a list rather than acting (measured on the Date & time page)
 OPEN_MARKS = (">", "›", "v")
 #: written by navigation itself, so it must not be reported as a change this probe caused

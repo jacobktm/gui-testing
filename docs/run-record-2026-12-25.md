@@ -453,3 +453,72 @@ The volume module's confirmation run (`~/logs/sound-vol4.log`) was killed by its
 the last completed action was correct (`server agreed after 1 read(s)`, the false WARNINGs gone), so the next
 batch gives it 1800 s.  The box needs its default sink back at 40% (the batch left it mid-drive) before the
 next measurement run.
+
+## The compile gate caught a real one, and the hook caught three things about itself
+
+`sound-amp5.log` (24.04): **both Sound modules refused to collect** — `Refusing to start: this checkout does
+not compile. tests/cosmic-settings/test_sound_amplification.py:188: f-string: expecting a valid expression
+after '{'`, pytest rc=2.  My own WARNING print put `!r` **inside** a dict comprehension —
+`f"{ {w: left[w]['state']['value']!r for w in left} }"` — where it is not a conversion specifier but a syntax
+error.  Zero GUI work spent, the file and line named outright: the gate earned its keep within one batch of
+being written, and a grep over every shipped `.py` for `!r` inside a nested-brace f-string found no other
+instance — the remaining `{ {` hits are legal dict comprehensions or the reboot modules' deliberate `{{`
+escapes for shell templates.
+
+With the fix in, the **pre-commit hook ran for the first time on a real commit** and produced three findings
+about itself, all fixed in the same pass:
+
+* the elapsed-time echo used `${SECONDS - START}` — not bash arithmetic, "bad substitution" printed after an
+  otherwise clean pass; arithmetic is `$((SECONDS - START))`;
+* the advisory attrs WARNING printed two `crops.append` findings that were **false positives**: in
+  `harness/screenshots/screenshot.py`, `crops` is a `DisplayCrops` in one function (from the annotated return
+  of `crop_displays(...)`) and a named `list[DisplayCrop]` container in another.  `check_attrs.py`'s own
+  docstring already promises that exact name is silence, but the rule's container half was dropped at the
+  call site — `_bindings` returns the container-name set and `main()` unpacked it as `_containers` and threw
+  it away.  `check_tree` now takes it and silences names that are both class-bound and containers.  This is
+  exactly why the checker's findings are advisory and why an advisory that cries wolf is one rebase away from
+  being deleted;
+* a self-inflicted git lesson: the first commit message was passed to `git commit -m` with backticks, so
+  bash ran parts of it as command substitutions before git ever saw them — messages go through `-F -` with a
+  quoted heredoc, full stop.  The fix was amended in, which rewrote an **already-pushed** commit; the push
+  went back with `--force-with-lease`, which is only safe because this repo has one author and the remote
+  tip was my own broken commit minutes old — not a move to make a habit of.
+
+The hook then ran green on the amended commit: `pre-commit: OK - compiles, shell parses, imports bind;
+advisory checks quiet (2s)`.  Two seconds per commit for the preflight that used to cost a wasted lab batch.
+
+## Amplification is green with two witnesses — and the Input row started printing a number the server cannot produce
+
+`sound-amp6.log` (10.17.90.120): **2 passed in 246.86 s**, and every claim in it is read from state:
+
+* **the anchor works.** With `below="Output volume"`, the click aimed at the upper row — `[847, 447]` — and the
+  verdict line reads `keys amplification_sink='false' -> 'true' and amplification_source='true' -> 'true'; the
+  click reached the ['sink'] switch`.  The source key was `true` before the run — deliberate: the box still
+  carried the `amplification_source: true` that the amp4 run leaked, and the module's own `_restore_switches`
+  was expected to clean it.  After the module: both keys `false`.  The leak was repaired by the test that
+  caused the class of it, which is what a restore is for.
+* **the ceiling, both states, page and server agreeing.** `ceiling with amplification off: row 100, sink 100%;
+  with it on: row 150, sink 150%`.  One press each at `[1395, 303]`, and the amplified row number (`150`)
+  matched the sink's highest channel (`150%`) — the checklist's `Allows raising the volume to 150%` claim is
+  now witnessed twice at once, which no earlier run of this harness had ever done at the amplified end.
+* the WARNINGs this run printed were **true**, which is the point of fixing the false ones: at 150 the row's
+  pixels show `fill [1185,291,220,24] groove None` — the groove is gone because the fill spans the whole track
+  — so `track_complete: False` and the press tier correctly refused to aim the restore.  The drag cascade then
+  undershot three steps in a row and the test said so: `left at 27%, it was at 40% before this test
+  (restore reached=False, value=27)`.  The box really was left at 27%; the harness is now honest about its own
+  aiming gap at the far end of a fill-only track.
+
+`sound-vol6.log`: **3 passed, 1 skipped in 689.56 s.**  Independence held in both directions —
+`aimed at 47: its own sink 27% -> 47%, the other source 85% -> 85%` and the second direction aimed while the
+sink stayed put — and `restored to 27% for the sink (server agreed after 1 read(s))` confirms the
+`settled_state` ordering.  Two new measurements need a probe before anyone writes a test around them:
+
+* the **Input volume row printed 345, 365, 385** while the source itself sat at 85–100% — pactl's source caps
+  at 100%.  The input test then skipped exactly as designed (`the row reads 385, past the 100 this harness
+  measured as the track's end - ... aiming would be a guess`), and the independence direction still counted,
+  because the server did move 85% -> 100%.  Whether that number is an OCR/model misread or a real page
+  behaviour is a question for a survey with no presses in it, not for a test;
+* the input restore then genuinely failed to land (`restore reached=False value=75, settled=False after
+  10 read(s)`) and the WARNING reported the source at 75% — a true warning about a box left wrong, again the
+  behaviour the earlier fixes demanded.  Box cleanup after the batch: `pactl set-sink-volume …analog-stereo
+  40%` and `set-source-volume …85%`, followed by a no-press Sound survey (`~/logs/sound-survey2.log`).

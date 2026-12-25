@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Report an attribute read off a repo-defined class that the class does not define.
+
+`py_compile` proves the text parses.  `scripts/check_names.py` asks which globals a file reads without binding
+them.  Neither sees today's three failures, which were all one shape and all found on a lab box, minutes of GUI
+work past the point where they were cheap:
+
+    tests/cosmic-settings/test_time_format.py   settings.artifacts.record_test(...)  - RunArtifacts defines
+                                                                                       record_item, not this
+    probes/panel_opacity_value.py              artifacts.directory                   - the attribute is run_dir
+    probes/sound_rows.py                       word.confidence                      - Word's field is `conf`
+
+Two of the three came from writing a call from memory against a class that lives in this repository.  This
+answers that question and no more: when the object's class is defined here and can be worked out from the code
+in front of the checker, is the attribute it is asked for defined on it?
+
+How the class is worked out - the three ways these objects are actually made:
+
+* `RunArtifacts.create(...)`, or any `Cls.method(...)`: the object is a `Cls`;
+* `words = words_in_region(frame, box)` where that function's return annotation is `list[Word]`: `words` holds
+  `Word`s, and `for word in words` binds one;
+* `x = SomeRepoClass(...)`.
+
+What it deliberately does **not** reach: a receiver that is itself an attribute, like `settings.artifacts` in the
+first example above.  Resolving that means knowing the declared type of a class attribute across modules, which
+is a different and much larger inference, and getting it wrong produces findings that look like the real kind.
+Two of today's three would have been caught; the third stays with the reviewer.
+
+Anything it cannot resolve it leaves alone: this is written to be silent rather than clever.  Findings are
+printed and **not fatal**, for the reason the name check's are not - a class that answers attributes it does not
+define, or an attribute attached in another module, is legal Python, and no preflight may stop a measurement run
+on a guess.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import sys
+from pathlib import Path
+
+SKIP_DIRS = {".git", ".venv", "__pycache__", "artifacts", "node_modules"}
+#: attributes every object answers, however it is defined
+KNOWN_ANYWHERE = {
+    "__dict__", "__class__", "__doc__", "__init__", "__module__", "__slots__", "__annotations__",
+    "__post_init__", "__weakref__", "__eq__", "__ne__", "__repr__", "__hash__", "__str__", "__len__",
+    "__iter__", "__next__", "__enter__", "__exit__", "__contains__", "__getitem__", "__setitem__",
+    "__getattr__", "__setattr__", "__delattr__", "__call__", "__format__", "__reduce__", "__reduce_ex__",
+    "__getstate__", "__setstate__", "__subclasshook__", "__init_subclass__",
+}
+
+
+def _annotation_class(node: ast.expr | None, classes: set[str]) -> str | None:
+    """The repo class an annotation points at, through `list[X]`, `dict[str, X]` and `X | None`."""
+    if node is None:
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _annotation_class(node.left, classes)
+    if isinstance(node, ast.Name):
+        return node.id if node.id in classes else None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:                        # a forward reference: `-> "list[Word]"`
+            return _annotation_class(ast.parse(node.value, mode="eval").body, classes)
+        except SyntaxError:
+            return None
+    if isinstance(node, ast.Subscript):
+        elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        for element in reversed(elements):        # a mapping's value type is the interesting half
+            found = _annotation_class(element, classes)
+            if found:
+                return found
+    return None
+
+
+def _class_members(tree: ast.Module) -> dict[str, set[str]]:
+    """For each repo class: its methods, its annotated fields, anything it assigns to `self`."""
+    out: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        members: set[str] = set()
+        for statement in node.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                members.add(statement.name)
+            elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+                members.add(statement.target.id)
+            elif isinstance(statement, (ast.Assign, ast.AugAssign)):
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                members |= {target.id for target in targets if isinstance(target, ast.Name)}
+        for inner in ast.walk(node):
+            # `self.thing = ...` inside a method is a field like any other: Manifest's `items` is declared that
+            # way, and a checker that only reads class bodies would report every use of it missing.
+            if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) \
+                    and inner.value.id == "self" and isinstance(inner.ctx, (ast.Store, ast.Del)):
+                members.add(inner.attr)
+        out[node.name] = members
+    return out
+
+
+def _attributes_assigned_somewhere(trees: list[ast.Module]) -> set[str]:
+    """Names assigned as an attribute anywhere.  Not evidence about a class - evidence about when to hush."""
+    assigned: set[str] = set()
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                assigned.add(node.attr)
+    return assigned
+
+
+def _bindings(module: ast.Module, classes: set[str]) -> dict[str, dict[str, int]]:
+    """`name -> {class: first line it was bound to it}`, for the locals this file makes inferable.
+
+    Per module and deliberately shallow: one binding, then use.  A name rebound to another type is not tracked,
+    and a name whose type cannot be resolved produces no findings at all.
+    """
+    bound: dict[str, dict[str, int]] = {}
+    returns: dict[str, ast.expr] = {}
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+            returns.setdefault(node.name, node.returns)
+
+    def record(name: str, cls: str, line: int) -> None:
+        bound.setdefault(name, {}).setdefault(cls, line)
+
+    def class_of(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id in classes:
+                    return node.func.id                             # Cls(...)
+                return _annotation_class(returns.get(node.func.id), classes)     # a function defined here
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
+                    and node.func.value.id in classes:
+                return node.func.value.id                           # Cls.create(...)
+            return None
+        if isinstance(node, ast.Name):
+            owners = bound.get(node.id)
+            return next(iter(owners)) if owners else None
+        return None
+
+    for node in ast.walk(module):
+        if isinstance(node, ast.Assign):
+            cls = class_of(node.value)
+            if cls:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        record(target.id, cls, node.lineno)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            cls = _annotation_class(node.annotation, classes)
+            if cls:
+                record(node.target.id, cls, node.lineno)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            cls = class_of(node.iter)
+            if cls:
+                record(node.target.id, cls, node.lineno)
+        elif isinstance(node, ast.comprehension) and isinstance(node.target, ast.Name):
+            cls = class_of(node.iter)
+            if cls:
+                record(node.target.id, cls, node.lineno)
+    return bound
+
+
+def check_tree(tree: ast.Module, members: dict[str, set[str]], hush: set[str],
+               bound: dict[str, dict[str, int]]) -> list[tuple[int, str]]:
+    """`(line, message)` for every attribute read off a typed name whose class does not define it."""
+    findings: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
+            continue
+        if not isinstance(node.ctx, ast.Load):
+            continue
+        owners = bound.get(node.value.id)
+        if not owners or node.attr in KNOWN_ANYWHERE or node.attr in hush:
+            continue
+        for cls, declared_line in owners.items():
+            known = members.get(cls)
+            if known is None or node.attr in known:
+                continue
+            visible = sorted(member for member in known if not member.startswith("__"))
+            findings.append((node.lineno,
+                             f"{node.value.id}.{node.attr} - {cls} defines no {node.attr!r} "
+                             f"(that name is bound to a {cls} at line {declared_line}); its members are "
+                             f"{', '.join(visible[:16]) or 'nothing'}"))
+    return findings
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Report attributes a repo-defined class does not define.")
+    parser.add_argument("roots", nargs="*", default=["."], help="files or directories to check")
+    parser.add_argument("-q", "--quiet", action="store_true", help="print findings only")
+    args = parser.parse_args(argv)
+
+    files: list[Path] = []
+    for root in args.roots:
+        base = Path(root)
+        if base.is_file():
+            files.append(base)
+        elif base.is_dir():
+            files.extend(p for p in sorted(base.rglob("*.py")) if not (set(p.parts) & SKIP_DIRS))
+
+    trees: dict[Path, ast.Module] = {}
+    for path in files:
+        try:
+            trees[path] = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+    if not trees:
+        print("attrs: nothing to read")
+        return 0
+
+    classes = {node.name for tree in trees.values() for node in ast.walk(tree)
+               if isinstance(node, ast.ClassDef)}
+    members: dict[str, set[str]] = {name: set() for name in classes}
+    for tree in trees.values():
+        for cls, own in _class_members(tree).items():
+            members.setdefault(cls, set()).update(own)
+    hush = _attributes_assigned_somewhere(list(trees.values()))
+
+    problems: list[str] = []
+    for path, tree in trees.items():
+        for line, message in check_tree(tree, members, hush, _bindings(tree, classes)):
+            problems.append(f"{path}:{line}: {message}")
+
+    for line in sorted(set(problems))[:40]:
+        print(line)
+    if len(set(problems)) > 40:
+        print(f"  ... {len(set(problems)) - 40} more; this checker is a hint, not a gate")
+    if not args.quiet:
+        print(f"attrs: {len(trees)} file(s), {len(classes)} repo class(es), "
+              f"{len(set(problems))} suspect attribute read(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

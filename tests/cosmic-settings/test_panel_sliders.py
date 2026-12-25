@@ -34,7 +34,8 @@ import time
 
 import pytest
 
-from harness.cosmic.state import run_witness
+from harness.cosmic.state import (CONFIG_ROOT, STATE_ROOT, diff_config, run_witness,
+                                  snapshot_config)
 
 ADDED_SIZE = "added.panel_size_slider"
 ADDED_OPACITY = "added.panel_opacity_slider"
@@ -43,6 +44,13 @@ ADDED_OPACITY = "added.panel_opacity_slider"
 #: ratio table built from three would have skipped every judgement instead of making one.
 SIZE_KEY = "com.system76.CosmicPanel.Panel/v1/size"
 SIZE_QUERY = "for f in ~/.config/cosmic/com.system76.CosmicPanel*/v1/size; do tr -d '\\n' < $f; done"
+#: The key the opacity row owns, **found by diffing** the config roots around a drag rather than guessed
+#: (10.17.90.120, run of 2026-12-24: `store keys touched ['/home/system76/.config/cosmic changed:
+#: com.system76.CosmicPanel.Panel/v1/opacity']`).  It is absent on an untouched box - 10.17.91.235 showed `100`
+#: on the row with no such file anywhere under either cosmic root - so "unset" is this control's default, and
+#: the first interaction creates the file.
+OPACITY_KEY = "com.system76.CosmicPanel.Panel/v1/opacity"
+OPACITY_QUERY = "for f in ~/.config/cosmic/com.system76.CosmicPanel*/v1/opacity; do tr -d '\\n' < $f; done"
 SIZE_LADDER = ("XS", "S", "M", "L")
 #: how far a four-stop control's disc may sit from the position its value implies, as a fraction of the
 #: groove.  Generous on purpose: the two ends have no slack to give (a stop at the end has nothing beside
@@ -63,6 +71,15 @@ VERSIONS = ("dpkg-query -W -f='${binary:Package} ${Version} ' cosmic-settings co
 
 def _size_value() -> str:
     return run_witness(SIZE_QUERY)["answer"].strip() or "(unset)"
+
+
+def _opacity_value() -> str:
+    """What the store says the panel background's opacity is, with "no such key" said out loud.
+
+    `(unset)` is a real reading and not a failure: an untouched box stores nothing for this control and draws
+    `100`, because COSMIC keeps a key only once it differs from the default.
+    """
+    return run_witness(OPACITY_QUERY)["answer"].strip() or "(unset)"
 
 
 @pytest.fixture
@@ -187,17 +204,21 @@ def test_the_panel_size_row_draws_its_handle_where_its_value_is(settings, panel_
 
 
 def test_the_opacity_row_shows_a_value_that_moves(settings, panel_page):
-    """Second slider on the same page, witnessed by the digits it prints rather than by pixels.
+    """Second slider on the same page, witnessed by the number it prints and put back afterwards.
 
-    The opacity row draws its value as text (`100`), so the cleanest witness of all is available: read the
-    number, act, read it again.  Skipped when the row cannot be read or the value cannot be moved.
+    The row prints its value as a single digit between the label and the handle - `2` before a drag and `0`
+    after it, measured on 10.17.90.120 (run `20261224T234532Z-a084c7`) - and tesseract drops lone digits, so
+    the row's OCR words are `Background opacity` with no value in them.  `slider_value` asks the model over an
+    enlarged crop of the row when OCR finds nothing, which is the tier that reads it.  The pixel read of the
+    groove is kept as the fallback witness, and it is honest about being weak here: it reported ratio 0.0 on
+    both sides of a drag that visibly moved the disc, because it found a 20 px accent blob instead of a
+    fill/groove split.
 
-    The row is scrolled to first, because on 10.17.90.120 it sits below the fold: the words read at the
-    top of the Panel page end `... Gap screen Extend panel edges to`, a row cut in half by the bottom edge
-    of the window, and the first run to look reported only "no word matching '100' was read"
-    (run `20261224T210241Z-1d67d5`).
+    It also restores, which the first version did not: that run left the panel's background at `0`, fully
+    transparent, and a lab box quietly changed by a test is how the next run's baseline stops meaning
+    anything.
     """
-    label = "100"
+    label = "Opacity"
     reveal = settings.reveal_word(label, item_id=f"{ADDED_OPACITY}.reveal")
     if not reveal["found"]:
         pytest.skip(
@@ -207,23 +228,77 @@ def test_the_opacity_row_shows_a_value_that_moves(settings, panel_page):
     row = settings._slider_band(label, item_id=ADDED_OPACITY)
     if not row.get("found"):
         pytest.skip(f"the opacity row could not be read: {row.get('note')}; words: {row.get('words')}")
-    digits = "".join(character for character in row["row_words"] if character.isdigit())
-    if not digits:
-        pytest.skip(f"the opacity row reads {row['row_words']!r} with no number in it, so its value cannot "
-                    f"be witnessed by reading it")
-    start = int(digits)
-    report = settings.slide(label, dx=-120, item_id=ADDED_OPACITY, methods=("drag", "groove-click"))
+
+    start = settings.slider_value(label, item_id=f"{ADDED_OPACITY}.value-before", band=row["band"])
+    before_config = {root: snapshot_config(root) for root in (CONFIG_ROOT, STATE_ROOT)}
+    key_before = _opacity_value()
+    pixels = settings.slider_read(label, item_id=f"{ADDED_OPACITY}.pixels-before", band=row["band"],
+                                  evidence_crop=True)
+    # The direction comes from the value, not from a habit.  The first version always dragged left, and on a
+    # row sitting at `0` - the floor this box was left at by an earlier run - nothing can move it left, which
+    # came back as "no input method changed the printed value (0 -> 0)" (run `20261224T235912Z-…`): an
+    # already-at-the-limit row reported as a control that cannot be operated.
+    at_floor = start.get("value") is not None and start["value"] <= 5
+    direction = 120 if at_floor else -120
+    report = settings.slide(label, dx=direction, item_id=ADDED_OPACITY, methods=("drag", "groove-click"))
     after_row = settings._slider_band(label, item_id=f"{ADDED_OPACITY}.after")
-    after_digits = "".join(character for character in (after_row.get("row_words") or "")
-                           if character.isdigit())
-    print(f"[slider] opacity row reads {row['row_words']!r}; after the attempt "
-          f"{after_row.get('row_words')!r}; attempts "
-          f"{[{key: attempt.get(key) for key in ('method', 'dx', 'moved')} for attempt in report.get('attempts', [])]}",
-          flush=True)
-    if not after_digits or int(after_digits) == start:
-        pytest.skip(f"no method changed the opacity row's printed value ({start} -> "
-                    f"{after_digits or 'unreadable'}); the drag verb for COSMIC sliders is unproven")
+    after = settings.slider_value(label, item_id=f"{ADDED_OPACITY}.value-after",
+                                  band=(after_row.get("band") or row["band"]))
+    if start.get("value") is not None and after.get("value") == start["value"]:
+        report = settings.slide(label, dx=-direction, item_id=f"{ADDED_OPACITY}.other-way",
+                                methods=("drag", "groove-click"))
+        after_row = settings._slider_band(label, item_id=f"{ADDED_OPACITY}.other-band")
+        after = settings.slider_value(label, item_id=f"{ADDED_OPACITY}.value-other-way",
+                                      band=(after_row.get("band") or row["band"]))
+    after_pixels = settings.slider_read(label, item_id=f"{ADDED_OPACITY}.pixels-after",
+                                        band=(after_row.get("band") or row["band"]), evidence_crop=True)
+    keys = {str(root): diff_config(before_config[root], snapshot_config(root))
+            for root in (CONFIG_ROOT, STATE_ROOT)}
+    time.sleep(0.8)          # cosmic-config writes the key asynchronously; reading it too fast reads the past
+    key_after = _opacity_value()
+    touched = sorted(f"{root} {kind}: {key}" for root, kinds in keys.items()
+                     for kind, names in kinds.items() for key in names)
+    print(f"[slider] opacity: value {start.get('value')!r} ({start.get('by')}) -> {after.get('value')!r} "
+          f"({after.get('by')}); {OPACITY_KEY} {key_before!r} -> {key_after!r}; dragged {direction} then the "
+          f"other way; pixels ratio {pixels.get('ratio')} -> {after_pixels.get('ratio')}; store keys touched "
+          f"{touched or 'none'}", flush=True)
     try:
-        assert int(after_digits) != start
+        values_moved = (start.get("value") is not None and after.get("value") is not None
+                        and start["value"] != after["value"])
+        if key_after != key_before:
+            settings.artifacts.record_item(
+                ADDED_OPACITY, status="passed",
+                summary=f"{OPACITY_KEY} moved {key_before!r} -> {key_after!r}; the row's printed value "
+                        f"{start.get('value')!r} -> {after.get('value')!r} (read by {start.get('by')} and "
+                        f"{after.get('by')}); pixels ratio {pixels.get('ratio')} -> "
+                        f"{after_pixels.get('ratio')}")
+            return
+        if values_moved and start.get("by") == "ocr" and after.get("by") == "ocr":
+            raise AssertionError(
+                f"the row's printed value moved {start['value']} -> {after['value']}, both read legibly by "
+                f"OCR, and {OPACITY_KEY} stayed at {key_after!r} - the control moves on screen and the store "
+                f"does not follow.  Store keys touched: {touched or 'none'}.")
+        pytest.skip(
+            f"nothing the harness could read as a witness moved: {OPACITY_KEY} stayed at {key_after!r}, the "
+            f"printed value read {start.get('value')!r} -> {after.get('value')!r} "
+            f"({start.get('by')} / {after.get('by')}), pixels ratio {pixels.get('ratio')} -> "
+            f"{after_pixels.get('ratio')}.  With the value only legible to the model on one side, a "
+            f"contradiction between it and the store is not assertable, so this is recorded as this test's "
+            f"limit rather than as a product finding")
     finally:
-        time.sleep(0.4)
+        if start.get("value") is not None:
+            # Three steps is a bound, not a belief: every step costs a value read (OCR first, then the model
+            # when OCR finds no number) and a handle pick, and a restore that takes ten minutes makes the suite
+            # unusable.  A restore that does not get there prints a WARNING naming where it stopped, which is
+            # the honest shape: the box's state is reported, not silently left adrift.
+            back = settings.set_slider_value(label, target=start["value"],
+                                             item_id=f"{ADDED_OPACITY}.restore", max_steps=3,
+                                             band=(after_row.get("band") or row["band"]))
+            time.sleep(0.8)
+            key_now = _opacity_value()
+            if key_now != key_before:
+                print(f"[slider] WARNING: {OPACITY_KEY} left at {key_now!r}, it was {key_before!r} before "
+                      f"this test.  It cannot always be put back exactly: on a box that stored nothing for "
+                      f"this control - which is what an untouched install looks like - the first interaction "
+                      f"creates the file, and no click removes it.  Steps taken: {back.get('steps')}",
+                      flush=True)

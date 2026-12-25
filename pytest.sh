@@ -235,6 +235,20 @@ if [[ -f "$SCRIPT_DIR/scripts/check_names.py" ]]; then
     fi
 fi
 
+# The same class of defect one level deeper: an attribute that the object's class does not define.  Three
+# reached lab boxes on 2026-12-24 (`artifacts.record_test`, `artifacts.directory`, `word.confidence`), each
+# after minutes of GUI work had been spent reaching the line.  Also printed, also not fatal.
+if [[ -f "$SCRIPT_DIR/scripts/check_attrs.py" ]]; then
+    ATTRS_LOG="${TMPDIR:-/tmp}/gui-testing-attrs.log"
+    python3 "$SCRIPT_DIR/scripts/check_attrs.py" "$SCRIPT_DIR/harness" "$SCRIPT_DIR/workflows" \
+        "$SCRIPT_DIR/tests" "$SCRIPT_DIR/probes" "$SCRIPT_DIR/conftest.py" \
+        > "$ATTRS_LOG" 2>&1 || true
+    if grep -q "defines no" "$ATTRS_LOG"; then
+        echo "WARNING: attributes read off classes that do not define them (an AttributeError waiting):" >&2
+        grep "defines no" "$ATTRS_LOG" | sed 's/^/  /' >&2
+    fi
+fi
+
 # --- Pre-grant screenshot permission on COSMIC (avoids dialog during tests) ---
 if command -v cosmic-screenshot >/dev/null 2>&1; then
     busctl --user call org.freedesktop.impl.portal.PermissionStore \

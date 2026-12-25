@@ -21,6 +21,7 @@ changed).
 """
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -48,6 +49,7 @@ from harness.gui.locate import locate
 from harness.gui.framediff import changed
 from harness.gui.ocr import (OcrUnavailable, find_phrase, ocr_line, read_words,
                          words_in_region)
+from harness.gui.set_of_mark import ask_about_sheet
 from harness.gui.slider import read_track
 from harness.screenshots import capture
 from harness.workflows.base import Workflow, WorkflowResult
@@ -1716,6 +1718,153 @@ class CosmicSettingsWorkflow(Workflow):
               f"fill {track.get('fill')} groove {track.get('groove')} ratio {track.get('ratio')} "
               f"({track.get('note') or track.get('handle_rejected', 'read')})", flush=True)
         return track
+
+    def slider_value(self, label: str, *, item_id: str, band: Sequence[int] | None = None) -> dict[str, Any]:
+        """Read the number a slider row prints, and say how it was read.
+
+        OCR first, the model second, because the thing being read is text - it just is not text this OCR
+        keeps.  Measured on 10.17.90.120 (24.04, run `20261224T234532Z-a084c7`): the Panel page's
+        `Background opacity` row prints its value as a **single digit** sitting between the label and the
+        handle, `2` before a drag and `0` after it, and tesseract drops single characters - the row's words
+        come back as `Background opacity` with no number in them at all.  The first version of that witness
+        therefore reported "the row reads 'Background opacity' with no number in it" while the frames showed
+        a legible digit, which is a perception gap presenting itself as a missing value.
+
+        The crop is enlarged before the model sees it: the band is 24 px tall and the digit about 14 of those,
+        which is the size at which OCR loses it, and a model shown the same raw pixels is not being given a
+        fairer chance than the one that already failed.
+        """
+        import cv2
+
+        row = band if band else (self._slider_band(label, item_id=item_id).get("band"))
+        frame, _ = self._shoot(item_id, "verify", "slider-value")
+        report: dict[str, Any] = {"control": label, "band": list(row) if row else None,
+                                  "value": None, "by": None}
+        if frame is None or not row:
+            report["note"] = "no frame or no row to read the value from"
+            return report
+
+        try:
+            words = words_in_region(frame, row)
+        except OcrUnavailable as error:
+            words = []
+            report["ocr_error"] = str(error)
+        digits = [word.word for word in words if word.word.strip().isdigit()]
+        report["words"] = [word.word for word in words]
+        report["digit_words"] = digits
+        if len(set(digits)) == 1:
+            report.update({"value": int(digits[0]), "by": "ocr"})
+            print(f"  [cosmic] slider {label!r} value {report['value']} read by OCR "
+                  f"(row words {report['words']!r})", flush=True)
+            return report
+        if digits:
+            # More than one number on the line, and nothing in the row says which one is the value: guessing
+            # here would look exactly like a successful read in the bundle, so the model gets the crop instead.
+            report["note"] = f"{len(set(digits))} different numbers on the row ({digits}), so OCR cannot say " \
+                             f"which one is the value - asking the model"
+
+        crop = crop_box(frame, row)
+        if crop is None or not crop.size:
+            report["note"] = "the row could not be cropped to ask the model"
+            return report
+        crop = cv2.resize(crop, (crop.shape[1] * 3, crop.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
+        path = Path(scratch_dir()) / f"slider-value-{label}-{int(time.time() * 1000)}.png".replace(" ", "_")
+        cv2.imwrite(str(path), crop)
+        raw, _detection = ask_about_sheet(
+            str(path),
+            "This is one row of a settings page, enlarged: a label, then a number, then a slider with a "
+            "round handle. Read the number that is printed between the label and the slider. Reply in two "
+            "parts: one short sentence of reasoning, then a final line exactly `ANSWER: <number>`, or "
+            "`ANSWER: NONE` if no number is printed.",
+            artifacts=self.artifacts, item_id=item_id, phase="verify", step="slider-value",
+            # One path, in one slot.  Handing the same file as both `active` and `annotated` looks harmless and
+            # is not: `save_screenshot` **moves** its source, so the first slot took the crop into the bundle and
+            # the second reported `[artifacts] SoM annotation missing` (measured on 10.17.91.235, probe run
+            # 20261224T235609Z).  This is the image the model was shown, so it belongs in the annotation slot.
+            extra={"band": list(row), "control": label, "marks": "none - the question is what number is "
+                                                                "printed, not which mark holds it",
+                   "ocr_words": report["words"], "scale": 3})
+        answer = re.search(r"answer\s*:?\s*(-?\d{1,3})\b", (raw or "").lower())
+        if answer:
+            report.update({"value": int(answer.group(1)), "by": "model", "raw": raw})
+            print(f"  [cosmic] slider {label!r} value {report['value']} read by the model (OCR read "
+                  f"{report['words']!r}, no digits)", flush=True)
+        else:
+            report["raw"] = raw
+            report["note"] = f"neither OCR nor the model read a number (reply {str(raw)[:120]!r})"
+            print(f"  [cosmic] slider {label!r}: no value read - {report['note']}", flush=True)
+        return report
+
+    def set_slider_value(self, label: str, *, target: int, item_id: str,
+                         band: Sequence[int] | None = None, max_steps: int = 6,
+                         methods: Sequence[str] = ("drag",)) -> dict[str, Any]:
+        """Bring a slider's printed value to `target`, re-reading after every drag.
+
+        Aiming at a **number** rather than at a distance is the only honest way to set these rows, because
+        nothing on the row states its range: `Background opacity` shows a bare `2` with no minimum, maximum or
+        tick labels anywhere, so a "drag 120 px left" is a guess about pixels that happen to be near the
+        handle.  Each step drags proportionally to how far the value still is from the target, clamped to the
+        groove's measured width so one step can never run off the end, and then **re-reads the row** - the
+        step is scored by the value it produced, which is also what makes a value already at its floor look
+        like what it is: the first version of the opacity test dragged left from a row sitting at `0` and
+        reported "no method moved it", when the real answer was that it cannot go below zero.
+
+        Refuses to aim blind: if the value cannot be read, every further drag is a guess and the row is left
+        where it is, with the reason in the report.
+        """
+        band_row = band if band else (self._slider_band(label, item_id=item_id).get("band"))
+        report: dict[str, Any] = {"control": label, "target": int(target), "steps": [],
+                                  "value": None, "reached": False}
+        seen: list[int] = []
+        multiplier = 2.2
+        if not band_row:
+            report["note"] = "the row could not be read, so it cannot be aimed at a value"
+            return report
+        for step in range(max_steps + 1):
+            current = self.slider_value(label, item_id=f"{item_id}.aim{step}", band=band_row)
+            report["value"] = current.get("value")
+            report["steps"].append({"step": step, "value": current.get("value"), "by": current.get("by")})
+            if current.get("value") is None:
+                report["note"] = (f"the value cannot be read ({current.get('note') or 'no answer'}), so "
+                                  f"aiming would be blind - stopping")
+                return report
+            if current["value"] == int(target):
+                report["reached"] = True
+                print(f"  [cosmic] slider {label!r} at the target {target} after {step} step(s)", flush=True)
+                return report
+            if step == max_steps:
+                break
+            distance = int(target) - current["value"]
+            width = int(band_row[2]) if len(band_row) > 2 else 220
+            # Proportional, clamped to the groove.  The 2.2 px-per-unit figure is a guess about the range and is
+            # treated as one: when a step overshoots the target, the multiplier is halved and the next step is
+            # smaller, which is what a proportional controller does when its gain is wrong.  Without that,
+            # aiming at `0` from `4` with this control oscillates indefinitely - measured on 10.17.90.120 on
+            # 2026-12-24, where the restore ping-ponged `46 -> 4 -> 46 -> 4` for all six steps.  The reason is
+            # in the drag itself: `slide`'s button-down lands wherever the handle was located, and on this
+            # control **a press jumps the value to the press point** (the run took a row at `4` to about `50`
+            # before the drag even started, because the handle pick said the groove's middle).  A wrong pick is
+            # therefore not a small error here - it sets the value, and the drag is measured from there.
+            if seen and current["value"] in seen[:-1]:
+                report["note"] = (f"the value is cycling ({sorted(set(seen))}) without reaching {target}, so "
+                                  f"each press is landing somewhere other than the handle - stopping")
+                return report
+            if report["steps"] and len(report["steps"]) >= 2:
+                previous = report["steps"][-2].get("value")
+                if previous is not None and (int(target) - previous) * distance < 0:
+                    multiplier /= 2.0
+            seen.append(current["value"])
+            dx = max(-width, min(width, int(distance * multiplier))) or (12 if distance > 0 else -12)
+            moved = self.slide(label, dx=dx, item_id=f"{item_id}.step{step}", methods=methods)
+            again = self._slider_band(label, item_id=f"{item_id}.step{step}-band")
+            if again.get("found"):
+                band_row = again["band"]
+            time.sleep(0.4)
+            report["steps"][-1].update({"dx": dx, "worked": moved.get("worked")})
+        report["note"] = (f"stopped at {report['value']!r}, wanted {target}, after {max_steps} step(s) - "
+                          f"the row's range and step size are unknown to this harness")
+        print(f"  [cosmic] slider {label!r}: {report['note']}", flush=True)
+        return report
 
     def slide(self, label: str, *, dx: int, item_id: str,
               methods: Sequence[str] = ("keyboard", "groove-click", "drag"),

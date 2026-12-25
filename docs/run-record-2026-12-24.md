@@ -240,6 +240,79 @@ runtime is legal Python, and a preflight must never be able to stop a measuremen
 **The pattern worth keeping is the first one.**  A green test's failure path is code that runs once a year,
 on the day it matters most, and this harness had never exercised any of it.
 
+## The number a slider prints, and the OCR that could not see it
+
+The Panel page's second slider, `Background opacity`, was skipped for a whole afternoon with "the row reads
+`Background opacity` with no number in it".  The frames say otherwise, and looking at them was the only way to
+find out — the crop of the row after the drag:
+
+| what the row actually draws | measured value |
+|---|---|
+| label, then a **lone digit**, then the groove with a round handle on it | `2` before the drag, `0` after it, handle moved left with it |
+
+`tesseract` drops single characters, so the row's words come back as `Background opacity` and the value is
+simply not in the text — the harness concluded the row has no printed value while holding a picture of it.
+That is a perception gap presenting itself as a missing control, which is the failure mode this project is
+built to catch.  The fix is the tier that already handles everything OCR cannot name: `slider_value` crops the
+row, **enlarges it 3x** (the band is 24 px tall and the digit about 14 of those, which is the size at which OCR
+loses it, so the model is not being shown the pixels the failed reader already had), and asks for the number in
+the same reasoning-then-`ANSWER:` form that made the pencil-icon pick parseable.
+
+Two more things came out of the frames:
+
+* **the pixel witness is real but coarse near the ends, and the number is not.**  On the untouched 26.04 box
+  the row measures `fill 253 px / groove 11 px / ratio 1.0` with the handle at x 3848, the right end; on the
+  24.04 box, dragged down to `0`, it measures `fill 20 px / groove 227 px / ratio 0.0` with the handle at
+  x 1167.  So the ratio tracks the value, and the two witnesses agree at the ends - but the first drag
+  measured `2 -> 0` and the ratio read `0.0` both times, because near the floor the handle moves by a couple of
+  pixels.  A witness that cannot resolve the values it is being asked about is why this test leads with the
+  printed number and keeps the pixels as corroboration.
+* **the row's value is not stored on an untouched box.**  The probe listed every key under both cosmic roots
+  whose name mentions `alpha`, `opacity` or `background` and found only `CosmicBackground.Dark/v1/same-on-all`
+  and `CosmicBackground/v1/wallpapers` - no opacity key at all, on a box showing `100`.  Same shape as
+  `show_seconds`: a default lives in the program, not in the store, so a test that reads the config and finds
+  nothing must read "absent" as the default and say so, and the key's name can only be found by diffing before
+  and after an interaction.
+* **the first version left the box at `0`** - a fully transparent panel - because it had no restore.  A lab box
+  quietly changed by a test makes the next run's baseline meaningless, so the test now puts the value back and
+  warns if it cannot, and `probes/panel_opacity_value.py` answers the same questions read-only, or aims the row
+  at a chosen value with `--set`.  Aiming goes through one verb, `set_slider_value`: it drags proportionally to
+  how far the value still is from the target, clamped to the row's own width, and re-reads after every move -
+  because nothing on that row states its range, and a fixed "drag 120 px left" is a guess about pixels.  The
+  first test that used a fixed direction reported "no input method changed the printed value (0 -> 0)" on a row
+  sitting at its floor: an already-at-the-limit row read as a control that cannot be operated, which is now the
+  reason the direction is chosen from the value and both directions are tried before anything is concluded.
+
+## The two things the first passes of item 33 measured, both about my tests
+
+Both halves of "toggling seconds takes effect in Settings preview and on top panel" **work on this box**.
+The evidence came out of my own skip and failure messages, which is why the tests had to be rewritten before
+the claim could be recorded:
+
+* the **preview** draws `December 24, 2026 at 3:18:36PM` with `show_seconds` true.  My assertion still
+  failed it, because `CLOCK_SECONDS` was `\b\d{1,2}:\d{2}:\d{2}\b` and `\b` after the last digit demands a
+  non-word character - the preview runs the meridiem straight into it, so `3:18:36PM` did not match.  The
+  failure message printed a clock with seconds while asserting that no seconds were shown.  Now
+  `\d{1,2}:\d{2}:\d{2}(?![\d:])`.
+* the **top panel** reads `Applications | | Dec 24, 4:01:45 PM | | | ...` with the key true.  That string is
+  in a *skip* message: the test found the box already showing seconds, declared it could not observe a
+  change, and never made one.  A test that reads a precondition instead of setting one reports what the
+  previous test did - which here was the preview test, whose own cleanup had failed because it closes the
+  pane to see the preview and then could not click a row that lives in that pane.
+
+So the same defect appeared twice in two forms: **a precondition that is trusted rather than established**.
+`_set_seconds` now (a) opens the applet's pane when its row word is not on screen, (b) clicks up to twice
+until the stored value says what was asked, and (c) reports how many clicks it took; each seconds test puts
+the key where it needs it before it looks at anything, and the preview test re-opens the pane it closed so
+its own restore can reach the row.
+
+The scroll gap closed the same afternoon.  `reveal_word("100")` reported "`'100'` was not readable after 6
+scrolls" and listed the page's bottom words as `Size Small Large Background opacity Configuration Configure
+panel applets default Reset to` - the page **had** reached its bottom and the opacity row was there.  The
+target word was the value, not the label, so the row's label `Opacity` is what is scrolled for now.  That
+list is also a small discovery of its own: the Panel page has a `Configure panel applets` link and a
+`Reset to default`, neither of which any test had read before scrolling existed.
+
 ## Item 33's control was one level deeper than the search
 
 The seconds toggle is not on the Date & time page.  It is inside **Date & time applet**, and the row's own
@@ -293,3 +366,19 @@ the sweep's list is now keys only.
 `wait_for_session.sh` printed `outputs:` with nothing after it because `cosmic-randr` paints an SGR
 escape before each name (`^[[1mHDMI-A-1^[[0m (enabled)`) and the gate grepped for a name at the start
 of the line — a healthy two-output session reporting none.
+
+`slider_value` handed the same crop to `ask_about_sheet` as both `active_image` and the annotated sheet,
+which looks like belt-and-braces and is not: `save_screenshot` **moves** its source, so the first slot took
+the file into the bundle and the second printed `[artifacts] SoM annotation missing, nothing to preserve`
+(10.17.91.235, probe run of 2026-12-24).  Nothing was actually lost, but a warning that fires on every read
+is the kind of noise that teaches everyone to ignore the archive warnings — which are the only signal that a
+run's evidence is missing.  One file goes into one slot.
+
+The same run also caught `artifacts.directory` — the attribute is `run_dir` — and the probe before it caught
+`RunArtifacts(ITEM)` where the constructor wants `(root, run_dir, manifest)` and the way to make one is
+`RunArtifacts.create(...)`.  Three attribute typos in an afternoon, none of them visible to `py_compile` or to
+the new `check_names.py`, so `scripts/check_attrs.py` now asks the next question up: when the object's class is
+defined in this repository and inferable from how it was built, does that class define the attribute being read
+off it?  It infers from three patterns only — `Cls.method(...)`, a repo function annotated `-> Word` /
+`-> list[Word]`, and a direct constructor call — stays silent about everything it cannot resolve, and is
+printed rather than fatal, for the same reason the name check is.

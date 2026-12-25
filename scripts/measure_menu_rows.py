@@ -68,7 +68,13 @@ def main(argv: list[str]) -> int:
                         help="profile to leave the machine in")
     parser.add_argument("--annotate", metavar="PNG",
                         help="also write a screenshot of the open menu with labelled grid lines")
+    parser.add_argument("--allow-concurrent", action="store_true",
+                        help="run even while a pytest.sh run holds its marker (it will see your clicks)")
     args = parser.parse_args(argv[1:])
+
+    from harness.reboot.recovery import refuse_if_suite_running
+
+    refuse_if_suite_running("measure_menu_rows", args.allow_concurrent)
 
     from harness.brightness import BrightnessHandler
     from harness.display import logical_resolution

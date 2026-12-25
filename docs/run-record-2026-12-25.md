@@ -831,7 +831,71 @@ So the checklist's "change the power profile in the panel applet" items are now 
 applet**, not through the Settings page, which was the requirement.  A full `./pytest.sh system76-power` re-run
 at this digest follows to put the CLI items and these GUI items into one bundle.
 
-## Which output a normalized click lands on is not a fact geometry can settle
+## The 26.04 full-suite run, triaged: 3 product failures, 9 of the harness's own making
+
+`./pytest.sh system76-power` on 26.04 at digest `fa1b2d32` (bundle `20261225T161001Z-41df70`, 53 items):
+**28 passed, 12 failed, 13 skipped**.  The skips are the graphics rows this applet does not have.  The
+failures split cleanly, and the evidence for the split is in the run's own log:
+
+* **Product (3):** `test_graphics_transition[hybrid_to_integrated]`, `[nvidia_to_integrated]`,
+  `[compute_to_integrated]` — `actual: compute` in each, the third time this has been witnessed on two
+  installations of 26.04.
+* **The harness (9):** `test_cli_profile_reflected` ×4 plus its aggregate, and
+  `test_gui_perf_profile_transition` ×4.  The log lines of one failing GUI item say it directly:
+
+  ```
+  [open_power_settings] src=(1707, 1067)                      <- the resolver answered the eDP this time
+  [set_power_profile_gui] clicking profile performance at (0.9627, 0.175)
+  [transition_perf_profile] CLI profile after: balanced (target=performance)
+  [detect_from_ui] attempt 0 detected: balanced
+  ```
+
+  `0.175` is the Performance row measured against a **1440 px** HDMI output; applied to a **1067 px** eDP it
+  lands between rows.  The daemon never moved, and the visual read reported the unchanged profile — a correct
+  witness of a click that missed.  Nothing here indicts the product: the same box, idle and on AC
+  (`/sys/class/power_supply/AC/online = 1`, battery 100%), applies `battery`/`performance`/`balanced` five times
+  out of five to the daemon.  So 9 of those 12 are the click-space/tray-output problem above, witnessed inside
+  the run rather than inferred after it.
+
+## Item 7's mode half: the skip was the fixture's premise, not the product
+
+Two items of the otherwise green 24.04 COSMIC run skipped with `clicking 'Dark' reported witnesses moved 0,
+config keys 0 and com.system76.CosmicTheme.Mode/v1/is_dark is still unset`.  Probed on the live box, and the
+page itself answers:
+
+```
+Desktop > Appearance
+  [switch]  Automatically switch between light and dark modes
+            Switches to light mode at next sunrise
+  Mode      ✓Dark    Light
+  Dark theme  COSMIC Dark  [Edit]  <theme cards>
+
+act('Dark')  -> False | 'Dark': witnesses moved 0, config keys 0 (hover only)   | is_dark = None
+act('Light') -> True  | 'Light': witnesses moved 0, config keys 97              | is_dark = false
+```
+
+The release default on this box is **dark with no key at all**, so "the key is unset" does not mean "clicking
+Dark will change something" - it means clicking Dark hits the already-selected button.  The test file's own
+docstring says exactly that ("clicking the already-selected mode writes nothing ... click the other one"), and
+the `mode_state` fixture wasn't following it: it clicked `Dark` to *establish* a starting mode.  Fixed: the
+fixture tries both labels and lets the witness decide which one established a mode, and its skip reason names
+both attempts.  Re-run at digest `021039da`, bundle `20261225T232624Z-11b058`: **2 passed, `Run status:
+passed`**.
+
+The re-run also exposed a quieter problem in that fixture's cleanup.  One mode click writes **~97 config keys**
+(the whole `com.system76.CosmicThemeBundle.cosmic-light.*` and `CosmicTheme.Light` families materialize), and
+the fixture deleted only `is_dark` - leaving ~96 keys behind to change what every later item's config diff on
+that box reports.  It now snapshots the tree, removes everything the establishment click created (`[cosmic]
+establishment cleanup: removed 95 config key(s) that the Light click created`), and warns about any pre-existing
+key it cannot put back.
+
+Two things recorded rather than hidden.  My own probe left that light-bundle family on the box (its config tree
+went from a couple of dozen files to 112), and a mode switch leaves the other mode's bundle behind even after
+switching back, so some of that residue is inherent to using the control at all.  It does not invalidate
+verdicts - every item diffs the tree between its own before and after - but it is why this box's tree is bigger
+than a fresh install's.  The state that matters for the tests was put back: `is_dark` is unset again, which is
+the state the box was found in.
+
 
 The same 26.04 box, the same arrangement, the same coordinate, two different results on the same day:
 
@@ -874,31 +938,3 @@ The same rule explains the 24.04 arrangement change from earlier today: the HDMI
 **frozen surface** (its clock read *Dec 28 11:35 AM* in the morning frame and *Dec 28 06:06 PM* in an evening
 one, while the eDP band kept correct time), so clicking on that output could never be witnessed at all,
 whatever the coordinates said.
-
-## The 26.04 full-suite run, triaged: 3 product failures, 9 of the harness's own making
-
-`./pytest.sh system76-power` on 26.04 at digest `fa1b2d32` (bundle `20261225T161001Z-41df70`, 53 items):
-**28 passed, 12 failed, 13 skipped**.  The skips are the graphics rows this applet does not have.  The
-failures split cleanly, and the evidence for the split is in the run's own log:
-
-* **Product (3):** `test_graphics_transition[hybrid_to_integrated]`, `[nvidia_to_integrated]`,
-  `[compute_to_integrated]` — `actual: compute` in each, the third time this has been witnessed on two
-  installations of 26.04.
-* **The harness (9):** `test_cli_profile_reflected` ×4 plus its aggregate, and
-  `test_gui_perf_profile_transition` ×4.  The log lines of one failing GUI item say it directly:
-
-  ```
-  [open_power_settings] src=(1707, 1067)                      <- the resolver answered the eDP this time
-  [set_power_profile_gui] clicking profile performance at (0.9627, 0.175)
-  [transition_perf_profile] CLI profile after: balanced (target=performance)
-  [detect_from_ui] attempt 0 detected: balanced
-  ```
-
-  `0.175` is the Performance row measured against a **1440 px** HDMI output; applied to a **1067 px** eDP it
-  lands between rows.  The daemon never moved, and the visual read reported the unchanged profile — a correct
-  witness of a click that missed.  Nothing here indicts the product: the same box, idle and on AC
-  (`/sys/class/power_supply/AC/online = 1`, battery 100%), applies `battery`/`performance`/`balanced` five times
-  out of five to the daemon.  So 9 of those 12 are the click-space/tray-output problem above, witnessed inside
-  the run rather than inferred after it.
-
-

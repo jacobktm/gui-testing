@@ -16,20 +16,89 @@ file pins the behaviour the measurement led to:
 * whatever reboot is asked for, the kernel is told to make a stall in its device
   shutdown panic instead of hanging forever;
 * the journal read the resume wrapper files into the bundle is a fixed set of
-  commands, never caller-supplied text.
+  commands, never caller-supplied text;
+* a box that is mid-run refuses a second driver's clicks, because a probe running
+  beside a suite silently corrupts that suite's verdicts.
 
 Nothing here touches a machine: the sysctl writes go to a temporary tree, the
-reboot commands are recorded instead of run, and the boot ID is a fake.
+reboot commands are recorded instead of run, the boot ID is a fake, and the run
+marker lives in a temporary directory.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from harness.reboot import helper, system
+from harness.reboot import helper, recovery, system
+
+
+class TestSuiteRunningGuard:
+    """A box that is mid-suite has to refuse a second driver's clicks.
+
+    Written because of 2026-12-25, when a manual `measure_menu_rows.py` sweep was
+    launched against 10.17.91.235 while `./pytest.sh system76-power` was running on it.
+    Both drove the same pointer and the sweep switched power profiles while the suite was
+    reading them; the suite's verdict table came out looking perfectly normal, and the
+    only honest remedy was to discard the run.  The run marker is how a box says "I am
+    busy", so the standalone click tools - preflight and the row measurer - ask for it
+    before touching the pointer.
+
+    The two directions both matter: a live run must block a probe, and a marker left by a
+    dead run or an earlier boot must never block a probe or a first run.
+    """
+
+    @pytest.fixture
+    def marker_dir(self, monkeypatch, tmp_path):
+        """Point the marker at a temporary tree with a known boot id."""
+        monkeypatch.setattr(recovery, "state_dir", lambda: tmp_path)
+        monkeypatch.setattr(recovery, "current_boot_id", lambda: "boot-a")
+        return tmp_path
+
+    def test_no_marker_means_no_run(self, marker_dir):
+        assert recovery.suite_is_running() is None
+
+    def test_a_marker_stamped_on_this_boot_blocks(self, marker_dir):
+        recovery.mark_run_active(marker_dir / "artifacts" / "run")
+        marker = recovery.suite_is_running()
+        assert marker is not None, "a live run's marker has to block a second driver"
+        assert str(marker_dir) in marker["run_dir"]
+
+    def test_a_marker_from_another_boot_does_not_block(self, marker_dir, monkeypatch):
+        """A reboot mid-run leaves the marker; only re-stamping it with the new boot id
+        makes it a live run again, and until then it must not block a probe."""
+        recovery.mark_run_active(marker_dir / "run")
+        monkeypatch.setattr(recovery, "current_boot_id", lambda: "boot-b")
+        assert recovery.suite_is_running() is None
+
+    def test_a_stale_marker_does_not_block(self, marker_dir):
+        recovery.mark_run_active(marker_dir / "run")
+        payload = recovery.run_active_payload()
+        payload["updated_epoch"] -= 24 * 3600
+        recovery.run_active_path().write_text(json.dumps(payload), encoding="utf-8")
+        assert recovery.suite_is_running() is None, "a day-old marker is a dead run"
+
+    def test_the_guard_reports_what_it_found(self, marker_dir):
+        """Refusing is only useful if the message says who is running and what to do."""
+        from harness.reboot.recovery import refuse_if_suite_running
+
+        recovery.mark_run_active(marker_dir / "artifacts" / "20261225T000000Z-abcd")
+        with pytest.raises(SystemExit) as raised:
+            refuse_if_suite_running("measure_menu_rows")
+        message = str(raised.value)
+        for needle in ("20261225T000000Z-abcd", "--allow-concurrent", "corrupts"):
+            assert needle in message, f"the refusal does not mention {needle!r}: {message}"
+
+    def test_the_guard_lets_a_free_box_through_and_can_be_overridden(self, marker_dir, capsys):
+        from harness.reboot.recovery import refuse_if_suite_running
+
+        assert refuse_if_suite_running("measure_menu_rows") is None
+        recovery.mark_run_active(marker_dir / "run")
+        assert refuse_if_suite_running("measure_menu_rows", allow=True) is None
+        assert "WARNING" in capsys.readouterr().out, "--allow-concurrent must still say what it did"
 
 
 @pytest.fixture

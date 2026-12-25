@@ -45,8 +45,11 @@ __all__ = [
     "clear_run_active",
     "current_boot_id",
     "mark_run_active",
+    "refuse_if_suite_running",
     "run_active_age_seconds",
+    "run_active_payload",
     "state_dir",
+    "suite_is_running",
 ]
 
 #: How long a run marker stays believable on elapsed time alone.  The marker is
@@ -154,6 +157,92 @@ def run_active_age_seconds() -> float | None:
         return max(0.0, time.time() - run_active_path().stat().st_mtime)
     except OSError:
         return None
+
+
+def run_active_payload() -> dict | None:
+    """The run marker's contents, or ``None`` when there is none or it is unreadable."""
+    try:
+        return json.loads(run_active_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def suite_is_running(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> dict | None:
+    """The marker of a run that is in progress *now*, or ``None``.
+
+    "Now" is the definition the boot-time recovery already uses to decide not to tear a
+    run down: stamped with this boot's id and refreshed within `max_age_min`.  A marker
+    left by a dead run, or one that has not been re-stamped since a reboot, does not
+    count, so this never blocks a first run on a fresh boot.
+
+    Standalone click-driving tools ask this before touching the pointer.  Driving the
+    pointer and switching profiles while a suite runs corrupts that suite's verdicts,
+    and there is no other way to notice afterwards: on 10.17.91.235 on 2026-12-25 an
+    ad-hoc row sweep overlapped a full-suite run on the same box, and the run - which
+    reported a normal-looking verdict table - had to be thrown away because a second
+    driver was clicking the same tray and setting profiles underneath it.
+    """
+    payload = run_active_payload()
+    if not payload:
+        return None
+    boot = current_boot_id()
+    if boot and payload.get("boot_id") != boot:
+        return None
+    updated = payload.get("updated_epoch")
+    if isinstance(updated, int) and time.time() - updated > max_age_min * 60:
+        return None
+    return payload
+
+
+def refuse_if_suite_running(what: str, allow: bool = False) -> None:
+    """Stop a click-driving tool from running on top of a suite on the same box.
+
+    Not a formality: on 2026-12-25 a manual `scripts/measure_menu_rows.py` sweep was
+    launched against 10.17.91.235 while `./pytest.sh system76-power` was running there.
+    Both drove the same pointer, the sweep switched profiles while the suite was reading
+    them, and the suite's verdict table came out looking perfectly normal - the only
+    honest remedy was to throw the run away.  A probe has no other way to notice, so it
+    asks for the run marker, which is how a live run says it is busy.
+
+    Raises ``SystemExit`` unless `allow`, in which case it only warns.
+    """
+    marker = suite_is_running()
+    if not marker:
+        return
+    age = int(time.time() - int(marker.get("updated_epoch") or 0))
+    message = (f"{what}: refusing to drive the pointer - a test run is in progress on this box "
+               f"({marker.get('run_dir')}, pid {marker.get('pid')}, marker refreshed {age}s ago). "
+               f"A second driver clicking and switching profiles underneath it corrupts that run's "
+               f"verdicts.  Wait for it to finish, or pass --allow-concurrent if you are sure the run "
+               f"is dead (its marker is stamped with boot id {marker.get('boot_id')}).")
+    if allow:
+        print(f"WARNING: {message}", flush=True)
+        return
+    raise SystemExit(message)
+    """Stop a click-driving tool from running on top of a suite on the same box.
+
+    Not a formality: on 2026-12-25 a manual `scripts/measure_menu_rows.py` sweep was
+    launched against 10.17.91.235 while `./pytest.sh system76-power` was running there.
+    Both drove the same pointer, the sweep switched profiles while the suite was reading
+    them, and the suite's verdict table came out looking perfectly normal - the only
+    honest remedy was to throw the run away.  A probe has no other way to notice, so it
+    asks for the run marker, which is how a live run says it is busy.
+
+    Raises ``SystemExit`` unless `allow`, in which case it only warns.
+    """
+    marker = suite_is_running()
+    if not marker:
+        return
+    age = int(time.time() - int(marker.get("updated_epoch") or 0))
+    message = (f"{what}: refusing to drive the pointer - a test run is in progress on this box "
+               f"({marker.get('run_dir')}, pid {marker.get('pid')}, marker refreshed {age}s ago). "
+               f"A second driver clicking and switching profiles underneath it corrupts that run's "
+               f"verdicts.  Wait for it to finish, or pass --allow-concurrent if you are sure the run "
+               f"is dead (its marker is stamped with boot id {marker.get('boot_id')}).")
+    if allow:
+        print(f"WARNING: {message}", flush=True)
+        return
+    raise SystemExit(message)
 
 
 def build_recover_script(

@@ -219,9 +219,15 @@ def main(argv: list[str]) -> int:
                         help="changed-pixel fraction that counts as a menu appearing")
     parser.add_argument("--allow-locked", action="store_true",
                         help="warn instead of failing when nothing changed")
+    parser.add_argument("--allow-concurrent", action="store_true",
+                        help="run even while a pytest.sh run holds its marker (it will see your clicks)")
     parser.add_argument("--shot-dir", default=os.environ.get("GUI_TESTING_SCRATCH") or "/tmp",
                         help="where the two probe frames go")
     args = parser.parse_args(argv[1:])
+
+    from harness.reboot.recovery import refuse_if_suite_running
+
+    refuse_if_suite_running("gui_preflight", args.allow_concurrent)
 
     from harness.display.wayland import ensure_wayland_display
     from harness.display.x11 import ensure_x_display

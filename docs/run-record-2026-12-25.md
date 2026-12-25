@@ -668,29 +668,45 @@ a failure against the source, not against a product claim:
 The checklist item validates a profile change **through the panel applet**, so re-driving it through the
 Settings page would have witnessed the wrong thing — the correction mattered, and the probe went to the tray.
 Icons have no OCR names, so the 26.04 tray was mapped by **click + frame-diff** (the same rule as every
-unnamed control): clicking each set-of-mark candidate in the tray band and measuring what menu grows.
-The box's tray band is x 3965..4243 at y~14 of the 4267x1440 frame, and the menus all anchor at frame
-x 2200..2560 — which is why crops at the right edge kept showing "no menu": the menu hangs on the *other*
-output.  Map, each entry confirmed by a changed-pixel count:
+unnamed control): clicking candidate icon points and measuring what menu grows.  The map, each entry
+confirmed by a changed-pixel count and the daemon's answer:
 
-* **battery applet, x 4108 (norm 0.9627)** — the 578 px quick menu: `Battery / Balanced / High Performance`
+* **battery applet, frame x 2463 (norm 0.9627)** — the 578 px quick menu: `Battery / Balanced / High Performance`
   rows with a check beside the current one, display and keyboard brightness sliders, a discrete-GPU notice,
   "Power & Battery settings...".  This is the applet the checklist means, and it holds exactly the three
   profiles.
-* **x 4141/4175** — a 150 px Do-Not-Disturb style menu.  **x 0.955 — where the 24.04 flavor aims (px 4075) —
-  lands next to these**: the stored clicks of the failed 26.04 run were toggling *this* menu, which is the
+* **notification, x 2497** — a 150 px Do-Not-Disturb style menu.  **x 0.955 — where the 24.04 flavor aims —
+  lands beside these**: the stored clicks of the failed 26.04 run were toggling *this* menu, which is the
   "notification panel" the bundle frames showed.  No re-measured y at that x could ever have hit a profile
   row: on this release the rows are not in that menu at all.
-* **power-button icon, x 4209/4243** — session-only menu (Settings... / Lock Screen / Log Out / three icons);
+* **power-button icon, x 2529** — session-only menu (Settings... / Lock Screen / Log Out / three icons);
   no profiles despite the name.  The SoM+model pass independently named this icon correctly.
 
-`harness/platform/popos/pop26.py` (new flavor, matches `pop-26.04`) opens the battery applet; `Coords.POP_26`
-carries the measured x and three provisional y values, and `scripts/measure_menu_rows.py` — written for
-exactly this, its docstring names 26.04 — is sweeping y 0.09..0.27 with the daemon as witness to replace them
-with band centres, the same procedure that produced POP_24's numbers.  Two hazards the map exposes for that
-sweep and for runs: this menu is **horizontally wide** (a center dismissal at (0.5, 0.5) is at frame x 2133,
-10 px left of the menu's left edge — on this layout the dismissal barely misses it), and its brightness
-sliders sit inside the sweep range, which is why the sweep saves and restores the backlight.  `locate()`'s
-verify contract was re-learned the hard way during the mapping: it must **click** (a diff-only verify can
-never pass), and `mouseto` takes normalized percentages — pixel coordinates are silently clamped to 1.0,
-which produced two "nothing opened" probes before the mechanism was read.
+The frame pixel said 2463; what made that certain was the **second geometry fact**: on this box
+`driver.click_at` normalizes against the **primary output** (the sweep resolved src=dst=(2560,1440)) while
+frames span every output (4267).  A first mapping pass read icon positions in frame pixels (tray segment at
+the right edge of each output) and clicked at frame/4267 fractions — those clicks landed on the *primary's*
+tray segment after all, which is why menus kept appearing while crops at the frame's right edge showed
+nothing: the clickable segment, and the 578 px applet menu hanging off it (frame x 2200..2560), are the
+primary's.  Frame-reading the tray of the *far* output and clicking its pixels-over-frame-width is a quiet
+half-click-space error, worth remembering for any multi-output box.
+
+`harness/platform/popos/pop26.py` (new flavor, matches `pop-26.04`) opens the battery applet at norm 0.9627,
+and `Coords.POP_26` carries the measured row bands — **Battery 0.090..0.120, Balanced 0.130..0.150, High
+Performance 0.160..0.190, dead zone 0.20+** — measured by the same daemon-witness procedure that produced
+POP_24's numbers (CLI-reset to `battery` AND `performance` per y, `system76-power profile` read back).  The
+first flavor version's provisional y values (frame reads of the opened menu) were right for two rows and in
+the dead zone for the third: the frame estimate needed the daemon sweep, exactly as POP_24's comment says.
+`scripts/measure_menu_rows.py` itself then false-failed its own gate on this box — "changed fraction 0.0001
+in (2913,13,4267,617)" while the menu was opening at x 2200..2560 in the same second — because `menu_box`
+scales the click's norm by the **frame** width and COSMIC normalizes clicks against the **primary**: the same
+class as the scale bug its docstring already records, one dimension further.  `menu_box` gained
+`click_width`, the sweep passes `src[0]`, and single-output behaviour is byte-identical.
+
+Two mechanics facts recorded while mapping, both now visible in the flavor's favour: the center dismissal at
+(0.5, 0.5) *does* close this applet (frame x 1280 after primary normalization — clear of the menu's 2200
+edge; a first scare that it sat 67 px from the menu came from comparing with frame, not click space), and a
+second click on the applet icon is a clean toggle-close.  `locate()`'s verify contract was re-learned the
+hard way during the mapping: it must **click** (a diff-only verify can never pass), and `mouseto` takes
+normalized percentages — pixel coordinates are silently clamped to 1.0, which produced two "nothing opened"
+probes before the mechanism was read.

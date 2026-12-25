@@ -22,6 +22,10 @@
 #                             stored and nothing is echoed; a box already armed takes the `sudo -n` path and
 #                             never reads stdin.  Example:
 #                               printf '%s\\n' "$PASS" | ssh box 'cd gui-testing && GUI_TESTING_SUDO_STDIN=1 ./pytest.sh --setup-only'
+#                             Do **not** add `-t` to that ssh.  This script reads stdin itself, so it needs no
+#                             terminal, and with a remote tty allocated the tty echoes the passphrase straight
+#                             back into whatever captured the session - done exactly that on 2026-12-25 and
+#                             read the box's password back in the local transcript.
 
 set -euo pipefail
 

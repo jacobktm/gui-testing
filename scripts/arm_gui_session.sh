@@ -27,7 +27,8 @@
 # Sudo: the sudoers grant may be gone (step 0 is exactly the state a finished run leaves), so step 1 takes
 # the documented `GUI_TESTING_SUDO_STDIN=1` path and expects the passphrase on **stdin** - an already
 # armed box never reads it (`sudo -n true` answers first).  After step 1 the NOPASSWD grant is back, and
-# the reboot needs no password at all.
+# the reboot needs no password at all.  Drive it over a plain `ssh` (no `-t`): the passphrase is read from
+# stdin, and a remote tty echoes it back into the calling transcript.
 #
 # Usage, on the box:
 #   printf '%s\n' <sudo-passphrase> | bash scripts/arm_gui_session.sh

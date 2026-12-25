@@ -51,25 +51,38 @@ for host in "${HOSTS[@]}"; do
 try:
     from harness.reboot.recovery import suite_is_running
 except Exception as exc:
-    print('UNKNOWN: ' + str(exc))
+    print('UNKNOWN ' + str(exc))
     raise SystemExit(0)
 marker = suite_is_running()
 if marker:
-    print(str(marker.get('run_dir', '?')))
-PY" 2>&1 || true)"
-    if [[ "$live" == UNKNOWN:* ]]; then
-        echo "   (could not ask the box whether a run is live: ${live#UNKNOWN: })"
-    elif [[ -n "$live" ]]; then
-        if [[ "$ALLOW_BUSY" == "1" ]]; then
-            echo "   WARNING: a run is in progress on this box ($live) and --allow-busy was given."
-        else
-            echo "   REFUSING to deploy: a test run is in progress on this box:" >&2
-            echo "     $live" >&2
-            echo "     Deploying now would run part of the old tree and part of the new one in one" >&2
-            echo "     bundle.  Wait for the run, or pass --allow-busy if you know it is dead." >&2
-            exit 1
-        fi
-    fi
+    print('LIVE ' + str(marker.get('run_dir', '?')))
+else:
+    print('IDLE')
+PY" 2>/dev/null || true)"
+    case "$live" in
+        LIVE\ *)
+            if [[ "$ALLOW_BUSY" == "1" ]]; then
+                echo "   WARNING: a run is in progress on this box (${live#LIVE }) and --allow-busy was given."
+            else
+                echo "   REFUSING to deploy: a test run is in progress on this box:" >&2
+                echo "     ${live#LIVE }" >&2
+                echo "     Deploying now would run part of the old tree and part of the new one in one" >&2
+                echo "     bundle.  Wait for the run, or pass --allow-busy if you know it is dead." >&2
+                exit 1
+            fi
+            ;;
+        UNKNOWN\ *)
+            echo "   (could not ask the box whether a run is live: ${live#UNKNOWN })"
+            ;;
+        IDLE) ;;
+        *)
+            # No answer at all: an unreachable or uninitialised box.  rsync below is
+            # what fails loudly in that case; inventing a busy verdict here once read
+            # "ssh: connect to host ... No route to host" as *a run in progress* and
+            # refused a deploy that could never have been the problem.
+            echo "   (no answer from the box about a live run; continuing to the copy)"
+            ;;
+    esac
 
     rsync -a -c --delete \
         --exclude '/.venv' --exclude '/artifacts' --exclude '/config.json' --exclude '/.git' \

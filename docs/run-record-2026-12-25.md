@@ -749,3 +749,38 @@ project's known **stale repaint**, not evidence: two fresh captures 3 s apart sh
 both clocks agreeing.  And the second monitor is not only a hazard: `setup_requirements` lists "the Displays
 items need a second enabled output" as an optional requirement, so this box can now run items the single-panel
 boxes could not.
+
+## The 26.04 checklist's power items, verified through the panel applet: 12 passed, 0 failed
+
+Two runs on the 26.04 box, both with the flavor's stored applet geometry (`pop-26.04`), both witnessed at the
+daemon (`system76-power profile`) and not by a screenshot:
+
+* **The stored coordinates, validated by effect** (`~/logs/pop26-validate.log`): for each of
+  `battery`/`balanced`/`performance`, the daemon was first forced to a *deliberately wrong* profile, then the
+  flavor coordinate was clicked, then the daemon was read.  All three landed on their named row — the printout
+  said `0/3` because my check compared the witness text (`Battery`) against a lowercase name; the clicks were
+  right and the comparison was wrong, and the harness's own case-normalizing witness has always handled it.
+* **`tests/system76-power/test_gui_profile.py`** (bundle `20261225T132123Z-a7f8d2`, `~/logs/gui-profile-2604.log`,
+  17 min 43 s): **1 failed, 11 passed, 12 skipped**.  The 12 skips are the graphics rows — this applet has only
+  three profile rows and no graphics section, and the flavor says so with `supports_graphics_switching()` False,
+  so on 26.04 those checklist items stay CLI-covered (where the integrated→compute finding lives), not silently
+  claimed as GUI-verified.  The single failure was not a profile item at all: it was *reading the applet back*,
+  `gui.power_profile_detect`, "could not determine active display; pass active_index explicitly", five attempts
+  in a row — `crop_active_display()` asks the window resolver where the compositor mapped a transient 10x10
+  window, and on a two-output COSMIC box that answer is unavailable.
+
+The fix follows the rule measured on both boxes today: a normalized click belongs to one output, and the tray —
+and every menu hanging off it — is drawn on the output at the **layout origin**.  `_resolve_active_index()` now
+falls back to that monitor when the window resolver says nothing, and says so on stderr so the bundle records a
+stated guess rather than a measured fact.  Re-running only that item (bundle `20261225T160416Z-949853`):
+
+```
+[capture] the window resolver found no active display; cropping monitor 0 of 2 - the output at the layout
+          origin, which is where COSMIC's panel tray and its menus are (measured 2026-12-25 on both COSMIC boxes)
+[detect_from_ui] attempt 0 detected: balanced
+1 passed in 254.77s
+```
+
+So the checklist's "change the power profile in the panel applet" items are now **verified on 26.04 through the
+applet**, not through the Settings page, which was the requirement.  A full `./pytest.sh system76-power` re-run
+at this digest follows to put the CLI items and these GUI items into one bundle.

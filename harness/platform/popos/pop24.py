@@ -25,6 +25,19 @@ class Pop24Flavor(PlatformFlavor):
         return [(Coords.OPEN[0], Coords.OPEN[1])]
 
     def get_profile_coords(self, profile: str) -> tuple[float, float] | None:
+        """Stored applet-row coordinates, as fractions of **one** output.
+
+        Measured on the box's original single-panel arrangement: one eDP at
+        3840x2400/200%, so the click space was 1920x1200 and a row's y was that
+        output's height's fraction.  On 2026-12-25 the box gained a second enabled
+        output (HDMI-A-1 1920x1080 at 0,0, eDP moved to 1920,0), and COSMIC puts a
+        normalized click - and its panel tray - on the output at the layout origin:
+        the clicks now belong to the 1920x1080 HDMI, not to the eDP these numbers
+        came from.  A y fraction measured against 1200 does not name the same row
+        against 1080, so until `scripts/measure_menu_rows.py` re-measures them on
+        the reachable output, the GUI profile items on this arrangement are
+        unmeasured rather than trusted.  See the 2026-12-25 run record.
+        """
         from harness.gui import Coords
         return Coords.POP_24.get(f"profile_{profile}")
 

@@ -198,6 +198,19 @@ def logical_resolution() -> tuple[int, int] | None:
     bundle reported a panel size that exists nowhere on the machine.  Harmless
     while both numbers are 16:10, because a same-aspect transform is the
     identity, and wrong the moment the two disagree.
+
+    On a box with more than one output, answering from `cosmic-randr` text with
+    two independent regex scans is worse than wrong, and measured on the 24.04
+    box on 2026-12-25 after a second monitor was attached: `scale_factor()` took
+    the first ``Scale:`` in the dump (200% - the eDP) and `cosmic_output_mode()`
+    took the first current-mode line (1920x1080 - the HDMI, which happened to be
+    listed first that run), so the geometry matched a mode, got divided by the
+    *other* output's scale, and ``coord_source`` reported **960x540** - a panel
+    size belonging to no output at all, feeding the aspect transform of every
+    stored coordinate in the run.  The per-output parse knows each output's own
+    scale and mode, and the resolved geometry belongs to exactly one of them, so
+    that is what answers now; the old scan-based path remains only for sessions
+    `cosmic-randr` cannot describe.
     """
     try:
         from ..gui.coords import get_display_resolution
@@ -205,6 +218,29 @@ def logical_resolution() -> tuple[int, int] | None:
         width, height = get_display_resolution()
     except Exception:
         return None
+
+    try:
+        from .randr import cosmic_randr, enabled_outputs
+
+        live = enabled_outputs(cosmic_randr())
+    except Exception:
+        live = []
+    for output in live:
+        if output.logical == (width, height):
+            # The resolver already reported logical units for this output.
+            return (width, height)
+        if output.mode and (output.mode[0], output.mode[1]) == (width, height):
+            # The resolver reported this output's physical mode: scale *this*
+            # output's own factor, which is the one the Output carries.
+            return output.logical
+    if live:
+        # cosmic-randr lists outputs but none matches the resolved geometry - a
+        # mode change between the two calls, or a resolver that looked somewhere
+        # else.  Trust the resolver: mixing two outputs' numbers is the failure
+        # measured above, and guessing is not better than reporting what one
+        # resolver actually saw.
+        return (width, height)
+
     scale = scale_factor()
     if not scale or scale == 1.0:
         return (width, height)

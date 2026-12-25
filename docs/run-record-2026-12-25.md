@@ -516,8 +516,13 @@ sink stayed put — and `restored to 27% for the sink (server agreed after 1 rea
 * the **Input volume row printed 345, 365, 385** while the source itself sat at 85–100% — pactl's source caps
   at 100%.  The input test then skipped exactly as designed (`the row reads 385, past the 100 this harness
   measured as the track's end - ... aiming would be a guess`), and the independence direction still counted,
-  because the server did move 85% -> 100%.  Whether that number is an OCR/model misread or a real page
-  behaviour is a question for a survey with no presses in it, not for a test;
+  because the server did move 85% -> 100%.  My first reading of the evidence — "the no-press survey read no
+  such number anywhere on the page" — was **wrong, an artifact of my own grep filter**: the survey had seen
+  `385` all along (x 1147, y 553, conf **70.1**), and its coordinates name the mechanism: the mic icon, itself
+  OCR'd as `&` at x 1125, fused its right edge onto the printed `85`, whose word box then begins at x 1147,
+  just left of the track at x 1185.  One low-confidence OCR word, persistent across runs and re-reads, not a
+  widget and not a product fault.  A lesson about reading logs: a filtered grep is a question with a pre-chosen
+  answer, and it nearly sent me hunting for a phantom widget instead of gating the confidence.
 * the input restore then genuinely failed to land (`restore reached=False value=75, settled=False after
   10 read(s)`) and the WARNING reported the source at 75% — a true warning about a box left wrong, again the
   behaviour the earlier fixes demanded.  Box cleanup after the batch: `pactl set-sink-volume …analog-stereo

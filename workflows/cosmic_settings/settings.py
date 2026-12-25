@@ -77,6 +77,13 @@ SIDEBAR_LABELS = {
 #: waits made the launcher drop typed characters and made windows appear after the "opened" frame.
 SETTLE = {"launcher": 1.8, "type": 2.2, "enter": 3.2, "click": 1.6, "control": 2.0, "close": 2.0}
 
+#: the lowest tesseract confidence a digit word needs to be believed as a row's printed value.  Measured on
+#: 10.17.90.120 (2026-12-25): the Input volume row printed 85 and OCR read `385` - the mic icon (`&` at x 1125)
+#: fused onto the number starting at x 1147 - at conf 70.1, while the clean value words on this page sit near
+#: 90-97.  Below this, the enlarged crop goes to the model, which read every printed number it was asked about
+#: (100, 150, 0); a wrong confident-looking value is worse than an absent one, because it aims presses.
+OCR_DIGIT_CONF = 80.0
+
 
 def _overlaps(a: Sequence[int], b: Sequence[int]) -> bool:
     """Whether two OpenCV boxes `[x, y, w, h]` overlap at all."""
@@ -1838,14 +1845,25 @@ class CosmicSettingsWorkflow(Workflow):
             words = []
             report["ocr_error"] = str(error)
         digits = [word.word for word in words if word.word.strip().isdigit()]
+        digit_confs = [word.conf for word in words if word.word.strip().isdigit()]
         report["words"] = [word.word for word in words]
         report["digit_words"] = digits
-        if len(set(digits)) == 1:
+        # A lone digit word is accepted from OCR only at a confidence worth believing, and the Input row is why.
+        # Measured on this box (sound-survey3.log and sound-vol7.log): the row printed 85 and OCR read **`385`**
+        # - the mic icon, itself OCR'd as `&` at x 1125, had its right edge fused onto the number, whose word box
+        # starts at x 1147, just left of the track at x 1185 - at conf **70.1**.  The same run read the clean
+        # `Output volume` digits fine, and the model read every printed number asked of it (100, 150, 0) on the
+        # enlarged crops, so the low-confidence number goes to the model, exactly like the no-digits case: this
+        # is the same perception gap, arriving as a wrong value instead of a missing one.
+        if len(set(digits)) == 1 and digit_confs and min(digit_confs) >= OCR_DIGIT_CONF:
             report.update({"value": int(digits[0]), "by": "ocr"})
             print(f"  [cosmic] slider {label!r} value {report['value']} read by OCR "
                   f"(row words {report['words']!r})", flush=True)
             return report
-        if digits:
+        if len(set(digits)) == 1:
+            report["note"] = (f"OCR read only {digits[0]}, but at conf {min(digit_confs):.1f}, below the "
+                              f"{OCR_DIGIT_CONF} this harness trusts a printed number at - asking the model")
+        elif digits:
             # More than one number on the line, and nothing in the row says which one is the value: guessing
             # here would look exactly like a successful read in the bundle, so the model gets the crop instead.
             report["note"] = f"{len(set(digits))} different numbers on the row ({digits}), so OCR cannot say " \
@@ -1876,7 +1894,7 @@ class CosmicSettingsWorkflow(Workflow):
         if answer:
             report.update({"value": int(answer.group(1)), "by": "model", "raw": raw})
             print(f"  [cosmic] slider {label!r} value {report['value']} read by the model (OCR read "
-                  f"{report['words']!r}, no digits)", flush=True)
+                  f"{report['words']!r})", flush=True)
         else:
             report["raw"] = raw
             report["note"] = f"neither OCR nor the model read a number (reply {str(raw)[:120]!r})"

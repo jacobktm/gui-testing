@@ -215,6 +215,33 @@ machine gets back exactly what it had before.
                                # idle/lock policy, run marker, safety net
 ```
 
+## After a Run: the Box Is Not GUI-Testable
+
+The cleanup above is correct for a machine that should go back to being an
+ordinary desktop — and that is exactly why a finished run leaves a **lab** box
+unable to run GUI tests (measured 2026-12-25, at the end of the system76-power
+CLI suite on the 26.04 box):
+
+* autologin is restored (disabled) and the sudoers rule is gone, so the next
+  boot lands at a greeter nobody can type a password into;
+* `restore_idle()` puts COSMIC's screen-off and idle-**suspend** timers back,
+  so an idle session suspends — and a suspended lab box cannot even be
+  ssh'd into. The window between the run's cleanup and that suspend is the
+  only window there is to re-arm.
+
+`scripts/arm_gui_session.sh` (run on the box, sudo passphrase on stdin) puts
+the box into a test-ready **resting state** instead: it re-arms through
+`./pytest.sh --setup-only` (which also sets keep-setup ON, so the reboot below
+does not tear that down again), sets the three `CosmicIdle` keys to `None`
+*without* saving originals — so the next run's first-wins idle save captures
+`None` and its own teardown restores `None`, and the test-ready state feeds
+itself — and reboots, because cosmic-idle reads its config at session start,
+which makes the clean session *be* the boot. `scripts/watch_and_arm_gui.sh` is
+the box-side half of the race: it waits for the run marker
+(`~/.local/share/gui-testing/run-active`) to vanish and arms immediately,
+watching the marker rather than `pgrep`, because a `pgrep` of "pytest" matches
+the watcher's own command line and waits forever.
+
 ## Which reboot a test asks for
 
 `harness.reboot.system.reboot()` walks a ladder and stops as soon as the boot ID

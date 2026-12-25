@@ -3,8 +3,10 @@
     Open a COSMIC app and a GNOME app.  When switching between Dark and Light mode, the COSMIC app
     switches immediately, and the GNOME app switches after restarting.
 
-What this file can witness, measured on 10.17.90.120 (24.04, 2026-12-22): Desktop -> **Appearance**
-offers `Mode  Dark  Light`, and clicking **Light** writes 96 config keys including
+What this file can witness, measured on 10.17.90.120 (24.04, 2026-12-22) and re-measured 2026-12-25:
+Desktop -> **Appearance** offers `Mode  ✓Dark  Light` and a switch `Automatically switch between light and
+dark modes / Switches to light mode at next sunrise`.  Clicking **Light** writes ~97 config keys (96 in
+2026-12-22, 97 in 2026-12-25: a mode switch is not one key) including
 `com.system76.CosmicTheme.Mode/v1/is_dark`, whose *stored text* is `true` or `false`.  Clicking the
 already-selected mode writes nothing, which is why the test reads the current value first and clicks
 the other one instead of assuming a default - and why this box was left in dark mode by a probe that
@@ -60,26 +62,54 @@ def mode_state(settings, appearance_page):
     Measured on 10.17.91.235 (26.04, 2026-12-22): `is_dark` is **unset** there, because nothing has
     ever touched the mode page - the first version of this test skipped both of its checks on that box.
     An unset key is a before-state a checkbox still applies to, so the fixture *creates* one by clicking
-    a mode, records that it did, and restores the box afterwards by removing the file it created.  A
+    a mode, records that it did, and restores the box afterwards by removing the files it created.  A
     box whose key already exists is left exactly as it was found.
+
+    Which mode to click cannot be assumed either, and getting this wrong is what cost the 24.04 run of
+    2026-12-25 both of this file's items: the box's release default is **dark**, the page reads
+    `Mode  ✓Dark  Light`, and clicking the selected `Dark` is a no-op the harness reports honestly as
+    `'Dark': witnesses moved 0, config keys 0 (hover only)`.  So both labels are tried and the one that
+    actually writes the key is the one used - the witness decides, not a guess about the default.
     """
+    from harness.cosmic.state import snapshot_config
+
     existed = _current_mode() != "default"
     original = _current_mode()
+    before_tree = snapshot_config(CONFIG_ROOT)
+    established_by = None
     if not existed:
-        established = settings.act("Dark", item_id=f"{ITEM}.establish",
-                                   config_roots=(CONFIG_ROOT, STATE_ROOT))
+        attempts = []
+        for label in ("Light", "Dark"):
+            established = settings.act(label, item_id=f"{ITEM}.establish",
+                                       config_roots=(CONFIG_ROOT, STATE_ROOT))
+            attempts.append(f"{label}: {established.summary}")
+            if _current_mode() != "default":
+                established_by = label
+                break
         original = _current_mode()
         if original == "default":
-            pytest.skip(
-                f"cannot establish the mode the checkbox switches from: clicking 'Dark' reported "
-                f"{established.summary} and {MODE_KEY} is still unset")
+            pytest.skip("cannot establish the mode the checkbox switches from - neither mode label "
+                        "changed anything: " + "; ".join(attempts)
+                        + f"; {MODE_KEY} is still unset. On 24.04 (2026-12-25) this was `Dark` being "
+                          f"already selected, so the second label is tried as well as the first")
     yield original
     if not existed:
-        # Back to the state this box was found in: no key at all.
-        path = Path(CONFIG_ROOT).expanduser() / MODE_KEY
-        path.unlink(missing_ok=True)
-        if path.exists():
-            print(f"[cosmic] WARNING: {path} still present after cleanup", flush=True)
+        # Back to the state this box was found in: no mode key, and none of the keys the establishment
+        # click brought with it.  Measured 2026-12-25: one mode click writes ~97 config keys, not one,
+        # and leaving those behind changes what every later item's config diff on this box reports.
+        appeared = sorted(key for key in snapshot_config(CONFIG_ROOT) if key not in before_tree)
+        for key in appeared:
+            path = Path(CONFIG_ROOT).expanduser() / key
+            path.unlink(missing_ok=True)
+            if path.exists():
+                print(f"[cosmic] WARNING: {path} still present after cleanup", flush=True)
+        changed = sorted(key for key, state in snapshot_config(CONFIG_ROOT).items()
+                         if key in before_tree and state != before_tree[key])
+        if changed:
+            print(f"[cosmic] WARNING: {len(changed)} config key(s) existed before and were rewritten; "
+                  f"left as the desktop wrote them: {', '.join(changed[:6])}", flush=True)
+        print(f"[cosmic] establishment cleanup: removed {len(appeared)} config key(s) that the "
+              f"{established_by} click created", flush=True)
 
 
 def test_switching_the_mode_changes_the_stored_value_and_repaints_the_shell(settings,

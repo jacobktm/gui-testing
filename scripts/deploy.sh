@@ -23,8 +23,54 @@ fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-for host in "$@"; do
+ALLOW_BUSY=0
+HOSTS=()
+for arg in "$@"; do
+    if [[ "$arg" == "--allow-busy" ]]; then
+        ALLOW_BUSY=1
+    else
+        HOSTS+=("$arg")
+    fi
+done
+if [[ ${#HOSTS[@]} -eq 0 ]]; then
+    echo "usage: $0 [--allow-busy] <user@host> [more hosts...]" >&2
+    exit 2
+fi
+
+for host in "${HOSTS[@]}"; do
     echo "== $host"
+
+    # Never copy code onto a box that is running a suite: the run would execute the
+    # old tree and the new one in the same bundle, and its digest would be a lie.  The
+    # box answers this question itself, through its own `recovery.suite_is_running()` -
+    # the marker rule is one idea and lives in one place, which is the same reason the
+    # digest check below runs the same module on both sides.  An older checkout without
+    # that function cannot answer, and says so instead of being assumed idle.
+    live="$(ssh -o ConnectTimeout=25 -o ConnectionAttempts=3 "$host" \
+        "cd gui-testing && python3 - <<'PY'
+try:
+    from harness.reboot.recovery import suite_is_running
+except Exception as exc:
+    print('UNKNOWN: ' + str(exc))
+    raise SystemExit(0)
+marker = suite_is_running()
+if marker:
+    print(str(marker.get('run_dir', '?')))
+PY" 2>&1 || true)"
+    if [[ "$live" == UNKNOWN:* ]]; then
+        echo "   (could not ask the box whether a run is live: ${live#UNKNOWN: })"
+    elif [[ -n "$live" ]]; then
+        if [[ "$ALLOW_BUSY" == "1" ]]; then
+            echo "   WARNING: a run is in progress on this box ($live) and --allow-busy was given."
+        else
+            echo "   REFUSING to deploy: a test run is in progress on this box:" >&2
+            echo "     $live" >&2
+            echo "     Deploying now would run part of the old tree and part of the new one in one" >&2
+            echo "     bundle.  Wait for the run, or pass --allow-busy if you know it is dead." >&2
+            exit 1
+        fi
+    fi
+
     rsync -a -c --delete \
         --exclude '/.venv' --exclude '/artifacts' --exclude '/config.json' --exclude '/.git' \
         --exclude '__pycache__' \

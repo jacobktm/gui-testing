@@ -271,16 +271,13 @@ def test_amplification_raises_the_output_row_and_the_server_agree(settings, soun
                     f"{readings['off']['row_value']!r} at {readings['off']['max_channel']}%")
     finally:
         settings.artifacts.record_item(ADDED_CEILING, metadata={"readings": readings})
-        # Both switches to their default (off), as in the switch test: this test is the one most likely to leave
-        # a switch on - it needs the sink one on mid-test - and the measured pollution (a run left
-        # `amplification_source: true` because only the sink was restored) is what a restore has to cover.
-        back_switch = _restore_switches(settings, item_id=f"{ADDED_CEILING}.restore-switch")
-        left = {w: back_switch[w] for w in ("sink", "source") if not back_switch[w]["reached"]}
-        if left:
-            stuck = {w: left[w]["state"]["value"] for w in left}
-            print(f"[sound] WARNING: left {sorted(left)} amplification at {stuck!r}, the default is off",
-                  flush=True)
-        settled = device_state("sink")
+        # The **level first**, while the switch is still on: at 150 on the 0-150 scale the row sits at its
+        # ceiling - groove gone, `track_complete: False`, the press tier refuses - but the first proportional
+        # drag brings it below the ceiling, the groove reappears, and the aim works.  Switching off first, the
+        # previous order, left a row reading 150 aimed against the 0-100 scale, and the measured result was an
+        # undershoot cascade (`wanted 40`: drags to 0, 21, 27, then a true WARNING that the box was left at 27%
+        # - sound-amp6.log, 2026-12-25).  That was this harness's scale mismatch, not the row's.
+        settled = settled_state("sink", None)
         if start_level.get("percent") is not None and settled.get("percent") is not None \
                 and abs(settled["percent"] - start_level["percent"]) > 3:
             back_level = settings.set_slider_value(OUTPUT_ROW, target=start_level["percent"],
@@ -288,8 +285,18 @@ def test_amplification_raises_the_output_row_and_the_server_agree(settings, soun
                                                    band=row["band"],
                                                    scale=AMPLIFIED_SCALE if amplification("sink")["on"]
                                                    else PLAIN_SCALE, max_steps=3)
-            settled = device_state("sink")
-            if abs(settled.get("percent", 0) - start_level["percent"]) > 3:
+            settled = settled_state("sink", start_level["percent"])
+            if settled.get("percent") is None or abs(settled["percent"] - start_level["percent"]) > 3:
                 print(f"[sound] WARNING: the sink was left at {settled.get('channels')}, it was at "
                       f"{start_level['percent']}% before this test (restore reached={back_level.get('reached')}, "
-                      f"value={back_level.get('value')!r})", flush=True)
+                      f"value={back_level.get('value')!r}, settled={settled.get('settled')} after "
+                      f"{settled.get('attempts')} read(s))", flush=True)
+        # Then the switches to their default (off): this test is the one most likely to leave a switch on - it
+        # needs the sink one on mid-test - and the measured pollution (a run left `amplification_source: true`
+        # because only the sink was restored) is what a restore has to cover.
+        back_switch = _restore_switches(settings, item_id=f"{ADDED_CEILING}.restore-switch")
+        left = {w: back_switch[w] for w in ("sink", "source") if not back_switch[w]["reached"]}
+        if left:
+            stuck = {w: left[w]["state"]["value"] for w in left}
+            print(f"[sound] WARNING: left {sorted(left)} amplification at {stuck!r}, the default is off",
+                  flush=True)

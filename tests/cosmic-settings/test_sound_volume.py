@@ -110,6 +110,29 @@ def test_the_input_volume_row_writes_the_source(settings, sound_page):
     _assert_row_writes_device(settings, INPUT_ROW, "source", item_id=ADDED_INPUT)
 
 
+def _plausible_value(settings, label: str, row: dict, *, item_id: str) -> int | None:
+    """The row's number when it sits inside the scale this harness measured — re-read once before deciding.
+
+    Measured on 2026-12-25 (sound-vol6.log): the Input row read `385` twice — row words `['&', '385',
+    'volume', 'put']`, a noise glyph fused onto the printed `85` — while the source sat at 85%, and a fresh
+    no-press survey of the identical state (sound-survey3.log) read no such number anywhere on the page.  A
+    phantom number is not aimed at: `385` became an aim of `365`, a drag cascade, a clamp at 100, and a
+    restore that never reached 85.  One re-read separates "the row really reads that" from one bad crop; when
+    both reads are out of range the answer is None — this harness has no usable reading, which is its own gap
+    and never a product verdict.
+    """
+    value = row.get("value")
+    if value is not None and SCALE[0] <= value <= SCALE[1]:
+        return value
+    if value is not None:
+        again = _row_value(settings, label, item_id=f"{item_id}.reread")
+        if again.get("value") is not None and SCALE[0] <= again["value"] <= SCALE[1]:
+            print(f"[sound] {label!r} read {value}, outside the {SCALE[0]}-{SCALE[1]} this harness measured; "
+                  f"the re-read says {again['value']} and is the one used", flush=True)
+            return again["value"]
+    return None
+
+
 def _assert_row_writes_device(settings, label: str, which: str, *, item_id: str) -> None:
     row = _row_value(settings, label, item_id=item_id)
     if not row["found"]:
@@ -118,13 +141,13 @@ def _assert_row_writes_device(settings, label: str, which: str, *, item_id: str)
     if before.get("percent") is None:
         pytest.skip(f"no witness for the default {which} on this box ({before}), so {label!r} cannot be "
                     f"checked against the device it is labelled as controlling")
-    if row["value"] is None:
-        pytest.skip(f"the {label!r} row prints no readable number ({row.get('note')}), so an aim cannot be "
-                    f"aimed at a value - the row's words are {row['row_words']!r}")
-    if row["value"] > SCALE[1]:
-        pytest.skip(f"the {label!r} row reads {row['value']}, past the {SCALE[1]} this harness measured as the "
-                    f"track's end - amplification is on and the scale needs measuring with it, so aiming would "
-                    f"be a guess")
+    value = _plausible_value(settings, label, row, item_id=item_id)
+    if value is None:
+        pytest.skip(f"the {label!r} row has no usable number inside the {SCALE[0]}-{SCALE[1]} this harness "
+                    f"measured (first read {row['value']!r}, note {row.get('note')!r}, row words "
+                    f"{row['row_words']!r}) - aiming would be a guess, and that is this harness's reading "
+                    f"gap, not the row's verdict")
+    row["value"] = value
     assert round(row["value"]) == before["percent"], (
         f"the {label!r} row reads {row['value']} while the {which} {before['name']} is at {before['percent']}% "
         f"({before['channels']}) - either the row does not show the device it is labelled as, or "
@@ -183,8 +206,16 @@ def test_the_two_volume_rows_are_independent(settings, sound_page):
         for label, row, which, other, _ in (
                 (OUTPUT_ROW, output, "sink", "source", None),
                 (INPUT_ROW, source, "source", "sink", None)):
-            if row.get("value") is None:
+            # A reading outside the measured scale is dropped, never aimed at - the `385` phantom measured in
+            # sound-vol6.log drove a whole cascade from a fused noise glyph.  One direction dropping does not
+            # drop the other; the guard after the loop decides whether anything was witnessed at all.
+            value = _plausible_value(settings, label, row, item_id=f"{ADDED_INDEPENDENCE}.{label}.value")
+            if value is None:
+                print(f"[sound] {label!r} has no usable row number for independence (read "
+                      f"{row.get('value')!r}, row words {row.get('row_words')!r}); this direction is dropped "
+                      f"rather than aimed at a guess", flush=True)
                 continue
+            row["value"] = value
             # Both devices are read **immediately before** the aim, not once at the start of the test.  The
             # first version compared the untouched device against the test's opening reading, and failed with
             # "aiming 'Input volume' also moved the sink: 60% -> 50%" when the real story was that the *previous*
@@ -220,6 +251,13 @@ def test_the_two_volume_rows_are_independent(settings, sound_page):
                 f"aiming {label!r} at {aim} also moved the {other}: it went from {other_before['percent']}% to "
                 f"{other_after['percent']}%.  The two rows are not independent, which is the second half of "
                 f"this item's claim")
+        # The floor: a direction is dropped when its row's number is unusable or a device answers nothing, so
+        # it is possible - correctly - to reach the end having aimed at nothing.  A pass would then be a lie;
+        # the skip says so, and sound-vol6.log is the cost of the alternative, aiming from a phantom `385`.
+        if not any(k.endswith(" aimed") for k in readings):
+            pytest.skip(f"independence witnessed no aim in either direction (readings: {readings}) - with both "
+                        f"directions dropped there is nothing to judge, and inventing an aim from an unusable "
+                        f"reading is the failure mode this test now refuses")
     finally:
         settings.artifacts.record_item(ADDED_INDEPENDENCE, summary=f"readings: {readings}",
                                        metadata={"readings": readings})

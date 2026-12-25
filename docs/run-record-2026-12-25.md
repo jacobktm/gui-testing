@@ -750,6 +750,22 @@ both clocks agreeing.  And the second monitor is not only a hazard: `setup_requi
 items need a second enabled output" as an optional requirement, so this box can now run items the single-panel
 boxes could not.
 
+### 33 skips that contradicted the harness's own evidence
+
+The `cosmic-settings` suite on 24.04 reported `skipped: 33, not_run: 0`, while the lines above it in the same
+log read `Screenshot OK: 3840x1200` and `changed fraction in (1295, 16, 1920, 520): 0.2147 — OK: the desktop
+responds to the harness`.  Every test skipped with one reason: `desktop is '', not COSMIC`.
+
+That is `harness/cosmic/capability.py` reading `XDG_CURRENT_DESKTOP`, which describes the environment the
+**caller** was started with — and an ssh-driven run has none.  The suite's own gate declared the box "not
+COSMIC" one line after the same run had driven its panel.  A skip that contradicts the harness's own
+measurements is a tooling gap, and it cost a full-suite re-run for the third time today; worse, the reason
+sounded like a fact about the box.  `cosmic_session_evidence()` asks the desktop instead of asking the caller:
+`pgrep -x cosmic-comp` (the `-x` lesson from `settings_running`, where `-f` once matched the harness's own ssh
+command line and made a dead window look alive), alongside the checks that already existed — a user Wayland
+socket in `/run/user/1000` and `cosmic-randr` listing enabled outputs.  The env var still counts when present;
+the problem is reported only when neither way of knowing holds.
+
 ### The frozen output, and why the click had to move to the other one
 
 "Both outputs are live" was wrong, and the correction matters.  Captures hours apart showed the **HDMI panel
@@ -814,3 +830,75 @@ stated guess rather than a measured fact.  Re-running only that item (bundle `20
 So the checklist's "change the power profile in the panel applet" items are now **verified on 26.04 through the
 applet**, not through the Settings page, which was the requirement.  A full `./pytest.sh system76-power` re-run
 at this digest follows to put the CLI items and these GUI items into one bundle.
+
+## Which output a normalized click lands on is not a fact geometry can settle
+
+The same 26.04 box, the same arrangement, the same coordinate, two different results on the same day:
+
+```
+arrangement (unchanged all day, `cosmic-randr list`):
+  HDMI-A-1  2560x1440  mode 2560x1440  scale 1    @ 0,0       frame rect (0,0)..(2560,1440)
+  eDP-1     1707x1067  mode 2560x1600  scale 1.5  @ 2560,0    frame rect (2560,0)..(4267,1067)
+  frames: 4267x1440 px = the logical union
+
+morning:    click (0.9627, 0.0097) -> battery icon at frame x 2463 on HDMI, menu at 2200..2560
+            validator 3/3 against the daemon, `test_gui_profile.py` 11 passed / 1 failed / 12 skipped
+afternoon:  same click -> icon highlight at frame 4190..4229 (**local 1643 of 1707 = 0.963**),
+            359 px menu at 3908..4267 — on the **eDP**
+            preflight: `changed fraction 0.0000 in (1747, 13, 2560, 617)` -> "the desktop did not respond"
+```
+
+Between the two, the box went through a graphics-mode cycle (`hybrid -> nvidia -> hybrid`, both witnessed) and
+a reboot with re-arming.  What COSMIC normalizes a click against evidently moved, and `cosmic-randr xwayland
+--primary HDMI-A-1` did **not** move it back — the click still drew on the eDP, while the harness's resolver
+meanwhile started reporting the eDP (1707x1067) instead of the HDMI, so the two could disagree in either
+direction.  `get_display_resolution()` itself is unstable on this box: it answered 2560x1440 in one run and
+2560x1600→1707x1067 in the next, because GDK's answer and the `cosmic-randr` fallback answer name different
+outputs.
+
+So a resolved click space is a **hypothesis**, and the harness has to test it, which is what the two tools that
+already exist are for.  What was missing was that when they refused, they refused *wrongly*: "the desktop did
+not respond" for a desktop that was answering on another screen.
+
+* `locate_effect()` (in `scripts/gui_preflight.py`, used by the measurer too) compares the before/after frames
+  once per output and says where the click's effect actually appeared, with the whole-frame fraction, so
+  "changed, but not where I looked" is now distinguishable from "changed nowhere".
+* `gui_preflight` passes that case with the mismatch stated, naming the output and pointing at
+  `measure_menu_rows.py`: the desktop is drivable, and blocking a suite whose other items do not touch the tray
+  would be the wrong remedy.
+* `measure_menu_rows` no longer refuses in that state: it measures the rows against the output the click
+  landed on and prints `measured on output: <name>`, because a band is a fraction of *that* output and the
+  stored coordinates are only valid while the tray is drawn there.
+
+The same rule explains the 24.04 arrangement change from earlier today: the HDMI output's panel band was a
+**frozen surface** (its clock read *Dec 28 11:35 AM* in the morning frame and *Dec 28 06:06 PM* in an evening
+one, while the eDP band kept correct time), so clicking on that output could never be witnessed at all,
+whatever the coordinates said.
+
+## The 26.04 full-suite run, triaged: 3 product failures, 9 of the harness's own making
+
+`./pytest.sh system76-power` on 26.04 at digest `fa1b2d32` (bundle `20261225T161001Z-41df70`, 53 items):
+**28 passed, 12 failed, 13 skipped**.  The skips are the graphics rows this applet does not have.  The
+failures split cleanly, and the evidence for the split is in the run's own log:
+
+* **Product (3):** `test_graphics_transition[hybrid_to_integrated]`, `[nvidia_to_integrated]`,
+  `[compute_to_integrated]` — `actual: compute` in each, the third time this has been witnessed on two
+  installations of 26.04.
+* **The harness (9):** `test_cli_profile_reflected` ×4 plus its aggregate, and
+  `test_gui_perf_profile_transition` ×4.  The log lines of one failing GUI item say it directly:
+
+  ```
+  [open_power_settings] src=(1707, 1067)                      <- the resolver answered the eDP this time
+  [set_power_profile_gui] clicking profile performance at (0.9627, 0.175)
+  [transition_perf_profile] CLI profile after: balanced (target=performance)
+  [detect_from_ui] attempt 0 detected: balanced
+  ```
+
+  `0.175` is the Performance row measured against a **1440 px** HDMI output; applied to a **1067 px** eDP it
+  lands between rows.  The daemon never moved, and the visual read reported the unchanged profile — a correct
+  witness of a click that missed.  Nothing here indicts the product: the same box, idle and on AC
+  (`/sys/class/power_supply/AC/online = 1`, battery 100%), applies `battery`/`performance`/`balanced` five times
+  out of five to the daemon.  So 9 of those 12 are the click-space/tray-output problem above, witnessed inside
+  the run rather than inferred after it.
+
+

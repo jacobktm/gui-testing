@@ -1423,3 +1423,50 @@ which is a sentence about the arrangement, derived from no measurement at all.  
 harness exists to prevent, one layer up.  An empty layout is now its own verdict - *no compositor session to
 ask* - with exit 2, distinct from `single output`, which is a real arrangement measured through one enabled
 connector.
+
+## The compositor does have a "put this window on that output" verb, and the first probe run that found it mis-measured it
+
+`probes/window_placement.py` on 24.04 (probe run `20261226T061428Z-a7e019`) re-read the shipped shortcut file
+rather than trusting the harness's own table of chords, and that is where the lever is:
+
+```
+(modifiers: [Super, Alt],        key: "Left"/"Down"/"Up"/"Right"): SwitchOutput(dir)
+(modifiers: [Super, Shift, Alt], key: "Left"/"Down"/"Up"/"Right"): MoveToOutput(dir)
+(modifiers: [Super, Shift],      key: "j"/"k"/"l"):               Move(Down/Up/Right)
+(modifiers: [Super],             key: "x"):                       SwapWindow
+```
+
+`MoveToOutput` is the one that moves the **window**, and it is the only cross-output lever this harness has:
+`drag()` requires both endpoints on one reachable output, because a `mouseto` pair is interpreted against a single
+output - the same rule the 695 px miss taught.  So "drag the title bar over to the other panel" is not expressible
+here at all, and the panel applet's help text (`Move window  Shift + Super + arrows`) describes `Move(...)`,
+which is not it.
+
+**The probe's own answer from that run is discarded, and it is worth being blunt about why.**  It printed
+
+```
+window [985, 10, 17, 13] on eDP-1; wanted eDP-1
+VERDICT phase E: reached eDP-1=True
+```
+
+A `17 x 13` region at `[985, 10]` is the panel's clock digits: the launch had produced no window, and a diff
+against a frame with no window in it always finds *something*.  The verdict was also a tautology - with the
+session properly armed, the settings window opened on eDP-1 by itself, so "reached eDP-1" was true before any
+press.  Two failures of the same rule, in the harness that exists to enforce it.
+
+Both are closed:
+
+* `measure_window()` refuses any changed region under `MIN_WINDOW_AREA_PX` (100 000 px; the settings window
+  measures about `1057 x 797`, ≈841 k px) and reports the region it turned down, so the reader sees the offender;
+* phase E now moves the window **away** to the other output and then back, so the chord is exercised in a
+  direction where being wrong is detectable, and both legs go through the workflow's
+  `move_window_to_output` - one implementation of the measurement, not two.
+
+The chord is wired into `open_settings`: when the window lands on an output this harness reads badly, it presses
+`MoveToOutput` **once**, re-measures the box, and repeats only if that press moved something; two presses that
+change nothing stop it, because a chord that does not move a window once will not move it six times.  Every press
+is recorded in `placement.move` with the box that followed it, and the session summary says which output the
+window ended on and how it got there.  Eight pins in `tests/test_display_randr.py` cover the direction chooser
+(Left for `[2353, 131, 1057, 797]`, Right for `[431, 161, 1059, 798]` - the two boxes this page has actually
+measured - Down for a vertical arrangement), the chord map being Super+Shift+Alt and not Super+Alt (which is
+`SwitchOutput`, i.e. focus), the 17x13 rejection, and the "stops when it is not moving" rule.

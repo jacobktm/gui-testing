@@ -1586,17 +1586,32 @@ class CosmicSettingsWorkflow(Workflow):
         heights = (height,) if height else PANEL_BAND_HEIGHTS
         readings: list[dict[str, Any]] = []
         crops: dict[tuple[str, int], tuple[Any, list[int]]] = {}
-        for target in targets:
-            for band_height in heights:
-                strip, box = self.strip_snapshot(edge=edge, item_id=item_id, height=band_height,
-                                                 output=target.name)
-                if strip is None or box is None or strip.size == 0:
-                    continue
-                crops[(target.name, band_height)] = (strip, box)
-                text = ocr_line(strip, [0, 0, box[2], box[3]]) or ""
-                readings.append({"output": target.name, "box": box, "height": band_height,
-                                 "edge": edge, "scale": target.scale, "text": text,
-                                 "characters": len(text), "how": "ocr"})
+        # OCR on this surface is bimodal, not absent, so the crop set is taken twice if the first pass read no
+        # clock.  Measured on 26.04: the same output at the same 40 px band produced
+        #     'Workspaces Applications Dec 25, 10:30PM'   (52 characters, plausible, bundle 20261226T052609Z)
+        # and, from a different capture of the same strip,
+        #     'I ea ae eee'  /  ''  /  'eee'              (11 / 0 / 3 characters, bundle 20261226T015320Z)
+        # with the underlying pixels plainly legible in both.  A second capture costs about two seconds; the
+        # model fallback below costs tens, so it is the second net rather than the first.
+        for attempt in (1, 2):
+            readings, crops = [], {}
+            for target in targets:
+                for band_height in heights:
+                    strip, box = self.strip_snapshot(edge=edge, item_id=item_id, height=band_height,
+                                                     output=target.name)
+                    if strip is None or box is None or strip.size == 0:
+                        continue
+                    crops[(target.name, band_height)] = (strip, box)
+                    text = ocr_line(strip, [0, 0, box[2], box[3]]) or ""
+                    readings.append({"output": target.name, "box": box, "height": band_height,
+                                     "edge": edge, "scale": target.scale, "text": text,
+                                     "characters": len(text), "how": "ocr", "capture": attempt})
+            if any(CLOCK_TOKEN.search(reading["text"]) for reading in readings):
+                break
+            if attempt == 1:
+                print(f"  [band] no clock in any {edge} band read "
+                      f"({[r['text'][:24] for r in readings]}); re-capturing once before asking the model",
+                      flush=True)
         if not readings:
             return {"text": None, "note": "no strip could be cropped from any enabled output"}
         if model_fallback and not any(CLOCK_TOKEN.search(reading["text"]) for reading in readings):

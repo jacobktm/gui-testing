@@ -67,6 +67,7 @@ class ReportWriter:
         try:
             results = run.manifest.metadata.get("pytest_results") or {}
             not_run = run.manifest.metadata.get("pytest_not_run") or []
+            deselected = run.manifest.metadata.get("pytest_deselected") or []
 
             lines = []
             lines.append("=" * 60)
@@ -85,11 +86,20 @@ class ReportWriter:
                 for verdict in results.values():
                     counts[verdict] = counts.get(verdict, 0) + 1
                 counts["not_run"] = len(not_run)
+                if deselected:
+                    counts["deselected"] = len(deselected)
                 counts["total"] = len(results) + len(not_run)
                 lines.append("Pytest summary:")
-                for key in ("passed", "failed", "error", "skipped", "not_run", "total"):
+                for key in ("passed", "failed", "error", "skipped", "not_run", "deselected", "total"):
                     if key in counts:
                         lines.append(f"  {key}: {counts[key]}")
+                if deselected:
+                    # Read the other way, this line is a false alarm: 2026-12-26 a focused 26.04 run
+                    # (`-k "top_panel_clock or ... or amplification"`) reported `not_run: 29` for the items
+                    # its own command line had excluded, and `Run status: unknown` followed from that.
+                    # `not_run` is the truncation signal, so a caller's `-k` is named here as its own thing.
+                    lines.append(f"  note: {len(deselected)} collected item(s) were deselected by the caller's "
+                                 f"filter and are not counted as not_run")
                 lines.append("")
                 lines.append("Pytest results:")
                 for nodeid, verdict in results.items():

@@ -80,6 +80,120 @@ class TestWhichReadingWins:
             "as a legible time")
 
 
+class TestBandReadingRetriesBeforeItGivesUp:
+    """A band read goes capture -> re-capture -> model, in that order, and never further.
+
+    The order is a cost decision made on measured numbers.  OCR of this surface is **bimodal**, not absent: on
+    26.04 the same output at the same 40 px band gave
+
+        'Workspaces Applications Dec 25, 10:30PM'   (52 characters, bundle 20261226T052609Z)
+        'I ea ae eee'                               (11 characters, bundle 20261226T015320Z)
+
+    with pixels that are plainly legible in both.  A second capture costs about two seconds and fixes most of
+    that; a model call costs tens of seconds, so it is the second net rather than the first.
+    """
+
+    @staticmethod
+    def _workflow():
+        """A workflow with no screen: the crops come from a stub, and so does the model read."""
+        from types import SimpleNamespace
+
+        from harness.display.randr import Output
+        from workflows.cosmic_settings import settings as settings_module
+
+        workflow = settings_module.CosmicSettingsWorkflow(artifacts=None)
+        workflow.outputs = [Output(name="HDMI-A-1", enabled=True, position=(0, 0), scale=1.0,
+                                   mode=(2560, 1440, 60.0), xwayland_primary=True)]
+        calls = {"captures": 0, "model": 0}
+
+        def fake_strip(*, edge="top", item_id=None, height=40, output=None):
+            calls["captures"] += 1
+            # `.size` is checked by `panel_band` (an empty crop is not a crop), so the stub is an object with
+            # that attribute rather than a list of rows.
+            return SimpleNamespace(size=(2560, height), getpixel=lambda xy: 0), [0, 0, 2560, height]
+
+        def fake_model(*, crops, edge, item_id):
+            calls["model"] += 1
+            if not fake_model.text:
+                return None
+            return {"output": "HDMI-A-1", "box": [0, 0, 2560, 72], "height": 72, "edge": edge,
+                    "scale": None, "text": fake_model.text, "characters": len(fake_model.text),
+                    "how": "model"}
+
+        fake_model.text = None
+        workflow.strip_snapshot = fake_strip
+        workflow._band_with_model = fake_model
+        return workflow, calls, settings_module
+
+    def test_a_legible_first_capture_is_not_repeated(self, monkeypatch):
+        workflow, calls, settings_module = self._workflow()
+        monkeypatch.setattr(settings_module, "ocr_line",
+                            lambda canvas, box, **kw: "Workspaces Applications Dec 25, 10:30PM")
+        monkeypatch.setattr(settings_module, "read_words", lambda canvas, **kw: [])
+        band = workflow.panel_band(item_id="x", model_fallback=True)
+        assert band["plausible_clock"] is True
+        assert calls["captures"] == len(settings_module.PANEL_BAND_HEIGHTS), (
+            "one capture per band height: a strip that already reads as a clock must not cost a second frame set")
+        assert calls["model"] == 0
+
+    def test_a_noisy_capture_is_taken_again_before_the_model(self, monkeypatch):
+        workflow, calls, settings_module = self._workflow()
+        heights = len(settings_module.PANEL_BAND_HEIGHTS)
+        seen = {"n": 0}
+
+        def ocr(canvas, box, **kw):
+            seen["n"] += 1
+            # The second pass reads it: that is the bimodality measured on the box.
+            return "I ea ae eee" if seen["n"] <= heights else "Dec 25, 10:30PM"
+
+        monkeypatch.setattr(settings_module, "ocr_line", ocr)
+        monkeypatch.setattr(settings_module, "read_words", lambda canvas, **kw: [])
+        band = workflow.panel_band(item_id="x", model_fallback=True)
+        assert band["plausible_clock"] is True, "the re-capture is what saved this reading"
+        assert calls["model"] == 0, "the model is the second net, not the first"
+        assert calls["captures"] == 2 * heights
+
+    def test_two_noisy_captures_ask_the_model_once(self, monkeypatch):
+        workflow, calls, settings_module = self._workflow()
+        monkeypatch.setattr(settings_module, "ocr_line", lambda canvas, box, **kw: "I ea ae eee")
+        monkeypatch.setattr(settings_module, "read_words", lambda canvas, **kw: [])
+        workflow._band_with_model.text = "Dec 25, 7:58 PM"
+        band = workflow.panel_band(item_id="x", model_fallback=True)
+        assert calls["model"] == 1, "one question about the strip, not one per band height"
+        assert band["how"] == "model" and band["plausible_clock"] is True
+        assert band["text"] == "Dec 25, 7:58 PM"
+
+    def test_nothing_legible_anywhere_reports_the_gap(self, monkeypatch):
+        workflow, calls, settings_module = self._workflow()
+        monkeypatch.setattr(settings_module, "ocr_line", lambda canvas, box, **kw: "I ea ae eee")
+        monkeypatch.setattr(settings_module, "read_words", lambda canvas, **kw: [])
+        band = workflow.panel_band(item_id="x", model_fallback=True)
+        assert calls["model"] == 1, "the model is asked once the captures have failed, then not again"
+        assert band["plausible_clock"] is False
+        assert band["how"] == "ocr", (
+            "the best of a set of noise readings is still what gets reported, with the note: a caller needs "
+            "to see what was tried before something skipped")
+
+    def test_the_model_is_not_asked_for_a_geometry_only_read(self, monkeypatch):
+        """`model_fallback` defaults off: the slider and auto-hide items measure the strip, not its words."""
+        workflow, calls, settings_module = self._workflow()
+        monkeypatch.setattr(settings_module, "ocr_line", lambda canvas, box, **kw: "eee")
+        monkeypatch.setattr(settings_module, "read_words", lambda canvas, **kw: [])
+        band = workflow.panel_band(item_id="x")
+        assert calls["model"] == 0, (
+            "a failed text read costs those items nothing, and the two calls per item that would fix it are "
+            "tens of seconds each")
+        assert band["plausible_clock"] is False
+
+    def test_a_strip_no_crop_can_produce_is_not_a_reading(self, monkeypatch):
+        workflow, calls, settings_module = self._workflow()
+        workflow.strip_snapshot = lambda **kw: (None, None)
+        monkeypatch.setattr(settings_module, "ocr_line", lambda canvas, box, **kw: "Dec 25, 7:58 PM")
+        band = workflow.panel_band(item_id="x", model_fallback=True)
+        assert band.get("text") is None
+        assert calls["model"] == 0, "there is nothing to ask a model about"
+
+
 class TestTranscriptionAnswer:
     def test_the_text_marker_is_read_and_the_reasoning_is_not(self):
         raw = "The panel shows a date and a time in the middle.\nTEXT: Dec 25, 7:58 PM"

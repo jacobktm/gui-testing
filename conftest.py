@@ -309,11 +309,14 @@ def _finalize_run(config) -> None:
     if not collected:
         collected = list(run.manifest.metadata.get("pytest_collected") or [])
     not_run = [nodeid for nodeid in collected if nodeid not in results]
+    deselected = list(getattr(config, "_gui_deselected_nodeids", []))
 
     counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
     for verdict in results.values():
         counts[verdict] = counts.get(verdict, 0) + 1
     counts["not_run"] = len(not_run)
+    if deselected:
+        counts["deselected"] = len(deselected)
     unresolved = _resolve_item_statuses(run, results)
     unknown_items = sum(
         1 for entry in run.manifest.tests
@@ -332,6 +335,7 @@ def _finalize_run(config) -> None:
 
     run.manifest.metadata["pytest_results"] = results
     run.manifest.metadata["pytest_not_run"] = not_run
+    run.manifest.metadata["pytest_deselected"] = deselected
     if unresolved:
         # Named rather than counted: "the run is unknown because these items have
         # no verdict behind them" is actionable, "there are 3 unknowns" is not.
@@ -467,6 +471,9 @@ def pytest_configure(config):
     # the input to test_report.txt and the run status.
     config._gui_pytest_results = {}
     config._gui_collected_nodeids = []
+    # What `-k`/`-m` removed from the selection: recorded apart from the shortfall so a focused run's
+    # report does not read like a truncated one (see `pytest_collection_finish`).
+    config._gui_deselected_nodeids = []
 
 
 def pytest_collection_modifyitems(config, items):
@@ -546,8 +553,21 @@ def pytest_collection_modifyitems(config, items):
 
 
 def pytest_collection_finish(session):
-    """Prepare autologin + resume iff a reboot test will actually execute."""
+    """Record what will really execute, then prepare autologin + resume iff a reboot test will."""
     config = session.config
+    # `-k`/`-m` deselection happens in pytest's own `collection_modifyitems` hookwrapper, which runs
+    # *after* the one above, so `session.items` here is the selection that will actually execute.  The
+    # distinction is the report's, not a detail: `not_run` exists to catch a run cut short by a boot
+    # that never came back, and a focused run asks for a subset on purpose.  Measured 2026-12-26 on
+    # 10.17.91.235, `./pytest.sh cosmic-settings -k "top_panel_clock or ... or amplification"`:
+    # 4 items ran clean and the report said `passed: 4, not_run: 29, total: 33`, `Run status: unknown` -
+    # the 29 deselections were listed as un-run work, which is exactly what that field is supposed to
+    # mean when something went wrong.  So the shortfall and the caller's choice are recorded apart.
+    selected = {item.nodeid for item in session.items}
+    config._gui_deselected_nodeids = [
+        nodeid for nodeid in config._gui_collected_nodeids if nodeid not in selected
+    ]
+    config._gui_collected_nodeids = [item.nodeid for item in session.items]
     if getattr(config.option, "collectonly", False):
         return
     will_reboot = bool(config._gui_reboot_items)
@@ -569,6 +589,7 @@ def pytest_collection_finish(session):
     # switchable-graphics run needs spelled out.
     try:
         run.manifest.metadata["pytest_collected"] = list(getattr(config, "_gui_collected_nodeids", []))
+        run.manifest.metadata["pytest_deselected"] = list(getattr(config, "_gui_deselected_nodeids", []))
         run._save()
     except Exception as error:
         print(f"GUI testing: could not record collection: {error}", flush=True)

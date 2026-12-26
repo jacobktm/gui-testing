@@ -36,6 +36,10 @@ import pytest
 
 from harness.reboot import helper, recovery, system
 
+#: A run directory for the generated-script builders below: the paths only have to be
+#: plausible, because these tests never touch a filesystem outside a temporary tree.
+RUN_DIR = Path("/home/tester/gui-testing/artifacts/EXAMPLE-RUN")
+
 
 class TestSuiteRunningGuard:
     """A box that is mid-suite has to refuse a second driver's clicks.

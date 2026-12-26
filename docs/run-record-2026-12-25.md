@@ -1566,3 +1566,62 @@ Both halves are now closed:
 Worth keeping the good part of this: three separate guards worked on that day - the GUI preflight refused a
 sessionless run, `pytest.sh`'s busy-check refused to race a live suite, and a bare `pytest` armed nothing.  The
 errors that cost time today were all in the layer I write by hand in a shell.
+
+## 26.04's full COSMIC suite: 29 passed / 4 skipped / 0 failed — and the skip that was my aim, not the desktop's
+
+Bundle `20261226T064413Z-d3e102` (digest `4f83a564`, one enabled output: HDMI-A-1 2560x1440 @0,0 scale 1):
+
+```
+passed: 29   skipped: 4   not_run: 0   total: 33   Run status: passed
+```
+
+The four time-format items and both amplification items that had failed at the previous digest are green, and the
+session's placement record reads `[752, 196, 1053, 793] on HDMI-A-1, launches 1`.  The four skips are two
+`test_display_rearrange` halves (`item 17 needs a second display plugged in; this box reports {'HDMI-A-1': (0, 0)}`
+— expected on a deliberately single-output box, and that coverage passes on 24.04) and both `Device name` edit
+items.
+
+**Those two were my aim, and the evidence for that was archived by the item itself.**  I fetched the annotated
+set-of-mark sheet the item had saved and looked at it: the edit pencil is plainly drawn.  Lining the numbers up:
+
+```
+band searched     [1723, 343, 82, 36]
+pencil ink        x 1701-1731, y 327-357
+all nine aims     y = 361,  x = 1749-1819
+```
+
+The band started **22 px right of the icon's left edge** and 16 px below its top, and every aim was 4-34 px below
+the ink.  Two independent causes:
+
+* the band's left edge came from the value word's box (`value right + 8` = 1723) and on this arrangement that box
+  reaches **past** the icon, so the band began inside it.  The segmentation had nothing to offer — round 0
+  recorded `candidates: []` — so the run fell back to points 24-120 px in from the row's right edge, all of them to
+  the right of the pencil;
+* every aim used the text line's mid-y (361), while the icon's ink sits **above** the text line.
+
+What made the skip look like a product problem was my wording, not the data: the reason read `typing never repainted
+the row (best 21319 px, needs 250)`, a sentence contradicting its own numbers.  Those candidates *did* repaint the
+row band eighty times over the floor; what rejected them was the page guard, because the page changed under the
+keystrokes — the search field, exactly the failure this row is known for.  `edit_row` now reports the two outcomes
+apart, naming the guard that vanished.
+
+The fixes, in order of how much they buy:
+
+1. `_affordance_band`: left edge is `min(value right + 8, right edge - AFFORDANCE_REACH_PX)` with the reach
+   measured on both arrangements (74-104 px on 26.04 at 2560x1440, 170-225 px on 24.04 at scale 2), and one icon
+   height above and below the text.  For this row that is `[1545, 320, 260, 54]` — the icon is inside it on both
+   axes.
+2. `_ink_runs` reports the vertical centre of its **own ink** (`top`/`bottom`/`y`), because the model's marks were
+   close but low: it answered `red (1703, 369)` and `green (1780, 365)` for an icon at y 327-357 — x right, y
+   12-38 px low, which is as precise as a mark on a scaled sheet can be.  Pixels get the last word.
+3. `snap_point` moves any aim that lands near ink onto that ink's centre, and every attempt records `proposed_as`
+   and `snapped_to_ink`, so the bundle holds both numbers instead of only the click.
+
+Also from that bundle: the panel-band retry was asking the **dock** for a clock, six times
+(`no clock in any bottom band read (['ony es it'])`).  The bimodality that motivated the retry is a property of the
+panel; the dock draws icons and its items are verified in pixels.  One criterion now serves both the re-capture and
+the model fallback (`_band_needs_another_look(readings, edge=…)`), so they cannot disagree about whether to pay.
+
+Ten pins in `tests/test_row_affordance.py` restate the old band as a non-overlap assertion, pin the measured row
+against the pencil's box, pin the value-word mistake directly, and show that a band starting below the icon finds no
+icon — the detector was never the problem, its window was.

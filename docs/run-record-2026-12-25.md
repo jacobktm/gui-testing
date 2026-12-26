@@ -1065,3 +1065,49 @@ Two things came out of it anyway:
   `suite_is_running()` now also requires the recorded pid to exist in `/proc`.  Measured with
   a reaped child in `tests/test_reboot_ladder.py`.  A killed run stops blocking within the
   same instant it stops being a run, instead of for the next 90 minutes.
+
+## The clean 26.04 run on one output: 37 passed, 3 failed, and the nine were indeed the harness's
+
+`./pytest.sh system76-power` on 26.04 at digest `c87129ab`, single enabled output (HDMI-A-1 2560x1440 scale 1,
+`eDP-1` disabled), nothing else driving the box: bundle `20261226T000157Z-6a6f54`, **37 passed, 3 failed, 13
+skipped, `not_run: 0`** over 53 items, one boot.
+
+Everything the applet is responsible for is green inside the full suite this time:
+
+```
+[PASSED] test_gui_perf_profile_transition[balanced_to_battery]     [PASSED] test_gui_perf_profile_transition[battery_to_performance]
+[PASSED] test_gui_perf_profile_transition[performance_to_battery]  [PASSED] test_gui_perf_profile_transition[battery_to_balanced]
+[PASSED] test_gui_perf_profile_transition[balanced_to_performance] [PASSED] test_gui_perf_profile_transition[performance_to_balanced]
+[PASSED] test_open_power_settings  [PASSED] test_detect_power_profile  [PASSED] test_cli_profile_change_reflected_in_extension
+[PASSED] test_cli_profile_reflected[battery_to_balanced]  [PASSED] test_cli_profile_reflected[balanced_to_performance]
+[PASSED] test_cli_profile_reflected[performance_to_balanced]  ...
+```
+
+That is the confirmation the earlier triage could only argue: the nine failures that run's predecessor had
+(`cli.profile_reflected.*` and the GUI transitions) were the click-space/output mismatch, not the product, and
+they disappear when the box has one output.  The 13 skips are the GUI graphics rows this applet does not draw
+(`supports_graphics_switching()` is False on 26.04, so those items stay CLI-covered rather than claimed as
+GUI-verified).
+
+**The three that remain are the product, and this run states the finding more sharply than the previous ones
+did.**  For each of `hybrid_to_integrated`, `nvidia_to_integrated` and `compute_to_integrated` the bundle holds:
+
+```
+[load_persisted_state] ... {'kind': 'graphics_transition', 'phase': 'rebooting',
+                             'source': 'hybrid', 'target': 'integrated', 'current': 'integrated', ...}
+verify: current='compute' target='integrated' match=False
+```
+
+So the switch to integrated is **accepted and read back as integrated before the reboot**, and the machine comes
+up in **compute**.  It is not that the request is refused; it is that the choice does not survive the boot it
+requires.  Fourth corroboration now (two installations, and this one with the two-output geometry variables
+removed from the picture entirely), and the transitions that do not end in integrated all pass in the same run:
+`integrated_to_hybrid` restores `current: 'hybrid'`, `integrated_to_nvidia` restores `current: 'nvidia'`.
+
+Two refusals worth recording because both were right.  Arming this box immediately after the run answered
+`Refusing: a pytest run is live on this machine` - the suite triggers its own **final cleanup reboot** after it
+writes the report, so the teardown and my arming were about to race the same autologin and idle keys.  And on
+24.04 the new busy-check refused twice over a marker that a **stale resume unit** had just stamped by replaying a
+finished run; that one was a ghost, and the resume wrapper now refuses to replay a bundle with no `reboot-marker`
+(see the entry above).  A guard that blocks real collisions and ghosts alike still has to be able to tell them
+apart, which is what `reboot-marker`, the boot id and the recorded pid are for.

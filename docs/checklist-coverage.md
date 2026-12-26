@@ -122,7 +122,16 @@ why `recovery.suite_is_running()` now stands in front of `pytest.sh`, the prefli
 `deploy.sh`.  On this box the applet items need **one enabled output** (HDMI-A-1 at scale 1, `cosmic-randr
 disable eDP-1`): with two, which output COSMIC normalizes a normalized click against moved between sessions, and
 the applet's rows are not the same geometry on the 1.5x panel - a sweep of y 0.08..0.30 there found **no row at
-all**.  See `docs/run-record-2026-12-25.md` |
+all**.  See `docs/run-record-2026-12-25.md`.  **Then clean, on that arrangement:** run
+`20261226T000157Z-6a6f54` at digest `c87129ab` - **37 passed, 3 failed, 13 skipped, `not_run: 0`** over 53 items,
+one boot.  Every applet item passed in the full suite, including all six
+`test_gui_perf_profile_transition` halves and `test_cli_profile_change_reflected_in_extension`, so the nine
+failures that run's predecessor had from the click-space/output mismatch are gone - which is the confirmation
+that they were the harness's, not the product's.  The three that remain are the product finding, witnessed three
+times over in the same run: `verify: current='compute' target='integrated' match=False` for
+`hybrid_to_integrated`, `nvidia_to_integrated` and `compute_to_integrated`, with the pre-reboot persisted state
+reading `'phase': 'rebooting', 'current': 'integrated'` - the transition is **accepted and read back before the
+reboot**, and the box comes up in compute. |
 
 The 26.04 failure is the same fault as the 24.04 one, so the two runs corroborate
 each other rather than adding a second problem: `docs/cosmic-platform.md` carries the

@@ -159,3 +159,59 @@ def test_the_report_records_what_the_clicks_were_computed_against():
                                                                        "eDP-1": 1.5}
     assert layout_report(outputs, (1920, 1080))["frame_matches_layout"] is False, \
         "a frame that disagrees with the layout is the visible form of a silent mis-aim"
+
+
+class TestWhichOutputTheHarnessWantsItsWindowOn:
+    """`_readable_output` — the choice that decided six skips on 24.04.
+
+    Measured on 10.17.90.120, same box, same arrangement, two runs of the same 33 items:
+    `20261225T215842Z-a86baa` (settings window on eDP-1, scale 2) 31 passed / 2 skipped / 0 failed, and
+    `20261226T015444Z-ad7887` (the same window at `[2353, 131, 1057, 797]`, on HDMI-A-1, scale 1) 25 passed /
+    6 skipped.  Nothing on the box changed.  COSMIC chose a different output for the new window, and at scale 1
+    its text sits at the floor where this harness's OCR stops reading (the panel band measured it: 13 px text
+    OCRs to noise) while `_click_frame` refuses aims on the output the compositor does not normalise `mouseto`
+    against.  So the workflow asks for the output that draws text largest, and `open_settings` re-opens until it
+    gets it - which means the choice needs pinning, because a wrong pick here looks like six product regressions.
+    """
+
+    @staticmethod
+    def _workflow(outputs):
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        workflow.outputs = outputs
+        return workflow
+
+    def test_the_scale_2_panel_wins_on_the_2404_arrangement(self):
+        workflow = self._workflow(parse_outputs(RANDR_2404))
+        wanted = workflow._readable_output()
+        assert wanted is not None and wanted.name == "eDP-1", (
+            "eDP-1 is at 200% on this box: the run whose window opened on HDMI-A-1 at 100% is the one that "
+            "lost six items to unreadable text and unreachable aims")
+
+    def test_a_single_output_box_makes_no_choice_and_launches_once(self):
+        """26.04 runs one enabled output for the power applet: there is nothing to re-roll for."""
+        single = parse_outputs(RANDR_2604.replace(
+            "HDMI-A-1\x1b[0m \x1b[1;32m(enabled)", "HDMI-A-1\x1b[0m \x1b[1;31m(disabled)"))
+        workflow = self._workflow(single)
+        assert workflow._readable_output() is None, (
+            "None means 'no preference to enforce', which is what keeps a single-output box to one launch")
+
+    def test_a_disabled_output_is_never_the_one_asked_for(self):
+        disabled = parse_outputs(RANDR_2404.replace(
+            "eDP-1\x1b[0m \x1b[1;32m(enabled)", "eDP-1\x1b[0m \x1b[1;31m(disabled)"))
+        workflow = self._workflow(disabled)
+        wanted = workflow._readable_output()
+        assert wanted is not None and wanted.name == "HDMI-A-1", (
+            "a scale-2 connector that is off draws no text at all")
+
+    def test_at_equal_scale_the_larger_panel_wins(self):
+        from harness.display.randr import Output
+
+        tied = [Output(name="SMALL", enabled=True, position=(0, 0), scale=1.0,
+                       mode=(1280, 720, 60.0), xwayland_primary=False),
+                Output(name="BIG", enabled=True, position=(1280, 0), scale=1.0,
+                       mode=(2560, 1440, 60.0), xwayland_primary=False)]
+        workflow = self._workflow(tied)
+        assert workflow._readable_output().name == "BIG", (
+            "same text height either way, so the tie goes to the panel that shows more of the page")

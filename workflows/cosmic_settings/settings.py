@@ -321,12 +321,45 @@ class CosmicSettingsWorkflow(Workflow):
 
     # ---------------------------------------------------------------- open/close
 
+    #: How many windows `open_settings` will open looking for one on a usable output.  Three, because the
+    #: evidence is one good launch and one bad one and a re-roll costs about twenty seconds each.
+    PLACEMENT_ATTEMPTS = 3
+
+    def _readable_output(self) -> Output | None:
+        """The enabled output whose text is drawn largest, or None when there is no choice to make.
+
+        Measured on 24.04 with one box and one arrangement (eDP-1 at 0,0 scale 2; HDMI-A-1 at 1920,0 scale 1):
+
+        * bundle `20261225T215842Z-a86baa`, settings window at `[431, 161, 1059, 798]` - on eDP-1 - 31 passed,
+          2 skipped, 0 failed;
+        * bundle `20261226T015444Z-ad7887`, the same window at `[2353, 131, 1057, 797]` - on HDMI-A-1 - 25
+          passed, 6 skipped: the sidebar label `System & accounts` unreadable, the Device name caret never
+          established, two display-tile aims and one volume drag never delivered, and no clock preview read on
+          the Date & time page.
+
+        Nothing about the product changed between those runs.  The legibility floor is measured: on this same
+        release a scale-1 panel's 13 px text OCRs to noise for tesseract at every upscale tried, while the
+        scale-2 version of the same surface reads cleanly - and `_click_frame` can only reach a point on the
+        output the compositor normalises `mouseto` against, which is why that run's aims were refused before any
+        input was sent.  Which output COSMIC opens a new window on is its decision, not the harness's; asking
+        again is the honest lever.
+        """
+        live = [out for out in self.outputs if out.enabled]
+        if len(live) < 2:
+            return None
+        return max(live, key=lambda out: (out.scale, out.logical[0] * out.logical[1]))
+
     def open_settings(self, *, item_id: str = "cosmic_settings.session") -> WorkflowResult:
         """Launch COSMIC Settings from the launcher and measure the window it produced.
 
         The window is the region the launch changed - COSMIC gives the harness no window tool, and a
         leftover window makes that region the union of two windows, which corrupted the first
         identity check.  So an existing window is closed first.
+
+        It may launch more than once: the compositor chooses which output a new window lands on, and on a
+        two-output box that choice decides whether this harness can read the page at all (see
+        `_readable_output`).  Each attempt is recorded, and the accepted window is measured from a capture
+        archived as evidence, so a run says which output its clicks were computed against.
         """
         baseline, shot = self._shoot(item_id, "setup", "00-baseline")
         if baseline is None:
@@ -342,20 +375,42 @@ class CosmicSettingsWorkflow(Workflow):
             self.baseline = baseline
             self.frame = (shot.width, shot.height)
 
-        key("leftmeta")
-        time.sleep(SETTLE["launcher"])
-        type_text("cosmic settings", delay=0.09)
-        time.sleep(SETTLE["type"])
-        typed, _ = self._shoot(item_id, "setup", "02-typed")
-        key("enter")
-        time.sleep(SETTLE["enter"])
-        opened, _ = self._shoot(item_id, "setup", "03-opened", evidence=True)
-        if opened is None:
-            return WorkflowResult(False, item_id, "no frame after launching COSMIC Settings")
-
-        total, boxes = changed(self.baseline, opened)
-        self.window = boxes[0] if boxes else None
         self._layout(item_id)
+        wanted = self._readable_output()
+        attempts: list[dict[str, Any]] = []
+        typed = None
+        for launch in range(1, self.PLACEMENT_ATTEMPTS + 1):
+            key("leftmeta")
+            time.sleep(SETTLE["launcher"])
+            type_text("cosmic settings", delay=0.09)
+            time.sleep(SETTLE["type"])
+            typed, _ = self._shoot(item_id, "setup", f"02-typed-{launch}")
+            key("enter")
+            time.sleep(SETTLE["enter"])
+            opened, _ = self._shoot(item_id, "setup", f"03-opened-{launch}")
+            if opened is None:
+                return WorkflowResult(False, item_id, "no frame after launching COSMIC Settings")
+            total, boxes = changed(self.baseline, opened)
+            self.window = boxes[0] if boxes else None
+            landed = None
+            if self.window:
+                here = output_at(self.outputs, self.window[0] + self.window[2] // 2,
+                                 self.window[1] + self.window[3] // 2)
+                landed = here.name if here else None
+            attempts.append({"launch": launch, "window": self.window, "on": landed,
+                             "changed_pixels": total})
+            if wanted is None or landed == wanted.name or launch == self.PLACEMENT_ATTEMPTS:
+                break
+            print(f"  [cosmic] the settings window opened on {landed} at {self.window}; {wanted.name} draws "
+                  f"the same controls at scale {wanted.scale}, where the text is legible and the clicks are "
+                  f"reachable.  Closing and opening again ({launch}/{self.PLACEMENT_ATTEMPTS})", flush=True)
+            self._closed = False
+            self.close_window()
+            time.sleep(SETTLE["close"])
+
+        placed, _ = self._shoot(item_id, "setup", "04-placed", evidence=True)
+        total, boxes = (changed(self.baseline, placed) if placed is not None else (0, []))
+        self.window = boxes[0] if boxes else self.window
         focused = None
         if self.window:
             center = (self.window[0] + self.window[2] // 2, self.window[1] + self.window[3] // 2)
@@ -368,6 +423,10 @@ class CosmicSettingsWorkflow(Workflow):
             "layout_frame": list(frame_size(self.outputs)),
             "frame_matches_layout": list(self.frame or ()) == list(frame_size(self.outputs)),
             "focused_assumed": focused.name if focused else None,
+            "placement": {"wanted": wanted.name if wanted else None,
+                          "wanted_scale": wanted.scale if wanted else None,
+                          "landed": focused.name if focused else None,
+                          "launches": len(attempts), "attempts": attempts},
             "process_alive": alive,
             "note": "the window is what the launch changed; COSMIC publishes no window tool, and "
                     "the focused output is an assumption that click conversion is checked against",
@@ -381,6 +440,9 @@ class CosmicSettingsWorkflow(Workflow):
         success = bool(self.window) and alive
         summary = (f"window {self.window} at {report['focused_assumed']}, {total} px changed"
                    if success else f"COSMIC Settings did not open (alive={alive}, boxes={len(boxes)})")
+        if success and wanted is not None and report["focused_assumed"] != wanted.name:
+            summary += (f"; not on {wanted.name} (scale {wanted.scale}) after {len(attempts)} launches: "
+                        f"expect rows and labels on {report['focused_assumed']} to be harder to read")
         return WorkflowResult(success, item_id, summary, report)
 
     def close_window(self) -> None:

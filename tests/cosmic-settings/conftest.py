@@ -58,6 +58,12 @@ def settings(artifacts, cosmic, request):
     opened = workflow.open_settings(item_id="cosmic_settings.session")
     if not opened.success:
         pytest.skip(f"COSMIC Settings did not open: {opened.summary}")
+    if "not on" in opened.summary:
+        # Which output the compositor opened the window on is not the harness's decision, and on a two-output box
+        # it decides how legible the page is: six items skipped on 24.04 (bundle 20261226T015444Z-ad7887) over a
+        # window placed on the scale-1 output.  Saying so here means a later skip's cause is in the log next to
+        # the launch, not only in that item's message.
+        print(f"[cosmic] WARNING: {opened.summary}", flush=True)
     register_cleanup(workflow.close_window)
     yield workflow
     closed = workflow.close_settings(item_id="cosmic_settings.session")

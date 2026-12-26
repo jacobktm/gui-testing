@@ -95,8 +95,14 @@ class TestGeneratedShell:
         _parse_only(script, "resume")
         _no_stray_fields(script, "resume")
         for needle in ("resume/outage.txt", "GUI_TESTING_RESUME_RUN", "-m pytest",
-                       "run-active"):
+                       "run-active", "reboot-marker", "no test is waiting on this boot"):
             assert needle in script, f"resume wrapper no longer contains {needle!r}"
+        # The reboot-marker test is what keeps a finished run's unit from replaying it.
+        # On 2026-12-25 a stale resume unit on 10.17.90.120 re-ran a completed bundle, and
+        # the replay stamped a run marker that then blocked the next suite from starting.
+        guard_at = script.index("no test is waiting on this boot")
+        resume_at = script.index("=== Resuming pytest run")
+        assert guard_at < resume_at, "the stale-unit guard has to run before pytest is started"
         # A resumed run also files the previous boot's journal in the bundle, read
         # through the helper because this box's journal needs root for that.  Without
         # it, the difference between "the kernel stalled in device shutdown" and

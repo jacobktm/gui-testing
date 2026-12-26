@@ -330,6 +330,23 @@ if [ "$STALLS" -gt {no_progress_limit} ] || [ "$ATTEMPTS" -gt {max_attempts} ]; 
 fi
 
 cd {quoted_workdir}
+
+# Only resume a run that is actually waiting on this boot.  A run asks for a reboot by
+# writing <run_dir>/reboot-marker with the boot id from before it, and its teardown
+# removes that file, so "no reboot-marker" means no test in this bundle is waiting on a
+# reboot - the pytest that left it ended on its own.  Measured on 10.17.90.120 on
+# 2026-12-25: a resume unit left by an earlier run replayed a bundle whose work had
+# already finished (`Resuming pytest run: .../20261225T235412Z-df264b`, a run that needed
+# no reboot), and that replay stamped a **fresh run marker**, which then made the next
+# suite refuse to start against a desktop nobody was driving.  A stale unit has to clean
+# up, not stamp.
+if [ ! -e {quoted_run_dir}/reboot-marker ]; then
+    echo "not resuming: no reboot-marker in {quoted_run_dir}, so no test is waiting on this boot" | tee -a "$LOG_FILE"
+    python3 -c "from harness.reboot.recovery import clear_run_active; print('[resume] stale run marker cleared:', clear_run_active())" 2>&1 | tee -a "$LOG_FILE" || true
+    systemctl --user disable {UNIT_NAME} >/dev/null 2>&1 || true
+    exit 0
+fi
+
 echo "=== Resuming pytest run: {quoted_run_dir} ===" | tee -a "$LOG_FILE"
 echo "Started at: $(date)" | tee -a "$LOG_FILE"
 echo "Attempt $ATTEMPTS (ceiling {max_attempts}), completed tests: $PROGRESS, no-progress boots: $STALLS" | tee -a "$LOG_FILE"

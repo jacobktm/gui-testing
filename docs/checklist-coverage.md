@@ -210,6 +210,30 @@ establish.  That gap was closed the same day: the box's release default is dark 
 establishment click was hitting the already-selected mode; with the fixture fixed, both items passed (run `20261225T232624Z-11b058`), so the 24.04 collection is 33/33 run and green.  The two `test_display_rearrange` items ran and passed for the first time, which a
 single-panel box cannot do at all: the 24.04 machine now has a second enabled output (see the 2026-12-25 run
 record for what that cost in geometry bugs, and for the arrangement this run was taken on).
+**Which output the settings window opens on is a precondition of this suite, not a cosmetic detail.**  On 24.04
+the same 33 items, same box, same arrangement: window on eDP-1 (scale 2) - 31 passed / 2 skipped / 0 failed
+(`20261225T215842Z-a86baa`) and again 5 passed / 0 skipped on the modules that had been red (`20261226T061954Z-cd9854`);
+window on HDMI-A-1 (scale 1) - 25 passed / 6 skipped (`20261226T015444Z-ad7887`).  Nothing else differed.  So the
+workflow records the window's box and output in every run (`placement` in `cosmic_settings.session`'s `window`
+detection: which output it wanted, which it landed on, how many launches, whether COSMIC restored the same box,
+whether a chord moved it) and the session summary warns when the window is not on the output whose text is drawn
+largest.  Two levers were measured and one disproved: **re-launching cannot move the window** (three launches, the
+same box to the pixel, `20261226T053021Z-9d8523`) because COSMIC restores the placement of an app it has opened
+before; **a drag cannot cross outputs** here, because `drag()` needs both endpoints on one reachable output; the
+compositor's own `(Super, Shift, Alt) + arrows` -> `MoveToOutput(dir)` is the lever that can, and it is wired in,
+verified only by the re-measured window box (the shipped file also binds `(Super, Alt) + arrows` to
+`SwitchOutput`, which moves focus, not the window - not the verb for this).  What actually returned the six items
+in the end was a fresh armed session putting the window back on eDP-1 by itself: placement is session state that
+flips, so it is measured every run rather than trusted.
+
+Reading a bundle is easier than it was, and one number changed meaning: **`not_run` is now the truncation signal
+only.**  A `-k` run used to report its deselections as un-run work (a clean 4/4 focused run printed `not_run: 29`
+and `Run status: unknown`), which is exactly the number that catches a run cut short by a boot that never came
+back.  Deselections are recorded apart as `deselected: N` with a line naming them as the caller's filter.  And the
+bundle's `Skipped:` section carries each skip's **reason**, which is where the six skips' causes were actually
+found (`no point along the 'Device name' row put the caret in an entry: typing never repainted the row (best
+15636 px, needs 250)`; `every aim was rejected before input`) instead of in a log hunt.
+
 See `docs/run-record-2026-12-25.md`; older counts in `docs/run-record-2026-12-23.md`.
 "Covered" below means the item's own words are asserted; where a checkbox has several claims, the row says
 which one is proven and the test records the rest as `not witnessed` in its payload, so the bundle cannot be

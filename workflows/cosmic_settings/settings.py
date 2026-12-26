@@ -1577,10 +1577,9 @@ class CosmicSettingsWorkflow(Workflow):
                           f"{self.ROW_FOCUS_PX} px floor), but the page guard {page_guard!r} vanished while "
                           f"typing: the click focused something that is not this row's entry - on this page "
                           f"that is the sidebar search field")
-            elif answered:
-                detail = (f"{len(answered)} point(s) made the row answer without the guard failing, and none "
-                          f"was accepted: {[(attempt['candidate'], attempt['row_pixels']) for attempt in answered]}")
             else:
+                # There is no third case by construction: a candidate that both answered the row and kept the
+                # guard is accepted by `try_point` and this method returns before reaching here.
                 detail = (f"typing never repainted the row (best {best_pixels} px, needs "
                           f"{self.ROW_FOCUS_PX})")
             return WorkflowResult(False, item_id,

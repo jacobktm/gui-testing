@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,50 @@ class TestSuiteRunningGuard:
         recovery.mark_run_active(marker_dir / "run")
         assert refuse_if_suite_running("measure_menu_rows", allow=True) is None
         assert "WARNING" in capsys.readouterr().out, "--allow-concurrent must still say what it did"
+
+
+class TestProcessLiveness:
+    """/proc says a pid exists; that is not the same question as "can it still do work".
+
+    A zombie has exited and is only waiting to be reaped, and it keeps both its
+    `/proc/<pid>` entry and its command line.  On 2026-12-25 a replayed run on
+    10.17.90.120 kept refusing to let the box be armed for an hour after it had written its
+    own report, so both liveness checks - the marker's pid and the arming script's
+    `pgrep` - have to exclude the defunct states.
+    """
+
+    def test_the_running_test_process_is_live(self):
+        state = recovery._process_state(os.getpid())
+        assert state is not None and state not in ("Z", "X")
+        assert recovery._process_is_live(os.getpid()) is True
+
+    def test_a_reaped_child_is_not_live(self):
+        child = subprocess.Popen(["/bin/true"])
+        pid = child.pid
+        child.wait()
+        assert recovery._process_is_live(pid) is False
+
+    def test_an_unreaped_child_is_defunct_and_not_live(self):
+        """A real zombie, made by not reaping: the state check is what sees it."""
+        child = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+        state = None
+        for _ in range(40):
+            state = recovery._process_state(child.pid)
+            if state == "Z":
+                break
+            time.sleep(0.05)
+        try:
+            assert state == "Z", f"never saw the zombie state (last state {state!r})"
+            assert recovery._process_is_live(child.pid) is False, "a zombie must not block arming"
+        finally:
+            child.wait()
+
+    def test_a_comm_containing_a_paren_does_not_move_the_state_field(self):
+        """Field 1 is `(name)` and a name can contain `)`; the state follows the last one."""
+        sample = "4242 (weird (name) pid) S 1 4242 4242 0 -1 4194304 100"
+        close = sample.rfind(")")
+        assert sample[close + 1:].split()[0] == "S"
+        assert recovery._process_state(999999) is None, "a pid that does not exist has no state"
 
 
 class TestDestructiveTestsAreOptIn:

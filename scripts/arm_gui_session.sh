@@ -41,14 +41,24 @@ PRIV_BIN=/usr/local/libexec/gui-testing-privileged
 # on 2026-12-25 this refusal cost a chain because nothing said *which* process it meant, and the only way
 # to find out was to go looking - where the answer turned out to be a harness unit-test run, which is a
 # run (it stamps the marker and arms the same protection) and is easy to forget precisely because it never
-# touches the desktop.
-LIVE="$(pgrep -af '[p]ytest.sh|[p]ytest' | head -3)"
+# touches the desktop.  Defunct processes are not runs: a zombie has exited, is waiting to be reaped, and
+# keeps its /proc entry and command line, so an hour-old replay that had already written its report kept
+# refusing the arming of 10.17.90.120 until it was cleared by hand.
+LIVE="$(pgrep -f '[p]ytest.sh|[p]ytest' | while read -r pid; do
+            state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+            case "$state" in
+                ''|Z*) ;;
+                *) ps -o pid=,stat=,args= -p "$pid" 2>/dev/null ;;
+            esac
+        done | head -3)"
 if [[ -n "$LIVE" ]]; then
     echo "Refusing: a pytest run is live on this machine; run this after it finishes." >&2
     echo "  processes found:" >&2
     while IFS= read -r line; do
         echo "    $line" >&2
     done <<< "$LIVE"
+    echo "  (defunct processes are not counted; if these are not your run, look at" >&2
+    echo "   ~/.local/share/gui-testing/run-active and ./pytest.sh --cleanup)" >&2
     exit 1
 fi
 

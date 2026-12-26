@@ -167,6 +167,40 @@ def run_active_payload() -> dict | None:
         return None
 
 
+def _process_state(pid: int) -> str | None:
+    """The kernel's one-letter state of `pid`, or ``None`` if there is no such process.
+
+    Parsed after the **last** `)` because field 1 is the executable's name in parentheses and
+    may itself contain spaces and parentheses; the state follows it.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    close = stat.rfind(")")
+    if close == -1:
+        return None
+    state = stat[close + 1:].split()
+    return state[0] if state else None
+
+
+def _process_is_live(pid: int) -> bool:
+    """True when `pid` names a process that can still do work.
+
+    A **zombie** does not: it has exited and is only waiting to be reaped, yet its
+    `/proc/<pid>` entry - and its command line - are still there.  A liveness test written
+    as "`/proc/<pid>` exists" therefore reads a defunct run as a live one, which is what
+    happened on 10.17.90.120 on 2026-12-25, where an hour-old replayed run kept refusing
+    to let the box be armed after it had written its own report.
+    """
+    state = _process_state(pid)
+    if state is None:
+        # No /proc/<pid>/stat: either no such process, or a procfs that will not say.
+        # Fall back to the directory, so a restricted procfs cannot block a run.
+        return Path(f"/proc/{pid}").exists()
+    return state not in ("Z", "X")
+
+
 def suite_is_running(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> dict | None:
     """The marker of a run that is in progress *now*, or ``None``.
 
@@ -199,7 +233,7 @@ def suite_is_running(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> dict | No
     if isinstance(updated, int) and time.time() - updated > max_age_min * 60:
         return None
     pid = payload.get("pid")
-    if isinstance(pid, int) and not Path(f"/proc/{pid}").exists():
+    if isinstance(pid, int) and not _process_is_live(pid):
         return None
     return payload
 

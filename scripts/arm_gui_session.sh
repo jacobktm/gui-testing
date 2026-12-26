@@ -37,9 +37,18 @@ cd "$(dirname "$0")/.." || exit 1
 PRIV_BIN=/usr/local/libexec/gui-testing-privileged
 
 # Do not fight a live run: its setup and teardown are exactly what this script re-does, and racing the
-# teardown means both sides write autologin and the idle keys at the same moment.
-if pgrep -f '[p]ytest.sh|[p]ytest' >/dev/null 2>&1; then
+# teardown means both sides write autologin and the idle keys at the same moment.  Print what was found:
+# on 2026-12-25 this refusal cost a chain because nothing said *which* process it meant, and the only way
+# to find out was to go looking - where the answer turned out to be a harness unit-test run, which is a
+# run (it stamps the marker and arms the same protection) and is easy to forget precisely because it never
+# touches the desktop.
+LIVE="$(pgrep -af '[p]ytest.sh|[p]ytest' | head -3)"
+if [[ -n "$LIVE" ]]; then
     echo "Refusing: a pytest run is live on this machine; run this after it finishes." >&2
+    echo "  processes found:" >&2
+    while IFS= read -r line; do
+        echo "    $line" >&2
+    done <<< "$LIVE"
     exit 1
 fi
 

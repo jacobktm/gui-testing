@@ -1336,3 +1336,60 @@ the runs someone looks at closely, and it dragged a clean 4/4 run to `unknown`.
 the report prints `deselected: N` plus a line saying those are not counted as not_run.  Pinned from both sides in
 `tests/test_run_report.py`: the focused run explains itself, a truncated run still lists `[NOT RUN]` and stays
 `unknown`, and a whole-suite run gains no new line.
+
+## 24.04 with the band fix: both panel-clock items green, and the window-placement lever measured dead
+
+Deployed to 24.04 at digest `4f88844e` and asked for the modules that had been red or skipped there:
+
+```
+./pytest.sh cosmic-settings/test_time_format.py cosmic-settings/test_system_hostname.py \
+            cosmic-settings/test_display_rearrange.py
+```
+
+Bundle `20261226T053021Z-9d8523`: **7 passed, 4 skipped, 0 failed, `not_run: 0`, `Run status: passed`** - and all
+six `test_time_format` items passed, including `test_the_top_panel_clock_follows_the_toggle` and
+`test_seconds_appear_in_the_top_panel`, both of which were **failing** at the previous digest.  So the band fix
+(plausibility before length, re-capture, model on request) holds on the second box and on the scale-2 panel, not
+only on the 26.04 strip it was designed against.
+
+The four skips that remain are consequences of the window's output, and the report says so in its `Skipped:`
+section - which is worth knowing before going hunting in a log, because the reasons are in the bundle:
+
+```
+test_typing_through_the_rows_edit_affordance_reaches_the_system
+  no point along the 'Device name' row put the caret in an entry: typing never repainted the
+  row (best 15636 px, needs 250). Candidates: [('x=3405,y=306', 0, False), ('x=3380,y=296', 15636, False), …
+test_dragging_a_display_tile_rearranges_the_displays
+  every aim was rejected before input: no delivered drag (rounds [{'aim': None, 'source': None}, …])
+```
+
+Every candidate x in the first message (3290-3405) is inside HDMI-A-1, which is where the window was.
+
+**The re-launch lever did not work, and the run measured that rather than leaving it implied:**
+
+```
+placement: wanted eDP-1 (scale 2), landed HDMI-A-1, launches 3
+  launch 1  [2353, 131, 1057, 797]  HDMI-A-1   197240 px changed
+  launch 2  [2353, 131, 1057, 797]  HDMI-A-1   197262 px changed
+  launch 3  [2353, 131, 1057, 797]  HDMI-A-1   197401 px changed
+```
+
+Same box to the pixel three times: **COSMIC restores the placement of an app it has opened before**, so closing
+and re-opening cannot move the window - that box is a memory, not a roll.  Two consequences, both applied:
+
+* the loop now stops at the **second identical box** (`compositor_restored_it: true` in the placement record)
+  instead of spending a third launch and ~20 s producing a third copy of one number;
+* the sentence "re-opening cannot move it" goes into the log at the point where the attempt stops, so the next
+  reader does not re-try the lever that this run disproved.
+
+What might actually move it is a different lever, and `probes/window_placement.py` looks for it - what a
+launch/close cycle writes under `~/.config/cosmic` and `~/.local/state/cosmic`, whether perturbing one of those
+values moves the measured box, and whether the pointer's output decides it.  Every phase answers with the window
+box and nothing else.  What it finds is recorded when it lands; nothing here is claimed on its behalf.
+
+One thing that **did** change without any lever being pulled: the six skips of `20261226T015444Z-ad7887` are down
+to four with the window still on HDMI-A-1.  The two panel-clock items that had failed and the two that had been
+among the six are now green, because they no longer depend on reading small text - the band reader works on either
+output and picks the plausible reading.  That is the pattern this whole page keeps confirming: what looked like
+"the window is on the wrong output, therefore six items are untestable" was mostly "the reader is not good enough
+at small text, therefore four of those six items were untestable".

@@ -1566,6 +1566,14 @@ class CosmicSettingsWorkflow(Workflow):
         edge while its text came from this method's top-edge crop, so the two halves of one measurement were
         taken from different strips, and the log printed panel words (`Dec 22, 3:32PM`) as if they were the
         dock's.
+
+        Which reading wins is decided by plausibility before length - see `pick_band_reading` - and the result
+        carries `plausible_clock`.  That field exists because on 26.04 a scale-1 band's 13 px text is not
+        readable by tesseract at all (up-scales 3-8, psm 6/7/11, normal and inverted, sliding windows,
+        autocontrast and a threshold all returned `- = ~` noise), and two items were decided by the noise string
+        `'I ea ae eee'` before it said so.  With `model_fallback=True` - which the items whose verdict *is* the
+        drawn text ask for - the crop also goes to the model, which reads it.  A caller that gets
+        `plausible_clock: False` has a reading gap in front of it and has to report it as one.
         """
         if not self.outputs:
             self._layout(item_id)

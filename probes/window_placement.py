@@ -53,7 +53,7 @@ from harness.cosmic.state import (  # noqa: E402
     snapshot_config,
 )
 from harness.display.randr import cosmic_randr, enabled_outputs, output_at, to_norm  # noqa: E402
-from harness.dotool import key, mouseto, send_keys, type_text  # noqa: E402
+from harness.dotool import key, mouseto, type_text  # noqa: E402
 from workflows.cosmic_settings import CosmicSettingsWorkflow  # noqa: E402
 
 ITEM = "added.window_placement"
@@ -132,32 +132,6 @@ def open_only(workflow: CosmicSettingsWorkflow, label: str, artifacts: RunArtifa
     return boxes[0] if boxes else None
 
 
-def window_box(workflow: CosmicSettingsWorkflow, label: str) -> tuple[list[int] | None, str | None]:
-    """Where the open window is now: its box and the output under its centre.
-
-    Measured the same way as at launch - the region that differs from the desktop with no window in it.  The old
-    region reverts to the desktop when the window moves, so one baseline keeps working for a whole sequence of
-    moves, and the answer is the compositor's geometry rather than a guess from the last input sent.
-    """
-    from harness.gui.framediff import changed
-
-    frame, _ = workflow._shoot(ITEM, "verify", label)
-    _total, boxes = changed(workflow.baseline, frame) if frame is not None else (0, [])
-    box = boxes[0] if boxes else None
-    if not box:
-        return None, None
-    here = output_at(workflow.outputs, box[0] + box[2] // 2, box[1] + box[3] // 2)
-    return box, here.name if here else None
-
-
-def send_chord(modifiers: list[str], keysym: str) -> None:
-    """One chord, held in the order a keyboard would hold it."""
-    script = [f"keydown {modifier}" for modifier in modifiers]
-    script.append(f"key {keysym}")
-    script.extend(f"keyup {modifier}" for modifier in reversed(modifiers))
-    send_keys(script)
-
-
 def shortcut_defaults() -> list[str]:
     """The compositor's shipped shortcut file, filtered to the entries that could move a window.
 
@@ -178,69 +152,47 @@ def shortcut_defaults() -> list[str]:
 
 
 def phase_e(workflow: CosmicSettingsWorkflow, artifacts: RunArtifacts, wanted, other) -> dict:
-    """Can the compositor's own keyboard verb put the window on `wanted`?  Judged by the window box.
+    """Can COSMIC's own chord put the window on a chosen output?  Judged by the window box.
 
-    A drag cannot: `drag()` requires both endpoints on one output, and the harness cannot express a pointer
-    path that crosses outputs.  A chord can, because the compositor does the moving.  The chord is tried once
-    first - a press that moves the window 60 px is a different finding from one that does nothing - and only
-    then repeated, with the box re-measured each press so an overshoot is visible and reversible.
+    A drag cannot: `drag()` requires both endpoints on one reachable output, and a normalised `mouseto` pair
+    cannot express a path that crosses.  The chord asks the compositor to do the moving.
+
+    The window is moved **away** to `other` and then back to `wanted`, because a lever tested from a start that
+    is already correct proves nothing.  On 10.17.90.120 (probe `20261226T061428Z-a7e019`) the box came up on
+    eDP-1 unprompted, so that run's "reached eDP-1=True" was a tautology - and its box measurement was a
+    `17 x 13` region at `[985, 10]`, the panel's clock digits, because its launch had produced no window at all.
+    Both legs now go through the workflow's `move_window_to_output`, which refuses any changed region below
+    `MIN_WINDOW_AREA_PX` and says what it found instead.
     """
-    print("== phase E: the shipped shortcuts, and whether a chord moves the window", flush=True)
+    print("== phase E: the shipped shortcuts, and the compositor's own move chord", flush=True)
     for line in shortcut_defaults():
         print(f"  {line}", flush=True)
 
-    box, landed = None, None
     if not settings_running():
-        box = open_only(workflow, "E-open", artifacts)
-        box, landed = window_box(workflow, "E-start")
-    else:
-        box, landed = window_box(workflow, "E-start")
-    print(f"  window {box} on {landed}; wanted {wanted.name}", flush=True)
+        opened = open_only(workflow, "E-open", artifacts)
+        print(f"  launched: {opened}", flush=True)
+    measured = workflow.measure_window(item_id=ITEM, step="E-start")
+    print(f"  window {measured['window']} on {measured['on']} (note: {measured.get('note')})", flush=True)
+    if measured["window"] is None:
+        return {"attempted": False, "note": measured.get("note") or "no window to move"}
 
-    outcome = {"start_box": box, "start_on": landed, "wanted": wanted.name, "tried": []}
-    chords = [(["leftshift", "leftmeta"], name)
-              for name in ("Left", "Right", "Up", "Down")]
-    for modifiers, keysym in chords:
-        if landed == wanted.name:
-            break
-        chord_name = "+".join(modifiers + [keysym])
-        probe = {"chord": chord_name, "presses": []}
-        before = box
-        send_chord(modifiers, keysym)
-        time.sleep(1.2)
-        box, landed = window_box(workflow, f"E-{keysym}-once")
-        moved = (before or [0, 0, 0, 0]) != (box or [0, 0, 0, 0])
-        probe["presses"].append({"box": box, "on": landed, "moved": moved})
-        print(f"  [{probe['chord']}] one press: {before} on {landed} -> {box} on {landed} "
-              f"moved={moved}", flush=True)
-        if not moved:
-            outcome["tried"].append(probe)
-            continue
-        # It moves.  Repeat toward the wanted output, bounded, re-measuring every press.
-        for step in range(2, 25):
-            if landed == wanted.name:
-                break
-            send_chord(modifiers, keysym)
-            time.sleep(1.0)
-            box, landed = window_box(workflow, f"E-{keysym}-{step}")
-            probe["presses"].append({"box": box, "on": landed, "moved": True})
-        probe["landed_on"] = landed
-        outcome["tried"].append(probe)
-        print(f"  [{probe['chord']}] after {len(probe['presses'])} presses: window {box} on {landed}",
-              flush=True)
-        if landed != wanted.name:
-            # Put it back the way it was, so the next phase starts from the state this phase found.
-            opposite = {"Left": "Right", "Right": "Left", "Up": "Down", "Down": "Up"}[keysym]
-            for _ in range(len(probe["presses"])):
-                send_chord(modifiers, opposite)
-                time.sleep(0.6)
-            box, landed = window_box(workflow, f"E-{keysym}-restored")
-            print(f"  [{probe['chord']}] reversed: window {box} on {landed}", flush=True)
-    outcome["end_box"] = box
-    outcome["end_on"] = landed
-    outcome["reached_wanted"] = landed == wanted.name
+    outcome: dict = {"start_box": measured["window"], "start_on": measured["on"], "legs": {}}
+    for label, target in (("away", other), ("back", wanted)):
+        print(f"  leg {label}: move to {target.name} (scale {target.scale})", flush=True)
+        move = workflow.move_window_to_output(target, item_id=f"{ITEM}.{label}")
+        outcome["legs"][label] = {"target": target.name, "attempted": move["attempted"],
+                                  "reached": move["reached"],
+                                  "presses": [{"chord": entry["chord"], "window": entry["window"],
+                                               "on": entry["on"], "moved": entry["moved"]}
+                                              for entry in move["presses"]]}
+        print(f"  [{label}] reached={move['reached']} after {len(move['presses'])} press(es): "
+              f"{[(entry['chord'], entry['window'], entry['on']) for entry in move['presses']]}", flush=True)
+    end = workflow.measure_window(item_id=ITEM, step="E-end")
+    outcome["end_box"], outcome["end_on"] = end["window"], end["on"]
+    outcome["reached_wanted"] = end["on"] == wanted.name
     artifacts.save_detection(ITEM, "verify", outcome, step="placement-chords")
-    print(f"  VERDICT phase E: reached {wanted.name}={outcome['reached_wanted']}", flush=True)
+    print(f"  VERDICT phase E: window {end['window']} on {end['on']}; "
+          f"reached {wanted.name}={outcome['reached_wanted']}", flush=True)
     return outcome
 
 

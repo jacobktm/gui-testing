@@ -136,6 +136,28 @@ def _crop(frame, box: Sequence[int]):
 WINDOW_SHORTCUTS = {"tile_workspace": ("leftmeta", "y"), "maximize": ("leftmeta", "m"),
                     "unmaximize": ("leftmeta", "m"), "toggle_floating": ("leftmeta", "g")}
 
+#: COSMIC's own chords for putting a window on another output, from the same shipped file.  Printed by
+#: `probes/window_placement.py` (phase E, 10.17.90.120, probe run `20261226T061428Z-a7e019`):
+#:
+#:     (modifiers: [Super, Alt],        key: "Left"/"Down"/"Up"/"Right"): SwitchOutput(dir)
+#:     (modifiers: [Super, Shift, Alt], key: "Left"/"Down"/"Up"/"Right"): MoveToOutput(dir)
+#:     (modifiers: [Super, Shift],      key: "j"/"k"/"l"):               Move(Down/Up/Right)
+#:
+#: `MoveToOutput` is the one the harness needs, and it is the only lever of its kind available: a **drag cannot
+#: move a window between outputs here**, because `drag()` requires both endpoints on one reachable output - a
+#: `mouseto` pair is interpreted against a single output, which is the rule the 695 px miss taught.  `SwitchOutput`
+#: moves focus rather than the window, so it is not the verb for placement, and `Move(...)` (Super+Shift+arrows)
+#: is the panel applet's "Move window", which the probe measured as moving nothing between outputs.
+#:
+#: Why this matters: on 24.04 which output the settings window sits on decided six items (bundle
+#: `20261226T015444Z-ad7887`, window on the scale-1 HDMI panel: sidebar labels unreadable, the Device-name caret
+#: never established, display-tile aims refused), and re-launching cannot change it - COSMIC restores the
+#: placement, three launches, the same box to the pixel (`20261226T053021Z-9d8523`).
+MOVE_TO_OUTPUT_CHORDS = {"Left": ("leftmeta", "leftshift", "leftalt", "left"),
+                         "Right": ("leftmeta", "leftshift", "leftalt", "right"),
+                         "Up": ("leftmeta", "leftshift", "leftalt", "up"),
+                         "Down": ("leftmeta", "leftshift", "leftalt", "down")}
+
 #: how far down the top edge to look for the panel.  A panel that is not found where it is expected is
 #: a measurement failure that must be visible, not a test failure: on 10.17.91.235 (26.04, 2026-12-22)
 #: the panel clock item failed because a 40 px crop of the strip read `| < | = |` instead of a clock.
@@ -434,6 +456,26 @@ class CosmicSettingsWorkflow(Workflow):
             center = (self.window[0] + self.window[2] // 2, self.window[1] + self.window[3] // 2)
             focused = output_at(self.outputs, *center)
 
+        # Re-opening cannot move the window (measured: three launches, the same box to the pixel), so the lever
+        # is the compositor's own.  Tried only when the window is on an output this harness cannot read well,
+        # and judged only by the re-measured box.
+        moved = None
+        if (wanted is not None and focused is not None and focused.name != wanted.name
+                and self.window and self.baseline is not None):
+            moved = self.move_window_to_output(wanted, item_id=item_id)
+            if moved["reached"] and moved["presses"]:
+                final = moved["presses"][-1]
+                self.window = final["window"]
+                focused = output_at(self.outputs, self.window[0] + self.window[2] // 2,
+                                    self.window[1] + self.window[3] // 2)
+                total, _boxes = changed(self.baseline, placed) if placed is not None else (total, [])
+                print(f"  [cosmic] {len(moved['presses'])} MoveToOutput press(es): the settings window is now "
+                      f"{self.window} on {focused.name if focused else None}", flush=True)
+            elif not moved["reached"]:
+                print(f"  [cosmic] MoveToOutput did not reach {wanted.name}: "
+                      f"{[(entry['chord'], entry['window'], entry['on']) for entry in moved['presses']] or moved.get('note')}",
+                      flush=True)
+
         alive = settings_running()
         report = {
             "window": self.window, "changed_pixels": total, "largest_boxes": boxes[:3],
@@ -445,7 +487,9 @@ class CosmicSettingsWorkflow(Workflow):
                           "wanted_scale": wanted.scale if wanted else None,
                           "landed": focused.name if focused else None,
                           "launches": len(attempts), "attempts": attempts,
-                          "compositor_restored_it": restored_placement},
+                          "compositor_restored_it": restored_placement,
+                          "moved_by_chord": bool(moved and moved["reached"] and moved["presses"]),
+                          "move": moved},
             "process_alive": alive,
             "note": "the window is what the launch changed; COSMIC publishes no window tool, and "
                     "the focused output is an assumption that click conversion is checked against",
@@ -459,9 +503,14 @@ class CosmicSettingsWorkflow(Workflow):
         success = bool(self.window) and alive
         summary = (f"window {self.window} at {report['focused_assumed']}, {total} px changed"
                    if success else f"COSMIC Settings did not open (alive={alive}, boxes={len(boxes)})")
+        if success and wanted is not None and moved and moved["reached"] and moved["presses"]:
+            summary += (f"; moved to {wanted.name} by COSMIC's MoveToOutput chord "
+                        f"({len(moved['presses'])} press(es))")
         if success and wanted is not None and report["focused_assumed"] != wanted.name:
-            summary += (f"; not on {wanted.name} (scale {wanted.scale}) after {len(attempts)} launches: "
-                        f"expect rows and labels on {report['focused_assumed']} to be harder to read")
+            how = (f"after {len(attempts)} launch(es) and {len(moved['presses'])} MoveToOutput press(es)"
+                   if moved else f"after {len(attempts)} launch(es)")
+            summary += (f"; not on {wanted.name} (scale {wanted.scale}) {how}: expect rows and labels on "
+                        f"{report['focused_assumed']} to be harder to read")
         return WorkflowResult(success, item_id, summary, report)
 
     def close_window(self) -> None:
@@ -1146,6 +1195,95 @@ class CosmicSettingsWorkflow(Workflow):
             return None
         return self._output_under(self.window[0] + self.window[2] // 2,
                                   self.window[1] + self.window[3] // 2)
+
+    # ------------------------------------------------------- window placement across outputs
+
+    #: the smallest box this workflow will call a settings window.  Measured on 24.04: the window is about
+    #: `1057 x 797` (bundle `20261226T053021Z-9d8523`), so ~840k px.  The floor is not for margin - it is
+    #: because the first version of the placement probe accepted a `17 x 13` box at `[985, 10]` as "the window
+    #: on eDP-1" and reported success.  That box is the panel's clock digits: the launch had not produced a
+    #: window, and a diff against a frame with no window in it always finds *something*.  A placement claim
+    #: needs a window-shaped measurement.
+    MIN_WINDOW_AREA_PX = 100_000
+
+    def measure_window(self, *, item_id: str, step: str = "window-box") -> dict[str, Any]:
+        """Where the open window is now: its box, and the output under its centre.
+
+        The box is the region that differs from the frame captured with **no window on the desktop**
+        (`self.baseline`), which is how the harness has measured this window since the first identity check.
+        It keeps working across a move, because the region the window left behind returns to the desktop.
+        A box below `MIN_WINDOW_AREA_PX` is reported as no window, with what was found beside it.
+        """
+        if self.baseline is None:
+            return {"window": None, "on": None, "note": "no windowless baseline: nothing to diff against"}
+        frame, _ = self._shoot(item_id, "verify", step)
+        if frame is None:
+            return {"window": None, "on": None, "note": "no frame"}
+        _total, boxes = changed(self.baseline, frame)
+        box = boxes[0] if boxes else None
+        if box and box[2] * box[3] < self.MIN_WINDOW_AREA_PX:
+            return {"window": None, "on": None, "found": box,
+                    "note": f"the largest changed region is {box[2]}x{box[3]}, below "
+                            f"{self.MIN_WINDOW_AREA_PX} px: that is not a window"}
+        if not box:
+            return {"window": None, "on": None, "note": "nothing differs from the windowless baseline"}
+        self.window = box
+        return {"window": box, "on": self._output_of_window()}
+
+    def move_window_to_output(self, wanted: Output, *, item_id: str,
+                              max_presses: int = 6) -> dict[str, Any]:
+        """Put the open window on `wanted` with COSMIC's own `MoveToOutput` chord, and verify by the box.
+
+        Repetition is only paid for once it is earned: the chord is pressed **once**, the window is re-measured,
+        and the loop continues only if that press moved it.  Two presses that leave the box unchanged end the
+        attempt, because a chord that does not move the window will not move it six times.  Nothing here trusts
+        the input: the answer is always the measured box and the output under its centre.
+        """
+        here = self.measure_window(item_id=item_id, step="05-move-before")
+        if here["window"] is None:
+            return {"attempted": False, "reached": False, "presses": [], "start": here,
+                    "note": here.get("note") or "no window measured"}
+        if here["on"] == wanted.name:
+            return {"attempted": False, "reached": True, "presses": [], "start": here}
+
+        presses: list[dict[str, Any]] = []
+        box = here["window"]
+        for _ in range(max_presses):
+            direction = self._direction_toward(box, wanted)
+            modifiers, keysym = MOVE_TO_OUTPUT_CHORDS[direction][:-1], MOVE_TO_OUTPUT_CHORDS[direction][-1]
+            script = [f"keydown {modifier}" for modifier in modifiers]
+            script.append(f"key {keysym}")
+            script.extend(f"keyup {modifier}" for modifier in reversed(modifiers))
+            send_keys(script)
+            time.sleep(SETTLE["enter"])
+            after = self.measure_window(item_id=item_id, step=f"06-move-{direction}-{len(presses) + 1}")
+            moved = bool(after["window"]) and after["window"] != box
+            presses.append({"direction": direction, "chord": "+".join(MOVE_TO_OUTPUT_CHORDS[direction]),
+                            "window": after["window"], "on": after["on"], "moved": moved,
+                            "note": after.get("note")})
+            if after["on"] == wanted.name:
+                return {"attempted": True, "reached": True, "presses": presses, "start": here}
+            if not moved and len(presses) >= 2 and not presses[-2]["moved"]:
+                break
+            if after["window"]:
+                box = after["window"]
+        return {"attempted": True, "reached": False, "presses": presses, "start": here,
+                "note": f"the chord did not put the window on {wanted.name}"}
+
+    @staticmethod
+    def _direction_toward(box: Sequence[int], wanted: Output) -> str:
+        """Which arrow moves a window's box toward another output, from measured geometry only.
+
+        The larger axis wins, because `MoveToOutput` takes one direction per press and a diagonal arrangement
+        (the 24.04 pair sits side by side at the same y) resolves on x.  Ties go horizontal, which is how both
+        lab boxes are arranged.
+        """
+        centre_x, centre_y = box[0] + box[2] // 2, box[1] + box[3] // 2
+        width, height = wanted.logical
+        target_x, target_y = wanted.position[0] + width // 2, wanted.position[1] + height // 2
+        if abs(target_x - centre_x) >= abs(target_y - centre_y):
+            return "Right" if target_x > centre_x else "Left"
+        return "Down" if target_y > centre_y else "Up"
 
     def _looks_tiled(self, geometry: dict[str, Any]) -> tuple[bool | None, dict[str, Any]]:
         """Is this window's box the whole width of its output?  See `set_tiling`."""

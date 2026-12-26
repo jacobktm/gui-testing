@@ -215,3 +215,140 @@ class TestWhichOutputTheHarnessWantsItsWindowOn:
         workflow = self._workflow(tied)
         assert workflow._readable_output().name == "BIG", (
             "same text height either way, so the tie goes to the panel that shows more of the page")
+
+
+class TestMovingTheWindowToAnotherOutput:
+    """The direction chooser and the measurement floor behind `move_window_to_output`.
+
+    COSMIC binds `(Super, Shift, Alt) + arrows` to `MoveToOutput(dir)` in its shipped shortcut file, which is the
+    only cross-output lever available to this harness: `drag()` needs both endpoints on one reachable output, so
+    "drag the title bar to the other screen" cannot be expressed.  What is pinned here is the two ways that
+    gesture can go wrong without anyone noticing: the wrong arrow, and a diff region that is not a window.
+    """
+
+    @staticmethod
+    def _outputs():
+        from harness.display.randr import Output
+
+        # The 24.04 arrangement that made six items skip: eDP-1 at 0,0 scale 2, HDMI-A-1 at 1920,0 scale 1.
+        return [Output(name="eDP-1", enabled=True, position=(0, 0), scale=2.0,
+                       mode=(3840, 2400, 120.0), xwayland_primary=True),
+                Output(name="HDMI-A-1", enabled=True, position=(1920, 0), scale=1.0,
+                       mode=(1920, 1080, 60.0), xwayland_primary=False)]
+
+    def test_a_window_on_the_scale_1_output_is_moved_left(self):
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        outputs = self._outputs()
+        edp, hdmi = outputs[0], outputs[1]
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        window = [2353, 131, 1057, 797]  # the box from bundle 20261226T053021Z-9d8523, on HDMI-A-1
+        assert workflow._direction_toward(window, edp) == "Left", (
+            "its centre is at x 2881 and eDP-1's at x 960: the settings window has to go left, and the "
+            "arrangement is horizontal, so an Up/Down press would move it nowhere useful")
+        assert workflow._direction_toward([431, 161, 1059, 798], hdmi) == "Right", (
+            "and back the other way, from the box the green run had")
+
+    def test_a_vertical_arrangement_moves_vertically(self):
+        from harness.display.randr import Output
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        below = Output(name="DP-2", enabled=True, position=(0, 1200), scale=1.0,
+                       mode=(1920, 1080, 60.0), xwayland_primary=False)
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        assert workflow._direction_toward([431, 161, 1059, 798], below) == "Down", (
+            "a stack of panels resolves on y; the horizontal tie-break is only for the same-axis case")
+
+    def test_a_chord_map_exists_for_every_direction_the_compositor_defines(self):
+        from workflows.cosmic_settings.settings import MOVE_TO_OUTPUT_CHORDS
+
+        assert set(MOVE_TO_OUTPUT_CHORDS) == {"Left", "Right", "Up", "Down"}, (
+            "the shipped file binds MoveToOutput to all four arrows and to h/j/k/l as well; the arrows are the "
+            "ones sent, because they are what the chord names in the file")
+        for chord in MOVE_TO_OUTPUT_CHORDS.values():
+            assert chord[:3] == ("leftmeta", "leftshift", "leftalt"), (
+                "Super+Shift+Alt is MoveToOutput. Super+Alt alone is SwitchOutput, which moves **focus**, and "
+                "Super+Shift is Move - neither puts the window on another output")
+
+    def test_a_changed_region_that_is_not_window_shaped_is_not_a_window(self, monkeypatch):
+        """The exact box the placement probe accepted as success: 17x13 at [985, 10] - the panel's clock digits.
+
+        Its phase E printed `window [985, 10, 17, 13] on eDP-1` and then `reached eDP-1=True`, for a window that
+        was never on screen.  A diff against a frame with no window in it always finds *something*; a placement
+        claim needs something window-shaped.
+        """
+        from workflows.cosmic_settings import settings as settings_module
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        workflow.outputs = self._outputs()
+        workflow.baseline = object()  # any sentinel: the capture and the diff are both stubbed
+        workflow._shoot = lambda item_id, phase, step: (object(), None)
+        monkeypatch.setattr(settings_module, "changed",
+                            lambda before, after: (41, [[985, 10, 17, 13]]))
+        measured = workflow.measure_window(item_id="x")
+        assert measured["window"] is None and measured["on"] is None
+        assert measured["found"] == [985, 10, 17, 13], (
+            "the rejected region is reported, not dropped: the reader needs to see what was mistaken for a window")
+        assert "not a window" in measured["note"]
+
+    def test_a_window_shaped_region_is_measured_from_its_centre(self, monkeypatch):
+        from workflows.cosmic_settings import settings as settings_module
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        workflow.outputs = self._outputs()
+        workflow.baseline = object()
+        workflow._shoot = lambda item_id, phase, step: (object(), None)
+        monkeypatch.setattr(settings_module, "changed",
+                            lambda before, after: (841629, [[2353, 131, 1057, 797]]))
+        measured = workflow.measure_window(item_id="x")
+        assert measured["window"] == [2353, 131, 1057, 797]
+        assert measured["on"] == "HDMI-A-1", "the centre is x 2881, which is inside HDMI-A-1 (1920..3840)"
+
+    def test_a_move_that_never_moves_the_box_stops_early(self, monkeypatch):
+        """Two presses that change nothing end the attempt: a chord that does not move a window will not."""
+        from workflows.cosmic_settings import settings as settings_module
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        workflow.outputs = self._outputs()
+        workflow.baseline = object()
+        workflow._shoot = lambda item_id, phase, step: (object(), None)
+        box = [2353, 131, 1057, 797]
+        monkeypatch.setattr(settings_module, "changed", lambda before, after: (841629, [list(box)]))
+        sent = []
+        monkeypatch.setattr(settings_module, "send_keys", lambda script, **kw: sent.append(script))
+        result = workflow.move_window_to_output(self._outputs()[0], item_id="x", max_presses=6)
+        assert result["reached"] is False
+        assert len(sent) == 2, (
+            f"the chord is pressed once, re-measured, pressed once more, and stopped - it sent {len(sent)}")
+        assert all(entry["moved"] is False for entry in result["presses"])
+        assert result["presses"][0]["chord"] == "leftmeta+leftshift+leftalt+left"
+
+    def test_a_move_is_accepted_only_when_the_box_lands_on_the_other_output(self, monkeypatch):
+        from workflows.cosmic_settings import settings as settings_module
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        workflow = CosmicSettingsWorkflow(artifacts=None)
+        outputs = self._outputs()
+        workflow.outputs = outputs
+        workflow.baseline = object()
+        workflow._shoot = lambda item_id, phase, step: (object(), None)
+        moved_to = [431, 161, 1059, 798]
+        state = {"n": 0}
+
+        def fake_changed(before, after):
+            state["n"] += 1
+            # first measure: on HDMI-A-1; after the press: on eDP-1
+            box = [2353, 131, 1057, 797] if state["n"] == 1 else moved_to
+            return (841629, [list(box)])
+
+        monkeypatch.setattr(settings_module, "changed", fake_changed)
+        sent = []
+        monkeypatch.setattr(settings_module, "send_keys", lambda script, **kw: sent.append(script))
+        result = workflow.move_window_to_output(outputs[0], item_id="x")
+        assert result["reached"] is True and len(sent) == 1, (
+            "one press, one re-measure, and the answer is the compositor's geometry - not the fact that input "
+            "was sent")
+        assert result["presses"][-1]["on"] == "eDP-1"

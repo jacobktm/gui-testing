@@ -103,7 +103,7 @@ class TestTranscriptionAnswer:
             return "The digits read 7:58 in the middle.\nTEXT: Dec 25, 7:58 PM", {}
 
         monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
-        answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
+        answer = locate_module.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] == "Dec 25, 7:58 PM"
         assert answer["note"] is None
         assert "TEXT:" in sent["prompt"], "the prompt has to name the marker the parser looks for"
@@ -114,7 +114,7 @@ class TestTranscriptionAnswer:
             return "Nothing here is legible.\nTEXT: NONE", {}
 
         monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
-        answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
+        answer = locate_module.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] is None
         assert "nothing" in (answer["note"] or "").lower()
 
@@ -124,5 +124,5 @@ class TestTranscriptionAnswer:
             return None, {}
 
         monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
-        answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
+        answer = locate_module.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] is None

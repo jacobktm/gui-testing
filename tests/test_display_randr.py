@@ -197,13 +197,33 @@ class TestWhichOutputTheHarnessWantsItsWindowOn:
         assert workflow._readable_output() is None, (
             "None means 'no preference to enforce', which is what keeps a single-output box to one launch")
 
-    def test_a_disabled_output_is_never_the_one_asked_for(self):
+    def test_disabling_the_preferred_output_leaves_no_preference_at_all(self):
+        """Disabling eDP-1 on the 24.04 arrangement does not make HDMI-A-1 "preferred": nothing is left to choose.
+
+        This is the assertion I got wrong first.  With one enabled output there is no placement to enforce, and
+        returning its name anyway would send `open_settings` into a re-launch loop on a box that has no choice to
+        make - the same reason the single-output case returns None.
+        """
         disabled = parse_outputs(RANDR_2404.replace(
             "eDP-1\x1b[0m \x1b[1;32m(enabled)", "eDP-1\x1b[0m \x1b[1;31m(disabled)"))
         workflow = self._workflow(disabled)
+        assert workflow._readable_output() is None, (
+            "one enabled output left: no preference, so one launch")
+
+    def test_a_disabled_output_is_never_the_one_asked_for(self):
+        """With a real choice still on the table, a scale-2 connector that is off cannot win - it draws nothing."""
+        from harness.display.randr import Output
+
+        mixed = [Output(name="OFF-2x", enabled=False, position=(0, 0), scale=2.0,
+                        mode=(3840, 2400, 60.0), xwayland_primary=False),
+                 Output(name="ON-1x-small", enabled=True, position=(0, 0), scale=1.0,
+                        mode=(1280, 720, 60.0), xwayland_primary=False),
+                 Output(name="ON-1x-big", enabled=True, position=(1280, 0), scale=1.0,
+                        mode=(1920, 1080, 60.0), xwayland_primary=False)]
+        workflow = self._workflow(mixed)
         wanted = workflow._readable_output()
-        assert wanted is not None and wanted.name == "HDMI-A-1", (
-            "a scale-2 connector that is off draws no text at all")
+        assert wanted is not None and wanted.name == "ON-1x-big", (
+            "the tie is between the two enabled panels, and the scale-2 connector that is off is not in it")
 
     def test_at_equal_scale_the_larger_panel_wins(self):
         from harness.display.randr import Output

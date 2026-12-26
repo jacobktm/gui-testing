@@ -1470,3 +1470,54 @@ window ended on and how it got there.  Eight pins in `tests/test_display_randr.p
 (Left for `[2353, 131, 1057, 797]`, Right for `[431, 161, 1059, 798]` - the two boxes this page has actually
 measured - Down for a vertical arrangement), the chord map being Super+Shift+Alt and not Super+Alt (which is
 `SwitchOutput`, i.e. focus), the 17x13 rejection, and the "stops when it is not moving" rule.
+
+## 24.04's six skips are gone, and the record shows which output did it
+
+Re-running exactly the modules that had skipped, at digest `dbb04607` (bundle `20261226T061954Z-cd9854`):
+
+```
+passed: 5     not_run: 0     total: 5     Run status: passed
+[PASSED] test_system_hostname.py::test_typing_through_the_rows_edit_affordance_reaches_the_system
+[PASSED] test_system_hostname.py::test_re_committing_the_stored_name_changes_nothing
+[PASSED] test_system_hostname.py::test_the_about_page_still_reports_the_hardware_it_did
+[PASSED] test_display_rearrange.py::test_dragging_a_display_tile_rearranges_the_displays
+[PASSED] test_display_rearrange.py::test_dragging_a_tile_without_leaving_its_column_changes_nothing
+```
+
+The `Skipped:` section of that report is empty, which is the whole claim.  The session's own placement record is
+the reason, and it is in the bundle (`items/cosmic_settings.session/setup/002-window.json`):
+
+```
+window [431, 161, 1059, 798] on eDP-1
+wanted eDP-1  landed eDP-1  launches 1  restored False  moved_by_chord False
+```
+
+**One launch, on the scale-2 output.**  So the difference between this run and `20261226T015444Z-ad7887` (window
+`[2353, 131, 1057, 797]` on HDMI-A-1, six skips) is which output the compositor had the window on - and the thing
+that changed that was not a harness lever at all: the box went through a full arm (setup + graceful reboot +
+autologin), and a fresh session put the window back on eDP-1.  The remembered HDMI placement was session state,
+not a permanent property of the box.
+
+Two things this does **not** claim:
+
+* it does not prove the `MoveToOutput` chord works - `moved_by_chord` is false here because the chord was never
+  needed.  That lever is still unexercised, and phase E of the probe (move away, then back) is the run that will
+  exercise it;
+* it does not mean placement can be relied on.  It has now flipped on the same box twice, so the harness keeps
+  measuring which output the window is on, records it in every bundle, and warns when it is not the one whose text
+  is legible - because a skip with that line next to it is diagnosable, and a skip without it is a hunt.
+
+## A self-test of mine failed, and the code was right
+
+The new placement tests ran on 24.04 and one failed:
+
+```
+FAILED ...::test_a_disabled_output_is_never_the_one_asked_for
+assert (None is not None)
+```
+
+`_readable_output` returned `None` because disabling eDP-1 on that arrangement leaves **one** enabled output, and
+`len(live) < 2` deliberately means "nothing to enforce".  My assertion wanted a preference where none exists;
+returning the lone output's name would put `open_settings` into a re-launch loop on a box with no choice to make -
+the very cost the single-output case exists to avoid.  Fixed by splitting the claim I had fused in one test: one
+enabled output is no preference, and a disabled scale-2 connector cannot win a tie between two live panels.

@@ -1271,3 +1271,68 @@ gone at the root - a bare invocation collects no runnable reboot tests, so conft
 box caught a bug in them: `from harness.gui import locate` binds the **function** the package re-exports, not the
 module whose global the test was patching, so three of eleven failed with `AttributeError` until the module was
 taken with `importlib.import_module`.)
+
+## The four items that failed on 26.04, re-run: 4 passed - and the retry question the band reading raised
+
+Deployed to 26.04 at digest `cf9b601f` and asked for exactly the items that had been red or suspect:
+
+```
+./pytest.sh cosmic-settings -k "top_panel_clock or seconds_appear_in_the_top_panel or amplification"
+```
+
+Bundle `20261226T052609Z-3978a9`: **4 passed, 0 failed, 0 skipped** -
+
+```
+[PASSED] test_sound_amplification.py::test_the_amplification_switch_changes_its_stored_state
+[PASSED] test_sound_amplification.py::test_amplification_raises_the_output_row_and_the_server_agree
+[PASSED] test_time_format.py::test_the_top_panel_clock_follows_the_toggle
+[PASSED] test_time_format.py::test_seconds_appear_in_the_top_panel
+```
+
+so the amplification fix (effective state, not a stored key) and the band fixes both hold on the box that
+contradicted them.  The two time items' own evidence is the part worth reading:
+
+```
+verify/004-top-band.json   'Workspaces Applications Dec 25, 10:30PM'   plausible_clock True   band 40 px
+verify/001-top-band.json   'Workspaces Applications Dec 25, 22:30'     plausible_clock True   band 40 px
+verify/002-top-band.json   'Workspaces Applications Dec 25, 10:31PM'   plausible_clock True   band 40 px
+```
+
+That is the before-state, the 24-hour after-state (`22:30`, so the toggle reached the panel), and the
+seconds-era panel.  Each record also keeps its losing readings next to the winner - the 56 px and 72 px crops
+that OCR'd to `| = | Dec 25, 10:30PM | 7 | | uy « @ @ 6 7 ®` - which is what makes "the winner was chosen, not
+invented" checkable.
+
+**The question this raises is how reliable this OCR is on that strip, and the answer is "less than the earlier
+write-up assumed".**  Same output, same 40 px band, two bundles:
+
+| bundle | reading of the same strip | characters |
+|---|---|---|
+| `20261226T052609Z-3978a9` | `Workspaces Applications Dec 25, 10:30PM` | 52, clock-shaped |
+| `20261226T015320Z-3112d8` | `I ea ae eee` | 11, no clock |
+
+So the failure mode is **bimodal, not absent**: tesseract sometimes reads this 13 px text and sometimes returns
+noise, and nothing in the harness distinguished the two cases.  `panel_band` now takes its crop set **a second
+time** when the first pass found no clock-shaped token, and only then pays for the model call - two seconds
+before tens of seconds.  Six self-tests pin the order (`capture → re-capture → model`, and the two cases that
+must not spend a model call at all).
+
+## A focused run reported itself as a truncated one, which made `not_run` useless
+
+That bundle also said:
+
+```
+passed: 4     not_run: 29     total: 33     Run status: unknown
+```
+
+The 29 were not un-run work; the command line's own `-k` had excluded them.  The cause is a hook order:
+`_gui_collected_nodeids` is filled in `pytest_collection_modifyitems`, and pytest's deselection happens in its
+own hookwrapper, after it.  That matters because `not_run` is the truncation signal - the thing that says "a boot
+never came back and the switchable-graphics ladder stopped half way" - and `_derive_status` reads it as
+non-passing.  Conflating a deliberate subset with a hole makes the one number that matters unreadable in exactly
+the runs someone looks at closely, and it dragged a clean 4/4 run to `unknown`.
+
+`pytest_collection_finish` now records `session.items` as the selection and the removals as `pytest_deselected`;
+the report prints `deselected: N` plus a line saying those are not counted as not_run.  Pinned from both sides in
+`tests/test_run_report.py`: the focused run explains itself, a truncated run still lists `[NOT RUN]` and stays
+`unknown`, and a whole-suite run gains no new line.

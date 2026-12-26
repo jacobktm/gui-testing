@@ -175,6 +175,13 @@ def suite_is_running(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> dict | No
     left by a dead run, or one that has not been re-stamped since a reboot, does not
     count, so this never blocks a first run on a fresh boot.
 
+    The recorded **pid** also has to exist.  Without it, a run that is killed or dies
+    without clearing its marker leaves a guard refusing for the whole age window - a
+    minute for a marker that was refreshed moments ago, up to ninety for one that kept
+    being re-stamped.  PID reuse is covered by the boot-id and age checks around it: a
+    process that inherits a dead run's pid on the same boot, inside that window, is a
+    far smaller risk than believing every marker a crash leaves behind.
+
     Standalone click-driving tools ask this before touching the pointer.  Driving the
     pointer and switching profiles while a suite runs corrupts that suite's verdicts,
     and there is no other way to notice afterwards: on 10.17.91.235 on 2026-12-25 an
@@ -190,6 +197,9 @@ def suite_is_running(*, max_age_min: int = DEFAULT_MAX_RUN_AGE_MIN) -> dict | No
         return None
     updated = payload.get("updated_epoch")
     if isinstance(updated, int) and time.time() - updated > max_age_min * 60:
+        return None
+    pid = payload.get("pid")
+    if isinstance(pid, int) and not Path(f"/proc/{pid}").exists():
         return None
     return payload
 

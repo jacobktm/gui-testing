@@ -1035,3 +1035,33 @@ Two measurements that make the arrangement usable, and one more self-inflicted h
   that pattern, so pkill matched the session running it and the ssh exited 255 while the target process went
   unharmed.  Same lesson as `settings_running`'s `-f` match on the harness's own command line, now seen from
   the other side; the fix on both sides is a pattern that cannot match its own text (`"[r]esume-run"`).
+
+## A bare `pytest tests/` on a box **is** a run, and it cost a 24.04 chain to learn it
+
+Two of my own chains overlapped on 10.17.90.120: one ran the harness's unit tests
+(`.venv/bin/python -m pytest tests/ -q`), the other deployed, armed and started the 33-item
+`cosmic-settings` suite.  The arming step answered, correctly,
+
+```
+Refusing: a pytest run is live on this machine; run this after it finishes.
+```
+
+and the suite then exited 1 against a box that had no user session to click on - only
+`cosmic-greeter` was active, and `wait_for_session.sh` reported
+`Error: WaylandConnection(NoCompositor)`.  Nothing was validated and nothing was corrupted;
+the cost is a chain, and the lesson is that **a self-test run is a run**: it creates an
+artifacts bundle (`20261225T235412Z-df264b` - which has no `test_report.txt`, the tell that
+it is a unit-test run and not a suite), it stamps the run marker, and its `conftest.py`
+arms the same idle/graphics/reboot protection.  Sequencing matters for it exactly as it does
+for a GUI suite, and a unit-test chain is the easy one to forget because it never touches the
+desktop.
+
+Two things came out of it anyway:
+
+* `arm_gui_session.sh`'s live-run check uses `pgrep -f '[p]ytest.sh|[p]ytest'` - the bracket
+  form, so it cannot match its own command line, which is the form the rest of the harness
+  should standardise on (see the `pkill -f "python.*pytest"` that killed its own shell above);
+* the *marker*-based guards added today trusted a marker whose process might be long gone, so
+  `suite_is_running()` now also requires the recorded pid to exist in `/proc`.  Measured with
+  a reaped child in `tests/test_reboot_ladder.py`.  A killed run stops blocking within the
+  same instant it stops being a run, instead of for the next 90 minutes.

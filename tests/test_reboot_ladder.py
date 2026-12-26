@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -80,6 +81,17 @@ class TestSuiteRunningGuard:
         payload["updated_epoch"] -= 24 * 3600
         recovery.run_active_path().write_text(json.dumps(payload), encoding="utf-8")
         assert recovery.suite_is_running() is None, "a day-old marker is a dead run"
+
+    def test_a_marker_whose_process_is_gone_does_not_block(self, marker_dir):
+        """A run that is killed or crashes leaves its marker; the recorded pid is what says so."""
+        proc = subprocess.Popen(["/bin/true"])
+        dead_pid = proc.pid
+        proc.wait()
+        recovery.mark_run_active(marker_dir / "run")
+        payload = recovery.run_active_payload()
+        payload["pid"] = dead_pid
+        recovery.run_active_path().write_text(json.dumps(payload), encoding="utf-8")
+        assert recovery.suite_is_running() is None, "a marker whose pid no longer exists is a dead run"
 
     def test_the_guard_reports_what_it_found(self, marker_dir):
         """Refusing is only useful if the message says who is running and what to do."""

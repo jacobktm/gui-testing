@@ -255,6 +255,14 @@ def main() -> int:
     live = enabled_outputs(outputs)
     print(f"layout: {[(out.name, out.position, out.scale, out.logical, out.enabled) for out in outputs]}",
           flush=True)
+    if not outputs:
+        # Not "single output": an empty layout means `cosmic-randr` reached no compositor at all, which on these
+        # boxes means the user session is not up (the box is at `cosmic-greeter`, where the tool answers
+        # `Error: WaylandConnection(NoCompositor)`).  Saying "there is nothing to get wrong" here would report a
+        # failure to measure as a finding about the desktop.
+        print("VERDICT no layout: no compositor session to ask.  Arm the session "
+              "(`scripts/arm_gui_session.sh`, passphrase on stdin) and re-run.", flush=True)
+        return 2
     if len(live) < 2:
         print("VERDICT single output: there is no output choice for a window to get wrong", flush=True)
         return 0

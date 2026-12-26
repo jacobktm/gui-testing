@@ -1393,3 +1393,33 @@ among the six are now green, because they no longer depend on reading small text
 output and picks the plausible reading.  That is the pattern this whole page keeps confirming: what looked like
 "the window is on the wrong output, therefore six items are untestable" was mostly "the reader is not good enough
 at small text, therefore four of those six items were untestable".
+
+## Two ways my own reading of a result was wrong, both about exit codes
+
+**A pipe swallowed an arm failure.**  A 24.04 arming step ran as
+
+```
+bash scripts/arm_gui_session.sh 2>&1 | tail -3
+echo "arm rc=$?"
+```
+
+and printed `arm rc=0` next to `not armed: --setup-only failed`.  `$?` there is `tail`'s status, not the
+script's: the pipeline's last command.  `arm_gui_session.sh` does exit 1 on that path - the code was right, my
+reading of it was not.  The cause of the failure was mine too: the sudo passphrase is read from stdin and I had
+dropped the `printf '%s\n' system76 |` that feeds it, so the privileged setup never ran and the box stayed at
+`cosmic-greeter`.  Consequence worth noticing: the following probe then measured a desktop that did not exist.
+Collectors now ask the **remote** shell for the status (`bash script > log 2>&1; echo "rc=$?"` inside the ssh
+command), which is the only place the real one is available.
+
+**A probe called "no compositor" a finding about the desktop.**  With the session down, `cosmic-randr` returns
+nothing and `window_placement.py` printed
+
+```
+layout: []
+VERDICT single output: there is no output choice for a window to get wrong
+```
+
+which is a sentence about the arrangement, derived from no measurement at all.  That is the same mistake this
+harness exists to prevent, one layer up.  An empty layout is now its own verdict - *no compositor session to
+ask* - with exit 2, distinct from `single output`, which is a real arrangement measured through one enabled
+connector.

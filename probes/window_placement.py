@@ -22,7 +22,7 @@ So the placement is a memory, not a roll.  This probe looks for what holds that 
 moves it.  Every phase answers the same way: **the measured window box**, never a guess from geometry, and never
 a frame diff taken as a verdict.
 
-    .venv/bin/python probes/window_placement.py            # phases A, B, D (nothing written)
+    .venv/bin/python probes/window_placement.py            # phases A, B, D, E (nothing written)
     .venv/bin/python probes/window_placement.py --write    # also phase C: try the keys phase B found
 
 | phase | question | how it answers |
@@ -31,10 +31,12 @@ a frame diff taken as a verdict.
 | B | what does a launch/close cycle write? | snapshot and diff of `~/.config/cosmic` and `~/.local/state/cosmic` |
 | C | does any key phase B found *cause* the placement? | rewrite one key's numbers, re-launch, measure, restore |
 | D | does the pointer's output decide it? | park the pointer on each enabled output, launch, measure |
+| E | can a keyboard chord move it? | print the shipped shortcut entries that could move a window, press one, measure the box, repeat only if it moved |
 
 Nothing here is a product verdict: a settings window that opens on the small-text output is a fact about session
 state, and the harness has to work with the layout it is given.
 """
+import re  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -51,7 +53,7 @@ from harness.cosmic.state import (  # noqa: E402
     snapshot_config,
 )
 from harness.display.randr import cosmic_randr, enabled_outputs, output_at, to_norm  # noqa: E402
-from harness.dotool import key, mouseto, type_text  # noqa: E402
+from harness.dotool import key, mouseto, send_keys, type_text  # noqa: E402
 from workflows.cosmic_settings import CosmicSettingsWorkflow  # noqa: E402
 
 ITEM = "added.window_placement"
@@ -112,6 +114,136 @@ def park_pointer(outputs, output_name: str) -> dict:
             "norm": [round(norm_x, 4), round(norm_y, 4)], "frame_point": [width // 2, height // 2]}
 
 
+def open_only(workflow: CosmicSettingsWorkflow, label: str, artifacts: RunArtifacts) -> list[int] | None:
+    """Open COSMIC Settings and return its window box, leaving it open."""
+    workflow._closed = False
+    baseline, _ = workflow._shoot(ITEM, "setup", f"{label}-baseline")
+    workflow.baseline = baseline
+    key("leftmeta")
+    time.sleep(1.2)
+    type_text("cosmic settings", delay=0.09)
+    time.sleep(1.0)
+    key("enter")
+    time.sleep(OPEN_WAIT)
+    from harness.gui.framediff import changed
+
+    frame, _ = workflow._shoot(ITEM, "verify", f"{label}-opened")
+    _total, boxes = changed(workflow.baseline, frame) if frame is not None else (0, [])
+    return boxes[0] if boxes else None
+
+
+def window_box(workflow: CosmicSettingsWorkflow, label: str) -> tuple[list[int] | None, str | None]:
+    """Where the open window is now: its box and the output under its centre.
+
+    Measured the same way as at launch - the region that differs from the desktop with no window in it.  The old
+    region reverts to the desktop when the window moves, so one baseline keeps working for a whole sequence of
+    moves, and the answer is the compositor's geometry rather than a guess from the last input sent.
+    """
+    from harness.gui.framediff import changed
+
+    frame, _ = workflow._shoot(ITEM, "verify", label)
+    _total, boxes = changed(workflow.baseline, frame) if frame is not None else (0, [])
+    box = boxes[0] if boxes else None
+    if not box:
+        return None, None
+    here = output_at(workflow.outputs, box[0] + box[2] // 2, box[1] + box[3] // 2)
+    return box, here.name if here else None
+
+
+def send_chord(modifiers: list[str], keysym: str) -> None:
+    """One chord, held in the order a keyboard would hold it."""
+    script = [f"keydown {modifier}" for modifier in modifiers]
+    script.append(f"key {keysym}")
+    script.extend(f"keyup {modifier}" for modifier in reversed(modifiers))
+    send_keys(script)
+
+
+def shortcut_defaults() -> list[str]:
+    """The compositor's shipped shortcut file, filtered to the entries that could move a window.
+
+    This is the same source the workflow's `WINDOW_SHORTCUTS` table was read from
+    (`/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults`), chosen because it is what is
+    actually bound: the panel applet's help text says `Move window  Shift + Super + arrows`, and the arrow
+    chords in the file turned out to be `Focus(...)`, not movement.  So the file is re-read here rather than
+    trusted from that table - and the answer is printed, not assumed.
+    """
+    path = Path("/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults")
+    if not path.is_file():
+        return [f"(no shipped shortcut file at {path})"]
+    hits = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if re.search(r"Move|Output|Swap|Focus|Floating", line):
+            hits.append(line.strip())
+    return hits
+
+
+def phase_e(workflow: CosmicSettingsWorkflow, artifacts: RunArtifacts, wanted, other) -> dict:
+    """Can the compositor's own keyboard verb put the window on `wanted`?  Judged by the window box.
+
+    A drag cannot: `drag()` requires both endpoints on one output, and the harness cannot express a pointer
+    path that crosses outputs.  A chord can, because the compositor does the moving.  The chord is tried once
+    first - a press that moves the window 60 px is a different finding from one that does nothing - and only
+    then repeated, with the box re-measured each press so an overshoot is visible and reversible.
+    """
+    print("== phase E: the shipped shortcuts, and whether a chord moves the window", flush=True)
+    for line in shortcut_defaults():
+        print(f"  {line}", flush=True)
+
+    box, landed = None, None
+    if not settings_running():
+        box = open_only(workflow, "E-open", artifacts)
+        box, landed = window_box(workflow, "E-start")
+    else:
+        box, landed = window_box(workflow, "E-start")
+    print(f"  window {box} on {landed}; wanted {wanted.name}", flush=True)
+
+    outcome = {"start_box": box, "start_on": landed, "wanted": wanted.name, "tried": []}
+    chords = [(["leftshift", "leftmeta"], name)
+              for name in ("Left", "Right", "Up", "Down")]
+    for modifiers, keysym in chords:
+        if landed == wanted.name:
+            break
+        chord_name = "+".join(modifiers + [keysym])
+        probe = {"chord": chord_name, "presses": []}
+        before = box
+        send_chord(modifiers, keysym)
+        time.sleep(1.2)
+        box, landed = window_box(workflow, f"E-{keysym}-once")
+        moved = (before or [0, 0, 0, 0]) != (box or [0, 0, 0, 0])
+        probe["presses"].append({"box": box, "on": landed, "moved": moved})
+        print(f"  [{probe['chord']}] one press: {before} on {landed} -> {box} on {landed} "
+              f"moved={moved}", flush=True)
+        if not moved:
+            outcome["tried"].append(probe)
+            continue
+        # It moves.  Repeat toward the wanted output, bounded, re-measuring every press.
+        for step in range(2, 25):
+            if landed == wanted.name:
+                break
+            send_chord(modifiers, keysym)
+            time.sleep(1.0)
+            box, landed = window_box(workflow, f"E-{keysym}-{step}")
+            probe["presses"].append({"box": box, "on": landed, "moved": True})
+        probe["landed_on"] = landed
+        outcome["tried"].append(probe)
+        print(f"  [{probe['chord']}] after {len(probe['presses'])} presses: window {box} on {landed}",
+              flush=True)
+        if landed != wanted.name:
+            # Put it back the way it was, so the next phase starts from the state this phase found.
+            opposite = {"Left": "Right", "Right": "Left", "Up": "Down", "Down": "Up"}[keysym]
+            for _ in range(len(probe["presses"])):
+                send_chord(modifiers, opposite)
+                time.sleep(0.6)
+            box, landed = window_box(workflow, f"E-{keysym}-restored")
+            print(f"  [{probe['chord']}] reversed: window {box} on {landed}", flush=True)
+    outcome["end_box"] = box
+    outcome["end_on"] = landed
+    outcome["reached_wanted"] = landed == wanted.name
+    artifacts.save_detection(ITEM, "verify", outcome, step="placement-chords")
+    print(f"  VERDICT phase E: reached {wanted.name}={outcome['reached_wanted']}", flush=True)
+    return outcome
+
+
 def main() -> int:
     write_mode = "--write" in sys.argv[1:]
     artifacts = RunArtifacts.create(
@@ -166,6 +298,10 @@ def main() -> int:
     boxes_d = {name: item["window"] for name, item in results["D"].items()}
     print(f"  pointer hypothesis: {boxes_d}  decides placement="
           f"{len(set(str(box) for box in boxes_d.values())) > 1}", flush=True)
+
+    # ---- E: the compositor's own move verb, judged by the window box
+    if "--no-chords" not in sys.argv[1:]:
+        results["E"] = phase_e(workflow, artifacts, biggest, other)
 
     # ---- C: does a key phase B found *cause* the placement?
     if write_mode:

@@ -231,6 +231,53 @@ def ask_anchor_with_model(
     return [word for word in answer.replace(",", " ").split() if word][:3]
 
 
+def transcribe_with_model(
+    sheet_path: str,
+    what: str,
+    *,
+    llm=None,
+    options: dict | None = None,
+    artifacts=None,
+    item_id: str | None = None,
+    phase: str = "detect",
+    step: str = "som_transcribe",
+    active_image: str | Path | None = None,
+    extra_context: str = "",
+) -> dict[str, Any]:
+    """Ask the model to **transcribe** a picture instead of locating something in it.
+
+    This exists because tesseract has a floor on text height that a panel strip crosses.  Measured on the
+    archived 26.04 crop of the top panel (`items/time.twenty_four_hour_everywhere/verify/014-top-band-strip.png`,
+    2560x40 at scale 100 %): every reading of it is noise - `=`/`-`/`~` runs at up-scales 3, 4, 6 and 8,
+    psm 6, 7 and 11, normal and inverted, with and without a border - while the same crop at 3x is plainly
+    `Dec 25, 7:58 PM` to a viewer.  A clock the harness cannot read is a tooling gap; the same crop read by
+    the model that already picks marked candidates gives the reading the verdict needs.
+
+    Returns ``{"text": str | None, "note": str | None, "reply": str | None}``.  Never raises: a perception
+    failure has to come back as a missing reading, not as a product verdict.
+    """
+    prompt = (
+        f"This image is a crop of {what}. Transcribe the visible text character for character, in reading "
+        "order, exactly as it is drawn - do not correct spelling, do not describe icons or colours, and do "
+        "not invent text that is not legible. Numbers and punctuation matter: a clock's digits, colon and "
+        "AM/PM are the whole point of the reading. "
+        f"{extra_context}"
+        "Reply in two parts: one short sentence of reasoning, then a final line exactly `TEXT: <transcription>`, "
+        "or `TEXT: NONE` if nothing is legible."
+    )
+    raw, _detection = ask_about_sheet(
+        sheet_path, prompt,
+        llm=llm, options=options, artifacts=artifacts, item_id=item_id,
+        phase=phase, step=step, target_element=what,
+        active_image=active_image, extra={"purpose": "transcription"},
+    )
+    answer = answer_segment(raw, marker="text:")
+    if not answer or answer.strip().upper().startswith("NONE"):
+        return {"text": None, "note": "no transcription" if not answer else "the model read nothing",
+                "reply": raw}
+    return {"text": answer.strip(), "note": None, "reply": raw}
+
+
 def locate(
     frame,
     frame_path: "str | Path",

@@ -89,6 +89,26 @@ def _normalize_to_twelve(settings, reason: str) -> None:
                  config_roots=(CONFIG_ROOT, STATE_ROOT))
 
 
+def _panel_band(settings, *, item_id: str, stage: str) -> dict:
+    """One reading of the top panel, or a skip when nothing in it could be read.
+
+    Both halves of item 32 compare what the panel **says** against what the config says, so an illegible
+    reading has to stop the item rather than decide it.  Measured on 26.04 (bundle
+    `20261226T015320Z-3112d8`): the before-state assertion failed over the string `'I ea ae eee'`, while the
+    crop that reading was made from - archived in that bundle, viewed afterwards - plainly draws
+    `Dec 25, 7:58 PM`.  The harness reads the band with OCR, then with the model; when neither finds a
+    clock-shaped token the honest result is "this harness cannot read this panel", which is a reading gap.
+    """
+    band = settings.panel_band(item_id=item_id, evidence=True, model_fallback=True)
+    if not band.get("plausible_clock"):
+        pytest.skip(
+            f"the {stage} reading of the top panel was not legible: "
+            f"{[entry.get('text') for entry in band.get('readings', [])]} holds no clock-shaped token and the "
+            f"model read nothing either.  A panel this harness cannot read cannot judge what the panel draws; "
+            f"the strip crops and the model's sheet are in this bundle under {item_id}.")
+    return band
+
+
 def test_the_preview_follows_the_toggle_and_writes_one_key(settings, clock_page):
     """The Settings-preview half of item 32, plus the key that stores it."""
     _normalize_to_twelve(settings, "before the preview assertions")
@@ -144,7 +164,7 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
     half that is broken.
     """
     _normalize_to_twelve(settings, "before the panel assertions")
-    before_panel = settings.panel_band(item_id=TWENTY_FOUR, evidence=True)
+    before_panel = _panel_band(settings, item_id=TWENTY_FOUR, stage="before-state")
     assert CLOCK_12.search(before_panel.get("text") or ""), (
         f"before-state was not a 12-hour panel clock: {before_panel.get('text')!r}")
 
@@ -163,11 +183,12 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
         for wait in PANEL_GRACE_SECONDS:
             time.sleep(wait - elapsed)
             elapsed = wait
-            band = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+{wait}", evidence=True)
+            band = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+{wait}", evidence=True, model_fallback=True)
             readings.append({"after_seconds": wait, "text": band.get("text"),
                              "output": band.get("output"), "box": band.get("box"),
-                             "height": band.get("height")})
-            if not CLOCK_12.search(band.get("text") or ""):
+                             "height": band.get("height"),
+                             "how": band.get("how"), "plausible": bool(band.get("plausible_clock"))})
+            if band.get("plausible_clock") and not CLOCK_12.search(band.get("text") or ""):
                 result.data["panel_readings"] = readings
                 return
 
@@ -179,10 +200,21 @@ def test_the_top_panel_clock_follows_the_toggle(settings, clock_page):
         box = readings[-1].get("box") or [0, 0, 0, 0]
         nudge = settings.nudge_pointer(box[0] + box[2] // 2, box[1] + box[3] + 30)
         time.sleep(1.0)
-        nudged = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+nudge", evidence=True)
+        nudged = settings.panel_band(item_id=f"{TWENTY_FOUR}.panel+nudge", evidence=True, model_fallback=True)
         readings.append({"after_seconds": elapsed, "text": nudged.get("text"),
                          "output": nudged.get("output"), "box": nudged.get("box"),
-                         "height": nudged.get("height"), "after_pointer_nudge": True})
+                         "height": nudged.get("height"), "after_pointer_nudge": True,
+                         "how": nudged.get("how"), "plausible": bool(nudged.get("plausible_clock"))})
+        if not any(entry.get("plausible") for entry in readings):
+            # Including after the nudge, nothing this item read off the panel was legible.  "The panel still
+            # reads 12-hour" is a claim about text the harness never saw, and on 26.04 that is exactly what the
+            # readings were: noise from OCR at every band height, and no transcription from the model.  The
+            # halves that could be witnessed - the key written, the Settings preview changed - already passed.
+            pytest.skip(
+                f"no reading of the top panel in this item was legible "
+                f"{[(entry.get('text'), entry.get('plausible')) for entry in readings]}, so 'the panel still "
+                f"reads 12-hour' is not a claim this harness may make.  The band crops and the model's sheet "
+                f"are archived under {TWENTY_FOUR}.")
         followed_after_move = not CLOCK_12.search(nudged.get("text") or "")
 
         # Versions go with the claim: "the panel does not follow the toggle" is worth reporting as a
@@ -396,14 +428,14 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
     only shows after a move is the stale-repaint class, not a broken setting.
     """
     start = _seconds_state()
-    before = settings.panel_band(item_id=SECONDS, evidence=True)
+    before = settings.panel_band(item_id=SECONDS, evidence=True, model_fallback=True)
     before_text = before.get("text") or ""
     # Established, not trusted, for the reason in the preview test: the panel half was skipped on
     # 2026-12-24 because an earlier test's cleanup had left seconds on, and the skip message contained the
     # panel reading `Dec 24, 4:01:45 PM` - a clock with seconds, which is the behaviour this item claims.
     # A box that starts in the post-state cannot show the change, so the pre-state is put in place first.
     _set_seconds(settings, False, item_id=f"{SECONDS}.panel-off")
-    before = settings.panel_band(item_id=f"{SECONDS}.panel-off-read", evidence=True)
+    before = settings.panel_band(item_id=f"{SECONDS}.panel-off-read", evidence=True, model_fallback=True)
     before_text = before.get("text") or ""
     move = _set_seconds(settings, True, item_id=f"{SECONDS}.panel-on")
     readings: list[dict] = []
@@ -419,21 +451,31 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
         for wait in PANEL_GRACE_SECONDS:
             time.sleep(max(0.0, wait - elapsed))
             elapsed = wait
-            band = settings.panel_band(item_id=f"{SECONDS}.panel+{wait}", evidence=True)
+            band = settings.panel_band(item_id=f"{SECONDS}.panel+{wait}", evidence=True, model_fallback=True)
             text = band.get("text") or ""
             readings.append({"after_seconds": wait, "text": text,
-                             "seconds": bool(CLOCK_SECONDS.search(text))})
+                             "seconds": bool(CLOCK_SECONDS.search(text)),
+                             "how": band.get("how"), "plausible": bool(band.get("plausible_clock"))})
             if CLOCK_SECONDS.search(text):
                 return
 
         box = before.get("box") or [0, 0, 0, 0]
         settings.nudge_pointer(box[0] + box[2] // 2, box[1] + box[3] + 30)
         time.sleep(1.0)
-        nudged = settings.panel_band(item_id=f"{SECONDS}.panel+nudge", evidence=True)
+        nudged = settings.panel_band(item_id=f"{SECONDS}.panel+nudge", evidence=True, model_fallback=True)
         nudged_text = nudged.get("text") or ""
         readings.append({"after_seconds": elapsed, "text": nudged_text,
                          "seconds": bool(CLOCK_SECONDS.search(nudged_text)),
-                         "after_pointer_nudge": True})
+                         "after_pointer_nudge": True,
+                         "how": nudged.get("how"), "plausible": bool(nudged.get("plausible_clock"))})
+        if not any(entry.get("plausible") for entry in readings):
+            # Same rule as the 24-hour half: seconds in the panel is a claim about drawn text, and every
+            # reading of it here was illegible, so the item cannot be judged either way.
+            pytest.skip(
+                f"no reading of the top panel in this item was legible "
+                f"{[(entry.get('text'), entry.get('plausible')) for entry in readings]}, so 'the panel shows no "
+                f"seconds' is not a claim this harness may make.  {SECONDS_KEY}={move['to']} is witnessed in the "
+                f"config; the band crops and the model's sheet are archived under {SECONDS}.")
         mechanism = (
             "the strip shows seconds **after a pointer nudge**, so the value reached the applet and only the "
             "damage is missing - the stale-repaint class, measured across this UI"

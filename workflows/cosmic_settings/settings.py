@@ -45,7 +45,7 @@ from harness.display.randr import Output, cosmic_randr, frame_size, layout_repor
 from harness.dotool import (click, drag_and_drop, key, mouseto, send_keys, type_text,
                             wheel)
 from harness.gui.driver import scratch_dir
-from harness.gui.locate import locate
+from harness.gui.locate import locate, transcribe_with_model
 from harness.gui.framediff import changed
 from harness.gui.ocr import (OcrUnavailable, find_phrase, ocr_line, read_words,
                          words_in_region)
@@ -54,7 +54,7 @@ from harness.gui.slider import read_track
 from harness.screenshots import capture
 from harness.workflows.base import Workflow, WorkflowResult
 
-__all__ = ["CosmicSettingsWorkflow", "SIDEBAR_LABELS"]
+__all__ = ["CosmicSettingsWorkflow", "SIDEBAR_LABELS", "pick_band_reading", "CLOCK_TOKEN"]
 
 #: sidebar label as it reads on screen, per page key.  Measured legible by OCR on both COSMIC boxes:
 #: `Network & wireless  Bluetooth  Accessibility  Desktop  Displays  Sound  Power & battery
@@ -142,6 +142,41 @@ WINDOW_SHORTCUTS = {"tile_workspace": ("leftmeta", "y"), "maximize": ("leftmeta"
 #: 40 px is the measured panel height on the 24.04 box; a scaled output draws a taller panel, so a
 #: couple of extra heights are tried and the most legible reading wins.
 PANEL_BAND_HEIGHTS = (40, 56, 72)
+
+#: what makes one band reading worth believing.  Not "the most characters": on 26.04 the winner was
+#: `I ea ae eee` (11 characters) from a scale-1 panel whose 13 px text tesseract cannot segment, and that
+#: string then decided two product verdicts (`before-state was not a 12-hour panel clock`).  A clock-shaped
+#: token is the shape of what the panel is *for*, so it is what decides which reading to trust; callers get
+#: `plausible_clock` and skip on it instead of failing a claim about text they could not read.
+CLOCK_TOKEN = re.compile(r"\d{1,2}:\d{2}")
+
+
+def pick_band_reading(readings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Which reading of an edge strip to believe, and whether any of them can be believed.
+
+    The rule this replaces was "most characters wins", and on 26.04 it chose noise: a scale-1 panel band OCR'd
+    to `I ea ae eee` (11 characters), which beat every shorter reading, and the clock item then failed a
+    before-state assertion about text that had never been on screen (bundle `20261226T015320Z-3112d8`; the
+    archived crop of that same strip reads `Dec 25, 7:58 PM` when looked at).  Plausibility comes first - a
+    reading with a clock-shaped token - and character count only ranks readings that already look like a clock.
+
+    `plausible_clock` is the part a caller has to act on.  When it is false the harness could not read the
+    strip, and the item's verdict must be a skip naming that gap: a claim about drawn text needs a reading of
+    drawn text.
+    """
+    if not readings:
+        return None
+    plausible = [reading for reading in readings if CLOCK_TOKEN.search(reading.get("text") or "")]
+    best = dict(max(plausible or readings, key=lambda reading: len(reading.get("text") or "")))
+    best["readings"] = readings
+    best["plausible_clock"] = bool(plausible)
+    if not plausible:
+        best["note"] = (
+            "no reading of this strip contained a clock-shaped token (tried "
+            f"{[(entry.get('output'), entry.get('height'), (entry.get('text') or '')[:24]) for entry in readings]}"
+            "); this strip is illegible to the harness, which is a reading gap and not a clock the product is "
+            "drawing wrong")
+    return best
 
 
 class CosmicSettingsWorkflow(Workflow):
@@ -1449,7 +1484,7 @@ class CosmicSettingsWorkflow(Workflow):
 
     def panel_band(self, *, item_id: str | None = None, height: int | None = None,
                    output: str | None = None, edge: str = "top",
-                   evidence: bool = False) -> dict[str, Any]:
+                   evidence: bool = False, model_fallback: bool = False) -> dict[str, Any]:
         """Read one edge strip as text, on every enabled output and at a few heights.
 
         The panel is the out-of-band witness for the time-format and power-applet items: COSMIC draws a
@@ -1480,20 +1515,32 @@ class CosmicSettingsWorkflow(Workflow):
             return {"text": None, "note": f"no enabled output named {output!r}"}
         heights = (height,) if height else PANEL_BAND_HEIGHTS
         readings: list[dict[str, Any]] = []
+        crops: dict[tuple[str, int], tuple[Any, list[int]]] = {}
         for target in targets:
             for band_height in heights:
                 strip, box = self.strip_snapshot(edge=edge, item_id=item_id, height=band_height,
                                                  output=target.name)
                 if strip is None or box is None or strip.size == 0:
                     continue
+                crops[(target.name, band_height)] = (strip, box)
                 text = ocr_line(strip, [0, 0, box[2], box[3]]) or ""
                 readings.append({"output": target.name, "box": box, "height": band_height,
                                  "edge": edge, "scale": target.scale, "text": text,
-                                 "characters": len(text)})
+                                 "characters": len(text), "how": "ocr"})
         if not readings:
             return {"text": None, "note": "no strip could be cropped from any enabled output"}
-        best = dict(max(readings, key=lambda reading: reading["characters"]))
-        best["readings"] = readings
+        if model_fallback and not any(CLOCK_TOKEN.search(reading["text"]) for reading in readings):
+            # No reading of any band contains a clock-shaped token.  Before that becomes a verdict about what
+            # the panel draws, ask the model what the strip says: on the 26.04 box a scale-1 panel's 13 px text
+            # OCRs to `- = ~` noise at every upscale and psm tried, while the same crop at 3x is plainly
+            # `Dec 25, 7:58 PM`.  Only on request: a model call costs tens of seconds, and the slider and
+            # auto-hide items measure the strip's geometry, where a failed text read costs them nothing.
+            model_reading = self._band_with_model(crops=crops, edge=edge, item_id=item_id)
+            if model_reading is not None:
+                readings.append(model_reading)
+        best = pick_band_reading(readings)
+        if best is None:
+            return {"text": None, "note": "no strip could be cropped from any enabled output"}
         if self.artifacts is not None and item_id:
             self.artifacts.save_detection(item_id, "verify", best, step=f"{edge}-band")
         # Geometry of what was read, so a claim about the panel can be checked against a number and not only
@@ -1501,6 +1548,13 @@ class CosmicSettingsWorkflow(Workflow):
         # slider is supposed to change both, and *which way* they move is the difference between "the control
         # works" and "the control is inverted" - on 2026-12-23 a move that wrote `size=S` and slid the handle
         # toward `Small` was reported by the watcher as the desktop getting **bigger**.
+        #
+        # Measured from the crop of the reading that won, not from the last crop the loop tried: that is the
+        # same mistake the `edge` parameter had to be added to fix (the pixel half of a measurement taken from
+        # a different strip than the text half).
+        box = best["box"]
+        winner = crops.get((best["output"], best["height"]))
+        strip = winner[0] if winner else strip
         heights, y_extremes = [], []
         try:
             read = [entry for entry in read_words(strip)
@@ -1540,6 +1594,48 @@ class CosmicSettingsWorkflow(Workflow):
                 except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
                     print(f"  [cosmic] could not archive the {edge} band crop: {error}", flush=True)
         return best
+
+    def _band_with_model(self, *, crops: dict[tuple[str, int], tuple[Any, list[int]]], edge: str,
+                         item_id: str | None) -> dict[str, Any] | None:
+        """Read the strip with the model when OCR found no clock in any of its crops.
+
+        The crop is sent upscaled 3x, which is the size at which the archived 26.04 band becomes readable - the
+        raw 2560x40 crop OCRs to `- = ~` noise at up-scales 3, 4, 6 and 8 with psm 6, 7 and 11, normal and
+        inverted, while the 3x copy says `Dec 25, 7:58 PM`.  The tallest crop is the one sent, because that is
+        where the drawn text has the most pixels.
+
+        Returns a reading shaped like the OCR ones (`how="model"` instead), or ``None`` when the model gives no
+        transcription.  Never raises: a perception failure has to arrive as a missing reading, and the caller
+        then reports `plausible_clock: False` so the test skips instead of failing a product claim over text it
+        could not read.
+        """
+        if not crops:
+            return None
+        (output, band_height), (strip, box) = max(crops.items(), key=lambda entry: entry[0][1])
+        try:
+            import cv2
+
+            sheet = Path(scratch_dir()) / f"band-{edge}-{item_id}-{output}-{band_height}-model-sheet.png"
+            cv2.imwrite(str(sheet), cv2.resize(strip, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
+            answer = transcribe_with_model(
+                str(sheet),
+                f"the {edge} edge strip of a COSMIC desktop (the panel), photographed at 3x scale",
+                artifacts=self.artifacts, item_id=item_id, phase="verify", step=f"{edge}-band-model",
+                extra_context="A COSMIC panel strip normally holds a workspace switcher, an application menu, "
+                              "a date and clock somewhere in the middle, and status icons at the right end. ",
+            )
+        except Exception as error:  # noqa: BLE001 - perception plumbing must not decide a verdict
+            print(f"  [band] could not put the {edge} strip in front of the model: {error}", flush=True)
+            return None
+        text = (answer.get("text") or "").strip()
+        if not text:
+            print(f"  [band] the model read no text on the {edge} strip of {output}: {answer.get('note')}",
+                  flush=True)
+            return None
+        print(f"  [band] model read of the {edge} strip on {output} (band {band_height} px): {text!r}",
+              flush=True)
+        return {"output": output, "box": box, "height": band_height, "edge": edge, "scale": None,
+                "text": text, "characters": len(text), "how": "model"}
 
     # ------------------------------------------------------- stale repaint (COSMIC-wide)
 

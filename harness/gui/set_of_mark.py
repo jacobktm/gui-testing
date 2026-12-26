@@ -377,19 +377,21 @@ PICK_INSTRUCTION = ("Reply in two parts: one short sentence of reasoning, then a
                     "`PICK: <colour>` (or `PICK: <colour> <shape>` if a shape was offered), or `PICK: NONE`.")
 
 
-def answer_segment(raw: str | None) -> str:
-    """The part of a reply that states the answer: text after the last `PICK:`, else the whole reply.
+def answer_segment(raw: str | None, marker: str = "pick:") -> str:
+    """The part of a reply that states the answer: text after the last `marker`, else the whole reply.
 
     Parsing only the answer is what makes a reasoning model usable here.  Its reasoning names other elements
     on purpose ("the red box is the value, so it is not this"), and a parser that reads the whole reply as an
     answer throws away a correct pick - measured, exactly that happened before this function existed.
+
+    `marker` is the word the prompt told the model to end with: `PICK:` for a choice between marks, `TEXT:`
+    for a transcription (see `locate.transcribe_with_model`), whose answer is a sentence rather than an id.
     """
     if not raw:
         return ""
-    lowered = raw.lower()
-    marker = lowered.rfind("pick:")
-    if marker >= 0:
-        return raw[marker + len("pick:"):].strip()
+    at = raw.lower().rfind(marker)
+    if at >= 0:
+        return raw[at + len(marker):].strip()
     # No PICK line: fall back to the last non-empty line, which is where a stated conclusion goes.
     lines = [line.strip() for line in raw.strip().splitlines() if line.strip()]
     return lines[-1] if lines else ""

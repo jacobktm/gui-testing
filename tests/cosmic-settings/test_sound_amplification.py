@@ -73,10 +73,27 @@ def _both_switches() -> dict:
 
 
 def _moved(before: dict, after: dict) -> list[str]:
-    """Which of the two switches changed - the answer to "which row did that click hit?".
+    """Which switches changed **effective state** - the answer to "which row did that click hit?".
 
-    A single-word label drawn twice makes this the only reliable way to know.  The click is aimed at the topmost
-    match, which is the output row, and this is where that is either confirmed or reported as a locator gap.
+    A single-word label drawn twice makes this the only reliable way to know.  The click is aimed at the
+    topmost match, which is the output row, and this is where that is either confirmed or reported as a
+    locator gap.
+
+    Effective state, not the stored value: measured on 26.04 (bundle `20261226T015320Z-3112d8`), the click
+    there wrote `amplification_sink` from absent to `'false'` - a write that changes nothing, because an
+    absent key is already false.  Comparing values called that a move, and the item then failed its
+    "did the click actuate the switch" assertion instead of reporting what actually happened: the click landed
+    on the row and did not actuate the control.
+    """
+    return [which for which in before if before[which]["on"] != after[which]["on"]]
+
+
+def _key_writes(before: dict, after: dict) -> list[str]:
+    """Which switches had their stored value written, whatever it was written to.
+
+    Kept apart from `_moved` on purpose: a write of the same effective value is evidence about **where the
+    click landed** (the row answered, the control did not), and losing that distinction is what turned a
+    harness gap into a failed product item on 26.04.
     """
     return [which for which in before if before[which]["value"] != after[which]["value"]]
 
@@ -148,24 +165,34 @@ def test_the_amplification_switch_changes_its_stored_state(settings, sound_page)
     click = _press_switch(settings, "sink", item_id=f"{ADDED_SWITCH}.click")
     after = _both_switches()
     moved = _moved(start, after)
+    wrote = _key_writes(start, after)
     print(f"[sound] {AMPLIFICATION_ROW!r}: clicked at {click.get('aim')} on the line {click.get('ocr_line')!r}; "
           f"keys {start['sink']['key']}={start['sink']['value']!r} -> {after['sink']['value']!r} and "
           f"{start['source']['key']}={start['source']['value']!r} -> {after['source']['value']!r}; "
-          f"the click reached the {moved or 'no'} switch", flush=True)
+          f"the click changed the state of the {moved or 'no'} switch and the stored value of the "
+          f"{wrote or 'no'} switch", flush=True)
     try:
         if not moved:
-            pytest.skip(f"clicking {AMPLIFICATION_ROW!r} at {click.get('aim')} moved no switch key and no audio "
-                        f"witness ({click['summary']}) - where the switch actually is on this row is this "
+            # Nothing about the switch's state moved.  Whether a value was written says which half of the row
+            # answered, and that is the difference between two harness gaps - the point clicked is not the
+            # control (a write of the same effective value, measured on 26.04: absent -> 'false'), or the click
+            # never reached the row at all.  Neither is a statement about the control: the sibling item
+            # (`test_amplification_raises_the_output_row_and_the_server_agree`) drives the same switch on the
+            # same box through `_set_switch`, which presses until the state moves, and passed in this run.
+            detail = (
+                f"the row answered by writing {wrote} to the value it already had "
+                f"({start['sink']['value']!r} -> {after['sink']['value']!r}), so the point clicked is not the "
+                f"point that actuates the switch on this release"
+                if wrote else "nothing was written either, so the click did not reach the row")
+            pytest.skip(f"clicking {AMPLIFICATION_ROW!r} at {click.get('aim')} changed no switch's state: "
+                        f"{detail} ({click['summary']}).  Where the switch actually is on this row is this "
                         f"harness's gap, not the control's verdict")
         assert "sink" in moved, (
-            f"the click on {AMPLIFICATION_ROW!r} anchored below {SECTION_OF['sink']!r} wrote {moved} - the "
+            f"the click on {AMPLIFICATION_ROW!r} anchored below {SECTION_OF['sink']!r} moved {moved} - the "
             f"{moved[0]} switch, not the sink's.  Aiming was at {click.get('aim')}; the page offers "
             f"{AMPLIFICATION_ROW!r} at {click.get('candidates_y')} and the anchor chose "
             f"{click.get('choice')!r}.  This is a locator gap: the item cannot be judged for the output device "
             f"until the anchor picks the right one of the two rows that carry the label")
-        assert after["sink"]["on"] != start["sink"]["on"], (
-            f"the sink switch's key read {start['sink']['value']!r} then {after['sink']['value']!r}: the key "
-            f"exists on both sides and did not change value, so the click did not actuate the switch it named")
         settings.artifacts.record_item(
             ADDED_SWITCH, status="passed",
             summary=f"one click on {AMPLIFICATION_ROW!r} at {click.get('aim')} wrote "

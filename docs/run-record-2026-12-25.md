@@ -1625,3 +1625,58 @@ the model fallback (`_band_needs_another_look(readings, edge=…)`), so they can
 Ten pins in `tests/test_row_affordance.py` restate the old band as a non-overlap assertion, pin the measured row
 against the pencil's box, pin the value-word mistake directly, and show that a band starting below the icon finds no
 icon — the detector was never the problem, its window was.
+
+## 24.04's full 33-item suite at the current digest: 31 / 1 / 1, and placement is no longer a variable there
+
+Bundle `20261226T063438Z-eaa5ff` (digest `93b92bc`):
+
+```
+passed: 31   failed: 1   skipped: 1   not_run: 0   Run status: failed
+```
+
+The placement record is the good news and it is unambiguous — **all 33 settings sessions** in that run read:
+
+```
+window [431, 161, 1059, 798] on eDP-1 | wanted eDP-1 | launches 1 | restored False | moved_by_chord False
+```
+
+One launch on the scale-2 output, every time, in a suite that opens and closes the app dozens of times.  The
+remembered HDMI-A-1 placement that cost six items in `20261226T015444Z-ad7887` is gone after a fresh arm, and
+`MoveToOutput` was never needed (`moved_by_chord` false throughout) — which is why that lever remains unexercised
+rather than proven.
+
+### The failure was my pattern, and its own message disproved it
+
+```
+com.system76.CosmicAppletTime/v1/show_seconds reads true, the page is showing a clock, and that clock has no
+seconds field: '… December 26, 2026 1:12:;04AM at Date & time …'
+```
+
+`1:12:;04AM` is a clock **with** seconds: `1:12`, a colon, a `;` misread for a digit, `04`.  `CLOCK_SECONDS`
+required `HH:MM:SS`, so the run reported a product fault for this harness's reading.  Note what was *right* in
+that run — the key was toggled and witnessed, the pane was closed, the clock was read — so the only wrong part was
+the regex.
+
+`_seconds_in(text)` replaces it and answers three ways, because the two halves of item 33 must not disagree about
+what a seconds field is:
+
+| `seen` | when | what the item may do |
+| --- | --- | --- |
+| `True` | read exactly, or through **punctuation only** (`[^\w\s]{1,3}` between minutes and seconds) | pass, and say which |
+| `False` | the clock reads **cleanly** and has no seconds | fail the product, quoting that clean clock |
+| `None` | no well-formed clock in the read | re-read once, then skip |
+
+The tolerance is punctuation-only on purpose: a clock without seconds separates its time from everything else with
+whitespace, so `1:12 AM`, `22:30`, `1:12, 2026` and `10:30: the time` cannot be crossed into a false seconds
+reading.  Eight pins, every string quoted from a lab box.
+
+### The skip stayed, and it is the right kind of skip
+
+```
+Skipped: test_a_volume_drag_does_not_reset_the_balance
+  the volume drag did not land (target 94, channels {'front-left': 49, 'front-right': 41}) - the row's own verdict
+  belongs to test_sound_volume.py, and with no volume move there is nothing here that could have reset anything
+```
+
+That is a slider locator gap on this box, reported as one, with the numbers the aim produced.  The balance item does
+not pretend to have moved volume and does not blame the sound stack.

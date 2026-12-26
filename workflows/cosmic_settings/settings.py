@@ -1532,12 +1532,32 @@ class CosmicSettingsWorkflow(Workflow):
                 # evidence in the bundle at all: the candidate list existed only in the run log, which is why
                 # this item's skips could not be reviewed against the screenshots.
                 self.artifacts.save_detection(item_id, "verify", report, step="edit-row-failed")
-            tried = [(attempt["candidate"], attempt["row_pixels"], attempt["focused_entry"])
-                     for attempt in attempts]
+            tried = [(attempt["candidate"], attempt["row_pixels"], attempt["page_still_expected"],
+                      attempt["focused_entry"]) for attempt in attempts]
+            # Which half failed changes what the next person does, and the old message said the wrong half.
+            # Measured on 26.04 (bundle `20261226T064413Z-d3e102`): the two hostname items skipped with
+            # "typing never repainted the row (best 21319 px, needs 250)" - a sentence that contradicts its own
+            # numbers.  Those candidates *did* make the row answer (21319 and 23611 px, both far past the 250 px
+            # floor); what rejected them was the page guard, because the phrase that has to stay on the page
+            # vanished - the keystrokes went to the search field, which is the known failure of this row.
+            answered = [attempt for attempt in attempts if attempt["took_value"]]
+            navigated = [attempt for attempt in answered if not attempt["page_still_expected"]]
+            if navigated:
+                detail = (f"{len(navigated)} of {len(attempts)} point(s) did make {label!r} answer "
+                          f"({[attempt['candidate'] for attempt in navigated]} at "
+                          f"{[attempt['row_pixels'] for attempt in navigated]} px, past the "
+                          f"{self.ROW_FOCUS_PX} px floor), but the page guard {page_guard!r} vanished while "
+                          f"typing: the click focused something that is not this row's entry - on this page "
+                          f"that is the sidebar search field")
+            elif answered:
+                detail = (f"{len(answered)} point(s) made the row answer without the guard failing, and none "
+                          f"was accepted: {[(attempt['candidate'], attempt['row_pixels']) for attempt in answered]}")
+            else:
+                detail = (f"typing never repainted the row (best {best_pixels} px, needs "
+                          f"{self.ROW_FOCUS_PX})")
             return WorkflowResult(False, item_id,
-                                  f"no point along the {label!r} row put the caret in an entry: typing never "
-                                  f"repainted the row (best {best_pixels} px, needs "
-                                  f"{self.ROW_FOCUS_PX}). Candidates: {tried}",
+                                  f"no point along the {label!r} row put the caret in an entry: {detail}.  "
+                                  f"Candidates (candidate, row px, guard held, accepted): {tried}",
                                   report)
 
         if submit == "tab":
@@ -1763,15 +1783,15 @@ class CosmicSettingsWorkflow(Workflow):
                     readings.append({"output": target.name, "box": box, "height": band_height,
                                      "edge": edge, "scale": target.scale, "text": text,
                                      "characters": len(text), "how": "ocr", "capture": attempt})
-            if any(CLOCK_TOKEN.search(reading["text"]) for reading in readings):
+            if not self._band_needs_another_look(readings, edge=edge):
                 break
             if attempt == 1:
-                print(f"  [band] no clock in any {edge} band read "
+                print(f"  [band] nothing readable in any {edge} band read "
                       f"({[r['text'][:24] for r in readings]}); re-capturing once before asking the model",
                       flush=True)
         if not readings:
             return {"text": None, "note": "no strip could be cropped from any enabled output"}
-        if model_fallback and not any(CLOCK_TOKEN.search(reading["text"]) for reading in readings):
+        if model_fallback and self._band_needs_another_look(readings, edge=edge):
             # No reading of any band contains a clock-shaped token.  Before that becomes a verdict about what
             # the panel draws, ask the model what the strip says: on the 26.04 box a scale-1 panel's 13 px text
             # OCRs to `- = ~` noise at every upscale and psm tried, while the same crop at 3x is plainly
@@ -1836,6 +1856,23 @@ class CosmicSettingsWorkflow(Workflow):
                 except Exception as error:  # noqa: BLE001 - losing an artifact must not change a verdict
                     print(f"  [cosmic] could not archive the {edge} band crop: {error}", flush=True)
         return best
+
+    @staticmethod
+    def _band_needs_another_look(readings: list[dict[str, Any]], *, edge: str) -> bool:
+        """Whether these readings are missing what **this edge** is supposed to draw.
+
+        The top edge is the panel, and what it is for is a clock, so no clock-shaped token means the strip was not
+        read: measured on 26.04, the same output at the same 40 px band gave 52 legible characters in one capture
+        and `I ea ae eee` in another.
+
+        The bottom edge is the dock, which draws **icons**.  A clock will never appear there, and the first version
+        of this retry asked for a second look at every dock read anyway - six `[band] no clock in any bottom band
+        read` lines in bundle `20261226T064413Z-d3e102`, each costing a fresh frame set, for a strip that was read
+        correctly the first time and whose items measure pixels, not words.
+        """
+        if not readings or edge != "top":
+            return False
+        return not any(CLOCK_TOKEN.search(reading.get("text") or "") for reading in readings)
 
     def _band_with_model(self, *, crops: dict[tuple[str, int], tuple[Any, list[int]]], edge: str,
                          item_id: str | None) -> dict[str, Any] | None:

@@ -80,6 +80,48 @@ class TestWhichReadingWins:
             "as a legible time")
 
 
+class TestOnlyTheEdgeThatShouldHaveAClockAsksForAnotherLook:
+    """The re-capture and the model fallback belong to the **panel**, not to every strip the harness crops.
+
+    Measured in 26.04 bundle `20261226T064413Z-d3e102`: six lines of
+    `[band] no clock in any bottom band read (['ony es it']); re-capturing once before asking the model` - for the
+    **dock**, which draws icons and has never contained a clock.  Each line cost a fresh set of frames, and the
+    model call that follows it would have been paid for as well, all of it asking a question with no answer.
+    """
+
+    @staticmethod
+    def _workflow():
+        from workflows.cosmic_settings.settings import CosmicSettingsWorkflow
+
+        return CosmicSettingsWorkflow(artifacts=None)
+
+    def test_an_unreadable_panel_asks_for_another_look(self):
+        assert self._workflow()._band_needs_another_look([{"text": NOISE["text"]}], edge="top") is True, (
+            "the top edge is for a clock, so a strip with no clock-shaped token was not read")
+
+    def test_a_readable_panel_does_not(self):
+        assert self._workflow()._band_needs_another_look([{"text": CLOCK["text"]}], edge="top") is False
+
+    def test_a_dock_never_asks_for_a_clock(self):
+        w = self._workflow()
+        for text in ("", "ony es it", "ON.", "Files Web Mail"):
+            assert w._band_needs_another_look([{"text": text}], edge="bottom") is False, (
+                f"a dock reading of {text!r} is not evidence of a failed capture: the dock draws icons, and "
+                "its items are verified in pixels, not words")
+
+    def test_no_readings_is_not_something_to_retry(self):
+        assert self._workflow()._band_needs_another_look([], edge="top") is False, (
+            "capturing nothing is a different problem from a bad capture: retrying captures nothing again")
+
+    def test_the_model_fallback_uses_the_same_edge_rule(self):
+        """Both retries must agree, or one pays for a question the other has already refused."""
+        source = Path(__file__).resolve().parent.parent.joinpath(
+            "workflows/cosmic_settings/settings.py").read_text()
+        assert source.count("_band_needs_another_look(") >= 3, (
+            "the re-capture and the model fallback should share one criterion; found "
+            f"{source.count('_band_needs_another_look(')} uses")
+
+
 class TestBandReadingRetriesBeforeItGivesUp:
     """A band read goes capture -> re-capture -> model, in that order, and never further.
 

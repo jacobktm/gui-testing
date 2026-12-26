@@ -24,9 +24,16 @@ a bare `pytest tests/` replaying 185 tests on 10.17.90.120 on 2026-12-25.
 """
 from __future__ import annotations
 
-from harness.gui import locate
+import importlib
+
 from harness.gui.set_of_mark import answer_segment
 from workflows.cosmic_settings.settings import CLOCK_TOKEN, pick_band_reading
+
+#: The module, taken by `importlib` rather than by `from harness.gui import locate`: the package re-exports the
+#: **function** `locate` under that same name, so the plain import binds the function and `monkeypatch.setattr`
+#: then fails on it ("function `locate` has no attribute `ask_about_sheet`") - measured on 10.17.91.235 the
+#: first time these tests ran.
+locate_module = importlib.import_module("harness.gui.locate")
 
 #: The reading that decided two product verdicts, copied out of that bundle's `012-top-band.json`.
 NOISE = {"output": "HDMI-A-1", "box": [0, 0, 2560, 40], "height": 40, "edge": "top", "scale": 1.0,
@@ -95,7 +102,7 @@ class TestTranscriptionAnswer:
             sent["prompt"] = prompt
             return "The digits read 7:58 in the middle.\nTEXT: Dec 25, 7:58 PM", {}
 
-        monkeypatch.setattr(locate, "ask_about_sheet", fake_ask)
+        monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
         answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] == "Dec 25, 7:58 PM"
         assert answer["note"] is None
@@ -106,7 +113,7 @@ class TestTranscriptionAnswer:
         def fake_ask(sheet_path, prompt, **kwargs):
             return "Nothing here is legible.\nTEXT: NONE", {}
 
-        monkeypatch.setattr(locate, "ask_about_sheet", fake_ask)
+        monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
         answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] is None
         assert "nothing" in (answer["note"] or "").lower()
@@ -116,6 +123,6 @@ class TestTranscriptionAnswer:
         def fake_ask(sheet_path, prompt, **kwargs):
             return None, {}
 
-        monkeypatch.setattr(locate, "ask_about_sheet", fake_ask)
+        monkeypatch.setattr(locate_module, "ask_about_sheet", fake_ask)
         answer = locate.transcribe_with_model("/tmp/whatever.png", "the top panel strip")
         assert answer["text"] is None

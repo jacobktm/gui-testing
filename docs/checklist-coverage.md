@@ -210,6 +210,16 @@ establish.  That gap was closed the same day: the box's release default is dark 
 establishment click was hitting the already-selected mode; with the fixture fixed, both items passed (run `20261225T232624Z-11b058`), so the 24.04 collection is 33/33 run and green.  The two `test_display_rearrange` items ran and passed for the first time, which a
 single-panel box cannot do at all: the 24.04 machine now has a second enabled output (see the 2026-12-25 run
 record for what that cost in geometry bugs, and for the arrangement this run was taken on).
+**26.04 has now run the same 33-item collection** (it was previously mapped against the 17-test one).  First pass,
+digest `376fef5a`, bundle `20261226T015320Z-3112d8`: **27 passed, 3 failed, 3 skipped, `not_run: 0`**.  The three
+skips are what a deliberately single-output box predicts (both `test_display_rearrange` halves - that coverage
+stays on 24.04, where it passes - and `test_re_committing_the_stored_name_changes_nothing`, which needs the entry
+affordance the preceding item could not establish).  All three failures were then traced to this harness and
+fixed: two time-format items decided by an unreadable panel strip, and the amplification item asserting on a
+stored key instead of effective state.  Re-running exactly those items, bundle `20261226T052609Z-3978a9`:
+**4 passed, 0 failed, 0 skipped**, with the panel evidence in the bundle - `Workspaces Applications Dec 25,
+10:30PM` before the toggle and `Dec 25, 22:30` after it, so the 24-hour claim is witnessed on 26.04 as well.
+
 **Which output the settings window opens on is a precondition of this suite, not a cosmetic detail.**  On 24.04
 the same 33 items, same box, same arrangement: window on eDP-1 (scale 2) - 31 passed / 2 skipped / 0 failed
 (`20261225T215842Z-a86baa`) and again 5 passed / 0 skipped on the modules that had been red (`20261226T061954Z-cd9854`);

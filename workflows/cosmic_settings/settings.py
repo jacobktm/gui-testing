@@ -1424,14 +1424,32 @@ class CosmicSettingsWorkflow(Workflow):
         # 3165-3220, centred at 3192, y = 310: every candidate landed beside the icon, never on it, so the
         # entry never took focus and the item skipped with "no point along the row put the caret in an
         # entry" - a locator gap that had nothing to do with the product.
-        # The band the affordance is searched for in.  Height is the row's icon size, **not** the OCR word
-        # box: on 24.04 the row text measured 7 px tall, and a 28 px band built from `y - 14` came out 12 px
-        # in places, which cannot contain the 14 px pencil - the segmentation then offered nothing at all.
-        scan = [value_word.box[0] + value_word.box[2] + 8, y - self.ICON_HEIGHT // 2,
-                right_edge - (value_word.box[0] + value_word.box[2] + 8), self.ICON_HEIGHT]
+        # The band the affordance is searched for in, and why its old shape missed the icon on 26.04: see
+        # `_affordance_band`.  Height comes from the icon, never from the OCR word box.
+        scan_left, scan_top, scan_width, scan_height = self._affordance_band(
+            label_word, value_word, right_edge)
+        scan = [scan_left, scan_top, scan_width, scan_height]
         before_witness = {command: run_witness(command)["answer"] for command in witnesses}
         attempts: list[dict[str, Any]] = []
         state = {"frame": frame}
+        # The icon ink in the widened band, measured once, before anything aims.  It serves two purposes: the
+        # fallback candidate list, and snapping every other candidate (including the model's own marks) onto the
+        # ink's vertical centre - see `snap_point`.
+        icon_runs = self._ink_runs(state["frame"], scan)
+
+        def snap_point(x: int, aim_y: int) -> tuple[int, int, dict[str, Any] | None]:
+            """Move an aim onto the icon ink that contains it, and onto that ink's own vertical centre.
+
+            The model's marks were *close*: over the annotated sheet for that 26.04 item it answered
+            `red (1703, 369)` and `green (1780, 365)` for the pencil at x 1701-1731 - the x is right, the y is
+            12-38 px below the ink, which spans 327-357.  A mark on a scaled sheet cannot be more precise than
+            the mark, so the pixels get the last word: the aim moves to the ink's centre, and both the proposal
+            and the aim used are recorded.  A model answer with no ink near it is left alone.
+            """
+            for run in icon_runs:
+                if run["left"] - 12 <= x <= run["right"] + 12:
+                    return run["x"], run["y"], run
+            return x, aim_y, None
 
         def try_point(x: int, aim_y: int) -> tuple[bool, dict[str, Any]]:
             """One aim on the row, judged only by what it does to the row's own band.
@@ -1445,7 +1463,8 @@ class CosmicSettingsWorkflow(Workflow):
             gets Escape, and if the page guard vanished the keystrokes went to the search field, so the page is
             rebuilt before the next aim.
             """
-            self._click_frame(x, aim_y, note=f"affordance aim x={x}", item_id=item_id)
+            aim_x, aim_y, snapped = snap_point(x, aim_y)
+            self._click_frame(aim_x, aim_y, note=f"affordance aim x={aim_x}", item_id=item_id)
             time.sleep(1.0)
             type_text(value, delay=0.09)
             time.sleep(1.0)
@@ -1462,7 +1481,11 @@ class CosmicSettingsWorkflow(Workflow):
             took_value = (value.split()[0].lower() in row_reads.lower()
                           or band_pixels >= self.ROW_FOCUS_PX)
             ok = bool(took_value and guarded)
-            attempts.append({"candidate": f"x={x},y={aim_y}", "x": x, "row_reads": row_reads,
+            attempts.append({"candidate": f"x={aim_x},y={aim_y}", "x": aim_x, "y": aim_y,
+                             "proposed_as": f"x={x},y={aim_y}" if snapped else None,
+                             "snapped_to_ink": [snapped["left"], snapped["right"], snapped["top"],
+                                               snapped["bottom"]] if snapped else None,
+                             "row_reads": row_reads,
                              "row_pixels": band_pixels, "took_value": took_value,
                              "page_still_expected": guarded, "focused_entry": ok})
             if ok:
@@ -1495,10 +1518,15 @@ class CosmicSettingsWorkflow(Workflow):
         # The old free-standing guesses - the value's centre, and points 24-120 px in from the content area's
         # right edge - are kept only as the last tier: measured on 24.04 those were x=2790 and x=3284-3380
         # while the pencil's ink spans x=3165-3220, so every one of them landed beside the icon.
-        runs = self._ink_runs(state["frame"], scan)
-        fallback = ([(f"icon ink at x={run['left']}-{run['right']}", run["x"], y) for run in runs]
-                    + [(f"right edge - {offset}", right_edge - offset, y) for offset in offsets]
-                    + [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset, y)
+        # Every candidate without its own ink is aimed at the **band's** centre rather than the text line's
+        # mid-y: the failing 26.04 item aimed at y=361 for all nine candidates because that is the row's text
+        # centre, while the pencil's ink spans 327-357.  A candidate that does land near ink is moved onto that
+        # ink's own centre by `snap_point`, so the two paths agree.
+        icon_y = scan_top + scan[3] // 2
+        fallback = ([(f"icon ink at x={run['left']}-{run['right']}", run["x"], run["y"])
+                     for run in icon_runs]
+                    + [(f"right edge - {offset}", right_edge - offset, icon_y) for offset in offsets]
+                    + [(f"{offset} px past the value", value_word.box[0] + value_word.box[2] + offset, icon_y)
                        for offset in (16, 32)])
         affordance = locate(
             state["frame"], "",
@@ -1601,6 +1629,35 @@ class CosmicSettingsWorkflow(Workflow):
     #: be.  Measured on both COSMIC boxes: the pencil's box is **14 px tall** (24.04: x=3295-3312, y=327-341;
     #: 26.04: x=3829-3846, y=289-303), so a band built from the text's own 7 px height cannot segment it.
     ICON_HEIGHT = 36
+    #: how far back from a row's right edge its edit affordance is searched for.  Measured as the distance from
+    #: the row's right edge to the pencil's ink: **74-104 px** on the 26.04 single-output arrangement (right edge
+    #: 1805, pencil x 1701-1731) and **170-225 px** on 24.04's scale-2 arrangement (pencil x 3165-3220, the row's
+    #: right edge near 3390).  260 covers both.  It cannot be derived from the value word's box, which is the
+    #: mistake this replaces: on 26.04 that box reached *past* the icon, so a band starting 8 px right of it began
+    #: 22 px inside the icon and found nothing.  The cost of the wider band is that the value's own ink can
+    #: become a candidate; each candidate is judged by effect and rejected in one aim.
+    AFFORDANCE_REACH_PX = 260
+
+    def _affordance_band(self, label_word, value_word, right_edge: int) -> tuple[int, int, int, int]:
+        """The box a row's edit affordance is searched for in, from the row's own measured words.
+
+        Both edges of this box were wrong once, and the 26.04 single-output run is what proved it (bundle
+        `20261226T064413Z-d3e102`, item `system.hostname_changes`).  The band that run searched was
+        `[1723, 343, 82, 36]`, and the segmentation found nothing in it; the annotated sheet saved by that same
+        item, looked at afterwards, plainly draws the pencil at x ≈ 1701-1731, y ≈ 327-357.  So the band began
+        22 px **right of the icon's left edge** and 16 px below its top, which is enough to miss it entirely:
+        the value word's OCR box reaches past the icon on that arrangement, so a band starting "8 px right of the
+        value" starts inside the icon, and the icon's ink sits **above** the text line's mid-y, so a band
+        centred on the text misses it vertically too.
+
+        The rule that replaces it derives nothing from the value word's right edge except as an upper bound: the
+        band starts at whichever is further left - just past the value, or a fixed reach back from the row's
+        right edge (`AFFORDANCE_REACH_PX`, measured) - and its height is one icon above and below the text.
+        """
+        left = min(value_word.box[0] + value_word.box[2] + 8,
+                   right_edge - self.AFFORDANCE_REACH_PX)
+        top = max(0, label_word.box[1] - self.ICON_HEIGHT)
+        return left, top, right_edge - left, label_word.box[3] + self.ICON_HEIGHT + 8
     #: an unlabelled icon on a row is treated as this wide, in ink columns; see `_ink_runs`.  Measured, the
     #: About page's pencil spans 55 columns, and the gaps between words on that row are wider than 8.
     ICON_MIN_INK_COLUMNS = 8
@@ -1637,19 +1694,33 @@ class CosmicSettingsWorkflow(Workflow):
         columns = ink.mean(axis=0)
         runs: list[dict[str, Any]] = []
         start = None
+
+        def close_run(start: int, end: int) -> dict[str, Any]:
+            """One run's box, including the vertical centre of **its own ink**.
+
+            The vertical figure is the part that was missing.  Every aim in the failing 26.04 item used the
+            text line's mid-y (361); the pencil's ink spans y ≈ 327-357, so all of them landed 15-30 px below
+            the icon.  Aiming at the ink's own centre is the only vertical measurement available for something
+            OCR cannot name.
+            """
+            band_rows = ink[:, start:end]
+            rows = np.flatnonzero(band_rows.mean(axis=1) > 0.05)
+            centre = int(rows.mean()) if rows.size else crop.shape[0] // 2
+            return {"left": band[0] + start, "right": band[0] + end - 1,
+                    "ink_columns": end - start,
+                    "top": band[1] + int(rows[0]) if rows.size else band[1],
+                    "bottom": band[1] + int(rows[-1]) if rows.size else band[1] + crop.shape[0],
+                    "x": band[0] + (start + end) // 2, "y": band[1] + centre}
+
         for index, value in enumerate(columns):
             if value > 0.08 and start is None:
                 start = index
             elif value <= 0.08 and start is not None:
                 if index - start >= self.ICON_MIN_INK_COLUMNS:
-                    runs.append({"left": band[0] + start, "right": band[0] + index - 1,
-                                 "ink_columns": index - start,
-                                 "x": band[0] + (start + index) // 2})
+                    runs.append(close_run(start, index))
                 start = None
         if start is not None and crop.shape[1] - start >= self.ICON_MIN_INK_COLUMNS:
-            runs.append({"left": band[0] + start, "right": band[0] + crop.shape[1] - 1,
-                         "ink_columns": crop.shape[1] - start,
-                         "x": band[0] + (start + crop.shape[1]) // 2})
+            runs.append(close_run(start, crop.shape[1]))
         return runs
 
     def _find_row(self, label: str, *, item_id: str):

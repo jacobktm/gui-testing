@@ -113,6 +113,58 @@ class TestSuiteRunningGuard:
         assert "WARNING" in capsys.readouterr().out, "--allow-concurrent must still say what it did"
 
 
+class TestDestructiveTestsAreOptIn:
+    """Reboot and destructive tests never run unless an entry point asked for them.
+
+    This invariant was broken today, expensively.  `RUN_DESTRUCTIVE_TESTS` defaulted to
+    `1`, and the comment above the check said the opposite ("avoid running destructive
+    tests by default").  So a harness self-test invocation - `pytest tests/ -q`, typed
+    because the files under `tests/` read like unit tests - collected
+    `test_brightness_preserved_across_reboot` and the switchable-graphics transitions,
+    conftest armed autologin and a resume unit for them, and the **next boot replayed all
+    185 collected tests**: GPU transitions and reboots, unattended, for 40 minutes, on a
+    box the operator believed was idle.  The default is now `0`; `pytest.sh` exports `1`,
+    and the resume wrapper exports `1` because a resumed run is by definition a
+    `pytest.sh` run continuing.
+    """
+
+    def test_conftest_defaults_to_not_running_them(self):
+        source = Path(__file__).resolve().parent.parent.joinpath("conftest.py").read_text()
+        assert 'os.environ.get("RUN_DESTRUCTIVE_TESTS", "0")' in source, (
+            "the destructive-test gate must default off: only an entry point that arms the "
+            "recovery unit, the resume budget and the busy-checks may turn it on"
+        )
+
+    def test_the_entry_point_turns_them_on(self):
+        script = Path(__file__).resolve().parent.parent.joinpath("pytest.sh").read_text()
+        assert 'RUN_DESTRUCTIVE_TESTS="${RUN_DESTRUCTIVE_TESTS:-1}"' in script, (
+            "pytest.sh must opt in explicitly, or a real run would skip its own reboot tests"
+        )
+
+    def test_a_resumed_run_keeps_them_on(self):
+        from harness.reboot.autostart import build_resume_script
+
+        script = build_resume_script(
+            RUN_DIR,
+            pytest_args=["tests/system76-power"],
+            workdir=Path("/home/tester/gui-testing"),
+            python="/home/tester/gui-testing/.venv/bin/python3",
+            username="tester",
+            max_attempts=33,
+        )
+        assert "export RUN_DESTRUCTIVE_TESTS=1" in script, (
+            "the resume wrapper does not inherit pytest.sh's environment; without this a "
+            "resumed run would skip the very reboot tests it was resumed for"
+        )
+
+    def test_the_skip_reason_names_the_entry_point(self):
+        source = Path(__file__).resolve().parent.parent.joinpath("conftest.py").read_text()
+        assert "./pytest.sh" in source.split("RUN_DESTRUCTIVE_TESTS")[1][:600], (
+            "a skipped reboot test has to say how to run it for real, or the next person "
+            "types the same bare pytest command"
+        )
+
+
 @pytest.fixture
 def fake_sysctl(monkeypatch):
     """Point the helper's sysctl paths at a writable copy of the relevant knobs."""

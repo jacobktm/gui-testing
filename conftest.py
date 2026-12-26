@@ -495,11 +495,20 @@ def pytest_collection_modifyitems(config, items):
                 # Replace test body with no-op to avoid side effects.
                 item.runtest = lambda: None
 
-    # Avoid running destructive/state-changing tests by default on a dev box.
-    if os.environ.get("RUN_DESTRUCTIVE_TESTS", "1") != "1":
+    # Destructive and reboot tests need an explicit opt-in, and the entry point that
+    # provides it is `pytest.sh`.  The default used to be "1" - the opposite of the
+    # comment above it - and that inversion cost a lab box today: a harness self-test
+    # invocation (`pytest tests/ -q`, typed because the files under `tests/` looked like
+    # unit tests) collected the brightness-across-reboot and switchable-graphics tests, so
+    # conftest armed autologin and a resume unit, and the next boot replayed **all 185
+    # collected tests** - GPU transitions, reboots, the lot - unattended for 40 minutes
+    # while the operator believed the box was idle.  A resumed run re-exports this through
+    # its own wrapper, so `pytest.sh` runs are unaffected.
+    if os.environ.get("RUN_DESTRUCTIVE_TESTS", "0") != "1":
         skip_destructive = pytest.mark.skip(
-            reason="destructive/state-changing test (including every reboot test); "
-            "set RUN_DESTRUCTIVE_TESTS=1 to run it"
+            reason="destructive/state-changing test (including every reboot test); run it through "
+            "./pytest.sh, which arms the recovery unit, the resume budget and the busy-checks, "
+            "or set RUN_DESTRUCTIVE_TESTS=1 deliberately"
         )
         for item in items:
             if item.get_closest_marker("destructive") or item.get_closest_marker("reboot"):

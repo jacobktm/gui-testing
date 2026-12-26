@@ -252,6 +252,43 @@ CLOCK_SECONDS = re.compile(r"\d{1,2}:\d{2}:\d{2}(?![\d:])")
 #: before the meridiem, and `\\b` after the digits demands a non-word character - so a pattern that looked
 #: correct rejected a clock that was showing seconds.  Measured on 10.17.90.120 on 2026-12-24, where the
 #: assertion failed on the string `December 24, 2026 at 3:18:36PM`.
+#:
+#: Seconds as tesseract actually reads them: punctuation where a digit should be.  Measured on 10.17.90.120
+#: (24.04) on 2026-12-26, bundle `20261226T063438Z-eaa5ff`, where this item **failed** on the page's own words:
+#:
+#:     December 26, 2026 1:12:;04AM
+#:
+#: That clock shows seconds - `1:12` then a colon, then a `;` misread for a digit, then `04` - and the strict
+#: pattern above cannot match it.  So the failure was this harness's reading, and it was reported as the
+#: product's.  The tolerance is deliberately narrow: **punctuation only**, one to three characters, between the
+#: minutes and the seconds digits.  A clock without seconds separates the time from everything else with
+#: whitespace (`1:12 AM`, `22:30`), which this cannot cross, and a stray date like `1:12, 2026` is excluded
+#: because a space follows the comma.
+CLOCK_SECONDS_NOISY = re.compile(r"\d{1,2}:\d{2}[^\w\s]{1,3}\d{1,2}(?![\d:])")
+
+
+def _seconds_in(text: str) -> dict:
+    """Whether a seconds field is present in this read, and how sure of that the read allows the harness to be.
+
+    `seen` is `True`, `False`, or `None`:
+
+    * `True` - a seconds field is there, read exactly or through punctuation noise, with the matched span;
+    * `False` - the clock reads **cleanly** and has no seconds, which is a claim about the product;
+    * `None` - there is no well-formed clock in this text at all, so nothing may be claimed either way.
+
+    That third case is why an item skips instead of failing: on this UI a garbled time string has looked like a
+    missing feature more than once, and "I cannot read it" and "it is not there" have to stay separate sentences.
+    """
+    exact = CLOCK_SECONDS.search(text)
+    if exact:
+        return {"seen": True, "how": "exact", "token": exact.group(0)}
+    noisy = CLOCK_SECONDS_NOISY.search(text)
+    if noisy:
+        return {"seen": True, "how": "through punctuation noise", "token": noisy.group(0)}
+    clean = CLOCK_12.search(text) or CLOCK_24.search(text)
+    if clean:
+        return {"seen": False, "how": "clean clock, no seconds", "token": clean.group(0)}
+    return {"seen": None, "how": "no well-formed clock in this read", "token": None}
 
 
 @pytest.fixture
@@ -401,13 +438,26 @@ def test_seconds_appear_in_the_settings_preview(settings, applet_page):
             f"a pane that did not open or closed early shows this as a row that cannot be reached")
         pane = _close_pane(settings, item_id=f"{SECONDS}.preview-close")
         text = pane["preview_text"]
-        if not (CLOCK_12.search(text) or CLOCK_24.search(text)):
+        reading = _seconds_in(text)
+        if reading["seen"] is None:
+            # One more look before the assertion, for the reason the panel band taught on 26.04: the same crop
+            # reads as 52 legible characters in one capture and `I ea ae eee` in the next.
+            again = settings.content_words(item_id=f"{SECONDS}.preview-reread").get("text", "")
+            if CLOCK_12.search(again) or CLOCK_24.search(again):
+                print(f"[time] the preview's first read held no well-formed clock ({text[:120]!r}); "
+                      f"re-read: {again[:120]!r}", flush=True)
+                text, reading = again, _seconds_in(again)
+        if reading["seen"] is None:
             pytest.skip(
-                f"no clock preview could be read on the Date & time page after closing the pane "
-                f"(tried {pane['closed_by']}), so this half cannot be judged; words: {text[:240]!r}")
-        assert CLOCK_SECONDS.search(text), (
-            f"{SECONDS_KEY} reads true, the page is showing a clock, and that clock has no seconds field: "
-            f"{text[:240]!r}.  Drawn by: {run_witness(VERSION_QUERY)['answer']}")
+                f"the Date & time page's preview could not be read well enough to say whether its clock has "
+                f"seconds (pane closed by {pane['closed_by']}), so this half cannot be judged; words: {text[:240]!r}")
+        if reading["how"] == "through punctuation noise":
+            print(f"[time] the preview's seconds field read through OCR noise: {reading['token']!r} "
+                  f"in {text[:120]!r}", flush=True)
+        assert reading["seen"] is True, (
+            f"{SECONDS_KEY} reads true, the page is showing a clock that reads cleanly "
+            f"({reading['token']!r}), and that clock has no seconds field: {text[:240]!r}.  Drawn by: "
+            f"{run_witness(VERSION_QUERY)['answer']}")
     finally:
         # The row lives on the pane, and this test closed the pane to read the preview, so the pane has to be
         # opened again before the setting can be put back.  Forgetting that leaves the box showing seconds
@@ -442,7 +492,7 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
     try:
         assert move["to"] == "true", (
             f"could not get {SECONDS_KEY} to read true: {move}")
-        if CLOCK_SECONDS.search(before_text):
+        if _seconds_in(before_text)["seen"]:
             print(f"[time] WARNING: {SECONDS_KEY} read false and the panel still showed seconds "
                   f"({before_text!r}); the claim tested here is the on direction, so this is noted and "
                   f"not failed", flush=True)
@@ -454,9 +504,10 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
             band = settings.panel_band(item_id=f"{SECONDS}.panel+{wait}", evidence=True, model_fallback=True)
             text = band.get("text") or ""
             readings.append({"after_seconds": wait, "text": text,
-                             "seconds": bool(CLOCK_SECONDS.search(text)),
+                             "seconds": _seconds_in(text)["seen"] is True,
+                             "seconds_how": _seconds_in(text)["how"],
                              "how": band.get("how"), "plausible": bool(band.get("plausible_clock"))})
-            if CLOCK_SECONDS.search(text):
+            if _seconds_in(text)["seen"] is True:
                 return
 
         box = before.get("box") or [0, 0, 0, 0]
@@ -465,7 +516,7 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
         nudged = settings.panel_band(item_id=f"{SECONDS}.panel+nudge", evidence=True, model_fallback=True)
         nudged_text = nudged.get("text") or ""
         readings.append({"after_seconds": elapsed, "text": nudged_text,
-                         "seconds": bool(CLOCK_SECONDS.search(nudged_text)),
+                         "seconds": _seconds_in(nudged_text)["seen"] is True,
                          "after_pointer_nudge": True,
                          "how": nudged.get("how"), "plausible": bool(nudged.get("plausible_clock"))})
         if not any(entry.get("plausible") for entry in readings):
@@ -479,7 +530,7 @@ def test_seconds_appear_in_the_top_panel(settings, applet_page):
         mechanism = (
             "the strip shows seconds **after a pointer nudge**, so the value reached the applet and only the "
             "damage is missing - the stale-repaint class, measured across this UI"
-            if CLOCK_SECONDS.search(nudged_text) else
+            if _seconds_in(nudged_text)["seen"] is True else
             "a pointer nudge changes nothing either, so the applet is not applying the value at all")
         pytest.fail(
             f"{SECONDS_KEY} reads true and {PANEL_GRACE_SECONDS[-1]} s later the panel still reads "

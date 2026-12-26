@@ -987,6 +987,17 @@ fraction of a 1067 px one.  Combined with the drift measured earlier today - the
 drawing on HDMI in one session and on eDP in the next, which `cosmic-randr xwayland --primary` did
 not move back - the two-output arrangement makes stored applet coordinates unreliable on this box.
 
+That first reading deserves a correction, because the arithmetic does not support it.  The HDMI menu
+is y 40..618 (578 px) and its rows sit at 0.19 / 0.28 / 0.37 **of the menu**; a menu drawn 359 px tall
+on the 1067 px eDP would put those same rows at 0.108 / 0.139 / 0.169 of that output - within a few
+points of the stored 0.105 / 0.140 / 0.175.  If the icon at 0.9627 on the eDP tray had been the battery
+applet, some y in 0.08..0.30 would have hit.  None did, so **the tray's icon column is not the same on
+every output**: what opened on the eDP was some other applet's menu.  That matters for any future work
+here, because it means making the applet items resolution-independent is not a matter of storing
+menu-relative fractions (a good idea on its own, and the numbers above are what they would be) - it
+means **re-identifying the icon by effect on each output**, which is what the flavor's mapping procedure
+already does on one output and would have to do per output.
+
 So the lab arrangement for 26.04 is now **one enabled output**, HDMI-A-1 2560x1440 at 0,0 scale 1,
 with eDP-1 disabled (`cosmic-randr disable eDP-1`), which is the arrangement the stored `Coords.POP_26`
 fractions were measured against.  Verified by witness, not assumed:

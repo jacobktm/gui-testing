@@ -1010,3 +1010,17 @@ here, and it is the reason the 26.04 power-applet items can be trusted again: th
 
 Owed: one clean `./pytest.sh system76-power` on that arrangement at digest `6ef65b0`, with nothing
 else driving the box.
+
+Two measurements that make the arrangement usable, and one more self-inflicted hazard:
+
+* **The disabled output survives a reboot.** After the arming reboot, `cosmic-randr list` still reports
+  `eDP-1 (disabled)` and `HDMI-A-1 (enabled)`, so the single-output arrangement outlives a suite's own
+  multi-boot cycle - without that, a run would drift back into the two-output state halfway through.
+* `pytest.sh --cleanup` on that box exited **4** while still doing its work: the marker removed, idle
+  restored, sudo grant absent, and it reported `boot-time recovery unit: ENABLED - harness state is still
+  on this machine`.  The non-zero code is the state it refused to tear down, not a failed cleanup - which is
+  what made the next deploy's busy-check pass honestly instead of on a guess.
+* `pkill -f "python.*pytest"` over ssh killed **its own shell**: the remote `bash -c` command line contains
+  that pattern, so pkill matched the session running it and the ssh exited 255 while the target process went
+  unharmed.  Same lesson as `settings_running`'s `-f` match on the harness's own command line, now seen from
+  the other side; the fix on both sides is a pattern that cannot match its own text (`"[r]esume-run"`).

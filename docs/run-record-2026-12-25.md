@@ -1521,3 +1521,48 @@ assert (None is not None)
 returning the lone output's name would put `open_settings` into a re-launch loop on a box with no choice to make -
 the very cost the single-output case exists to avoid.  Fixed by splitting the claim I had fused in one test: one
 enabled output is no preference, and a disabled scale-2 connector cannot win a tie between two live panels.
+
+## A run that never started, and the collector that reported someone else's result
+
+26.04's full 33-item COSMIC run did not happen.  The harness said so plainly:
+
+```
+GUI preflight: clicking the desktop's open coordinate and looking for a menu...
+wayland: none (no wayland-N socket in /run/user/1000)
+FAIL: could not determine the display geometry: cosmic-randr, xrandr and GDK all failed (…)
+Refusing to start: the desktop did not respond to the harness.
+  Unlock the session (or fix injection), then start again; or set GUI_TESTING_SKIP_GUI_PREFLIGHT=1 …
+pytest.sh rc=1
+```
+
+and it created **no bundle**.  That is the guard doing its job: with no compositor, clicking would produce
+failures that look like the desktop's, so the run is refused instead.
+
+The cause was mine, and I made it twice in one day: `arm_gui_session.sh` step 1 reads the sudo passphrase from
+stdin, and I invoked it without `printf '%s\n' system76 |` on the pipe.  So the box stayed at
+`cosmic-greeter`, `cosmic-randr` answered `Error: WaylandConnection(NoCompositor)`, and `pytest.sh` refused.
+
+What bothers me more is what happened after the refusal.  My collector defined "the result" as
+
+```
+ls -1dt ~/gui-testing/artifacts/*/ | head -1
+```
+
+so it printed the **previous** bundle's report - `passed: 4, not_run: 29, Run status: unknown` from
+`20261226T052609Z-3978a9` - as though it were the verdict of a run that had never started.  A missing result was
+rendered as a borrowed one, and the borrowed numbers happened to be plausible.
+
+Both halves are now closed:
+
+* **the run announces its own directory.**  `_ensure_run` prints `GUI testing: RUN_DIR=<path>` (flushed) into the
+  log, so "which bundle did this run make" is a grep rather than a guess, and "none" is a distinguishable
+  outcome.  Pinned in `tests/test_run_report.py`, including the flush - an announcement sitting in a buffer is
+  not one.
+* **the arm failure names its own cause at the point of failure**: the passphrase goes on stdin, over a plain
+  `ssh` and never `-t`, and the cascade that follows when it is missing (greeter → `NoCompositor` → refused
+  run).  The requirement was already documented - in the script's header comment - which is precisely why
+  reading a header comment is not the same as having the failing step tell you.
+
+Worth keeping the good part of this: three separate guards worked on that day - the GUI preflight refused a
+sessionless run, `pytest.sh`'s busy-check refused to race a live suite, and a bare `pytest` armed nothing.  The
+errors that cost time today were all in the layer I write by hand in a shell.

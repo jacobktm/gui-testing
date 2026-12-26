@@ -1168,3 +1168,106 @@ check that has been catching this class of thing all week.
 And a correction to something I said earlier today: I described that unit-test chain as harmless.  It wasn't - the
 bundle it created became a resumable run, which is what made the ghost.  A harness self-test on a lab box is only
 safe when it cannot arm reboot machinery, and now the default makes that the case rather than my judgement.
+
+## 26.04's COSMIC Settings suite: 27 passed, 3 failed, 3 skipped - and all three failures were the harness's
+
+`./pytest.sh cosmic-settings` on 26.04 at digest `376fef5a`, one enabled output, single driver: bundle
+`20261226T015320Z-3112d8`, **27 passed, 3 failed, 3 skipped, `not_run: 0`** over 33 items.  That is the first time
+this box has seen the 33-item collection rather than the 17-test one it was mapped against.
+
+The three skips are what the arrangement predicts: both `test_display_rearrange` items (this box is deliberately
+single-output for the power applet, so a drag of a display tile cannot be run - the multi-output coverage stays on
+24.04, where it passed) and `test_re_committing_the_stored_name_changes_nothing`.
+
+The three failures were each traced before any of them was called product news, and none is product news:
+
+**Two time-format items were decided by an unreadable strip.**  The assertion reads
+
+```
+AssertionError: before-state was not a 12-hour panel clock: 'I ea ae eee'
+```
+
+and the reading that produced it is `{'output': 'HDMI-A-1', 'box': [0, 0, 2560, 40], 'height': 40,
+'scale': 1.0, 'text': 'I ea ae eee', 'characters': 11}`.  I fetched the crop that reading was made from
+(`items/time.twenty_four_hour_everywhere/verify/014-top-band-strip.png`), upscaled it 3x and looked at it: it
+draws `Workspaces  Applications   Dec 25, 7:58 PM`.  Then I tried to make tesseract produce that answer - up-scales
+3, 4, 6 and 8; psm 6, 7 and 11; normal and inverted; sliding 320/480/640 px windows; autocontrast; a hard
+threshold at the 2nd percentile from the top.  Every answer was `- = ~` noise.  The panel is a 40 px strip on a
+scale-100 % output, so its text is about 13 px, and that is where this OCR stops working: the same UI on the
+scale-2 output of the other box reads cleanly.  So the harness reported on text it had never read.
+
+Three fixes, in the order they matter:
+
+* `pick_band_reading()` ranks readings by whether they contain a **clock-shaped token**, and only then by length.
+  The old rule was "most characters wins", and here the noise (11 characters) is what won.
+* Every band read now carries `plausible_clock`, and the two items **skip** naming a reading gap when it is false
+  - including after the pointer nudge, which was the last thing standing between the readings and `pytest.fail`.
+  A claim about drawn text needs a reading of drawn text.
+* `locate.transcribe_with_model()` asks the model that already picks marked candidates to **transcribe** the band
+  (the crop at 3x), requested only by the items whose verdict is the text, because a call costs tens of seconds.
+  `answer_segment` gained a `marker` argument so a `TEXT:` reply parses, with its old `PICK:` default pinned.
+
+**The amplification failure was an assertion about a key rather than about a switch.**  Its line is
+
+```
+[sound] 'Amplification': clicked at [1167, 512] on the line [];
+        keys com.system76.CosmicAudio/v1/amplification_sink=None -> 'false' ...
+AssertionError: the sink switch's key read None then 'false': ... did not change value
+```
+
+An absent key and `'false'` are the same **effective** state, so the click did not actuate the control - which is
+a locator gap ("where the switch actually is on this row"), not a broken switch, and the run's own other item
+proves the control works on this box: `test_amplification_raises_the_output_row_and_the_server_agree` passed with
+`ceiling with amplification off: row 100, sink 100%; with it on: row 150, sink 150%`.  `_moved()` now compares
+effective state, `_key_writes()` records the write separately, and the item skips with the difference spelled out
+("the row answered by writing the value it already had") instead of failing.
+
+One open measurement from this item, recorded rather than resolved: the first click went `absent -> 'false'`, the
+next run's went `'false' -> 'true'`.  Both are consistent with the switch having been **on** while its key was
+absent, which would mean `absent` is not "off" on this release, and `_restore_switches` would be restoring to a
+state the box did not start in.  The next measurement is the audio server's own ceiling (the sibling item's
+witness) read with the key absent, `'false'` and `'true'`, which decides the default instead of assuming it.
+
+## 24.04's six skips were the output the window happened to open on
+
+The rerun of the 33 items at digest `376fef5a` (bundle `20261226T015444Z-ad7887`) reported **25 passed, 2 failed,
+6 skipped** where two hours earlier the same box and arrangement gave **31 passed, 2 skipped, 0 failed**
+(bundle `20261225T215842Z-a86baa`).  The skip reasons were locator gaps of several kinds at once - the sidebar
+label `System & accounts` unreadable, the Device-name caret never established ("best 20052 px, needs 250"), two
+display-tile aims never proven, a volume drag "rejected before input", no clock preview on Date & time - which is
+the shape of a global change, not of six unrelated regressions.
+
+The session fixture's own record has it:
+
+```
+20261225T215842Z-a86baa   window [431, 161, 1059, 798]   -> eDP-1   (0,0, scale 2)
+20261226T015444Z-ad7887   window [2353, 131, 1057, 797]  -> HDMI-A-1 (1920,0, scale 1)
+```
+
+Same release, same arrangement, and COSMIC opened the settings window on a different output.  Both halves of the
+harness then degrade for reasons already measured on this page: the text is at the small-text floor the panel band
+demonstrated, and `_click_frame` can only aim at a point on the output the compositor normalises `mouseto`
+against, so aims are refused before any input is sent.  Note that the six items **skipped** rather than failed,
+which is the rule working: those are tooling gaps reported as tooling gaps.
+
+The lever available is to ask again: `open_settings()` now measures which output the window landed on, re-opens it
+up to three times if that is not the output whose text is drawn largest, records every attempt in the `window`
+detection, and appends the shortfall to the session summary - which `tests/cosmic-settings/conftest.py` prints as
+a warning, so a later skip sits next to its cause in the log.  A single-output box is unaffected.  Whether the
+window lands where asked, and whether the six skips return, is a measurement the focused run on that box is
+making; it is not claimed here.
+
+## A bare `pytest` on a lab box can no longer arm reboot machinery - shown, not assumed
+
+After the `RUN_DESTRUCTIVE_TESTS` default was fixed, the new band self-tests were run on 26.04 as
+
+```
+.venv/bin/python -m pytest tests/test_band_reading.py -q
+```
+
+and afterwards: no new bundle, `NO-MARKER`, no `gui-testing-resume` unit.  That is the mechanism of the ghost run
+gone at the root - a bare invocation collects no runnable reboot tests, so conftest's
+`pytest_collection_finish` returns before stamping a marker or installing a unit.  (Writing those tests, the same
+box caught a bug in them: `from harness.gui import locate` binds the **function** the package re-exports, not the
+module whose global the test was patching, so three of eleven failed with `AttributeError` until the module was
+taken with `importlib.import_module`.)

@@ -1111,3 +1111,60 @@ writes the report, so the teardown and my arming were about to race the same aut
 finished run; that one was a ghost, and the resume wrapper now refuses to replay a bundle with no `reboot-marker`
 (see the entry above).  A guard that blocks real collisions and ghosts alike still has to be able to tell them
 apart, which is what `reboot-marker`, the boot id and the recorded pid are for.
+
+## `pytest tests/` on a lab box replayed 185 tests to itself, because the destructive gate defaulted on
+
+I typed, on 10.17.90.120:
+
+```
+.venv/bin/python -m pytest tests/ -q
+```
+
+because the files under `tests/` read like unit tests. They are not only unit tests: the same tree holds
+`test_brightness_preserved_across_reboot` and the switchable-graphics transitions.  So the invocation collected
+reboot tests, and conftest's `pytest_collection_finish` did exactly what it is written to do for that case - arm
+autologin and install a resume unit, storing `pytest_args=["tests/", "-q"]`.  When the box next booted, the journal
+says:
+
+```
+17:12:37 systemd[1528]: Starting gui-testing-resume.service - Resume GUI testing pytest run after reboot...
+17:12:38 sh[3784]:      === Resuming pytest run: .../artifacts/20261225T235412Z-df264b ===
+```
+
+and that replay ran **all 185 collected tests** - harness self-tests, both checklist suites, the GPU transitions,
+the reboot tests - for about 40 minutes, unattended, while I was arming the box around it and believing it was
+idle.  Its bundle reports `151 passed, 19 failed, 15 skipped, not_run: 0`, and my collector watched it grow from
+21 items to 189.
+
+**It is a bundle with no meaning for the checklists** - a mix of suites in an order no suite asks for, on a box
+with no `pytest.sh` setup - and I am recording it as an incident, not as a result.  Two of the failures next to it
+are also why its `19 failed` should not be read as product news: without `pytest.sh`'s privileged setup, most of
+the destructive tests failed rather than succeeded (`test_brightness_preserved_across_reboot`,
+`test_graphics_transition[integrated_to_hybrid]`, `[hybrid_to_compute]`).  Afterwards the box was on
+`graphics: hybrid` with no run marker and no resume unit.  That is less damage than the episode sounds like, but
+the safety came from the missing setup, which is luck, not design.
+
+The design flaw is one character, and its comment contradicts it:
+
+```python
+# Avoid running destructive/state-changing tests by default on a dev box.
+if os.environ.get("RUN_DESTRUCTIVE_TESTS", "1") != "1":
+```
+
+The default was **on**.  Now:
+
+```python
+if os.environ.get("RUN_DESTRUCTIVE_TESTS", "0") != "1":
+```
+
+with the skip reason naming `./pytest.sh` as the way to run them, because that entry point is what arms the
+recovery unit, the resume budget and the busy-checks.  Nothing else changes: `pytest.sh` exports
+`RUN_DESTRUCTIVE_TESTS=1` at line 43, and the resume wrapper already exports `1` (a resumed run is by definition a
+`pytest.sh` run continuing).  `TestDestructiveTestsAreOptIn` pins the default, the entry point's opt-in, the resume
+wrapper's opt-in and the wording of the skip reason.  While writing that test the hook's advisory name check caught
+`RUN_DIR` being read without being bound - a `NameError` waiting on a path no run had taken yet - which is the same
+check that has been catching this class of thing all week.
+
+And a correction to something I said earlier today: I described that unit-test chain as harmless.  It wasn't - the
+bundle it created became a resumable run, which is what made the ghost.  A harness self-test on a lab box is only
+safe when it cannot arm reboot machinery, and now the default makes that the case rather than my judgement.

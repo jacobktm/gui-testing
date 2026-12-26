@@ -379,6 +379,7 @@ class CosmicSettingsWorkflow(Workflow):
         wanted = self._readable_output()
         attempts: list[dict[str, Any]] = []
         typed = None
+        restored_placement = False
         for launch in range(1, self.PLACEMENT_ATTEMPTS + 1):
             key("leftmeta")
             time.sleep(SETTLE["launcher"])
@@ -399,7 +400,24 @@ class CosmicSettingsWorkflow(Workflow):
                 landed = here.name if here else None
             attempts.append({"launch": launch, "window": self.window, "on": landed,
                              "changed_pixels": total})
-            if wanted is None or landed == wanted.name or launch == self.PLACEMENT_ATTEMPTS:
+            if wanted is None or landed == wanted.name:
+                break
+            # Measured on 24.04 (bundle `20261226T053021Z-9d8523`), three launches in a row:
+            #
+            #     launch 1  [2353, 131, 1057, 797]  on HDMI-A-1   197240 px changed
+            #     launch 2  [2353, 131, 1057, 797]  on HDMI-A-1   197262 px changed
+            #     launch 3  [2353, 131, 1057, 797]  on HDMI-A-1   197401 px changed
+            #
+            # The window is the same box to the pixel.  COSMIC restores the placement of an app it has opened
+            # before, so asking again cannot work: that box is not a roll, it is a memory.  Two identical boxes
+            # are therefore the end of this loop, not its midpoint - a third launch costs ~20 s and buys a third
+            # copy of the same number.  What could change the placement is a different lever (the state key that
+            # stores it, or moving the window), and those are named here rather than attempted blind.
+            if len(attempts) >= 2 and attempts[-2]["window"] == attempts[-1]["window"]:
+                restored_placement = True
+                print(f"  [cosmic] {self.window} on {landed} again, to the pixel: COSMIC restores where it put "
+                      f"this window, so re-opening it cannot move it.  Stopping at {launch} launches",
+                      flush=True)
                 break
             print(f"  [cosmic] the settings window opened on {landed} at {self.window}; {wanted.name} draws "
                   f"the same controls at scale {wanted.scale}, where the text is legible and the clicks are "
@@ -426,7 +444,8 @@ class CosmicSettingsWorkflow(Workflow):
             "placement": {"wanted": wanted.name if wanted else None,
                           "wanted_scale": wanted.scale if wanted else None,
                           "landed": focused.name if focused else None,
-                          "launches": len(attempts), "attempts": attempts},
+                          "launches": len(attempts), "attempts": attempts,
+                          "compositor_restored_it": restored_placement},
             "process_alive": alive,
             "note": "the window is what the launch changed; COSMIC publishes no window tool, and "
                     "the focused output is an assumption that click conversion is checked against",

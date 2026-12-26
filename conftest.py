@@ -97,6 +97,14 @@ def _ensure_run(config) -> RunArtifacts:
             },
         )
     config._gui_run = run
+    # Announce the bundle, in the log, in a form a caller can grep.  Without this, the only way to find "the
+    # bundle this run produced" is the newest directory under the artifacts root - and that reads the *previous*
+    # run's bundle whenever the run being watched never created one.  Measured 2026-12-26 on 10.17.91.235: the
+    # arm step failed, `pytest.sh` refused to run, and a collector built on `ls -1dt | head -1` printed the
+    # earlier bundle's report as if it were the new run's verdict.  One line naming the directory makes "no
+    # bundle was produced" a distinguishable outcome, which is the whole difference between a missing result and
+    # a borrowed one.
+    print(f"GUI testing: RUN_DIR={run.run_dir}", flush=True)
     # From here on every completed test is recorded against this run, so a
     # later boot can skip it.
     config._gui_resume_dir = run.run_dir

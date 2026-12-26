@@ -118,6 +118,57 @@ class TestSuiteRunningGuard:
         assert "WARNING" in capsys.readouterr().out, "--allow-concurrent must still say what it did"
 
 
+    def test_a_bare_pytest_cannot_arm_the_reboot_machinery(self, tmp_path):
+        """End to end, not by reading the source: run pytest the way an operator would type it, and prove nothing was armed.
+
+        This is the mechanism of the ghost run of 2026-12-25 - `pytest tests/ -q` collected the reboot tests, so
+        conftest installed autologin and a resume unit, and the next boot replayed 185 tests unattended.  The
+        source-level needles above pin the default; this one pins the **consequence**, which is what actually
+        matters: no run marker, no resume unit, no bundle.  Everything is redirected into `tmp_path` (HOME and
+        the artifacts root), so if the mechanism ever regresses the evidence lands here and the assertion says
+        which file appeared, rather than leaving a lab box armed.
+        """
+        import subprocess
+        import sys
+
+        repo = Path(__file__).resolve().parent.parent
+        env = dict(os.environ)
+        env.update({
+            "HOME": str(tmp_path),
+            "GUI_TESTING_ARTIFACTS": str(tmp_path / "artifacts"),
+            "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
+            "XDG_CONFIG_HOME": str(tmp_path / ".config"),
+            "XDG_STATE_HOME": str(tmp_path / ".local" / "state"),
+            "XDG_DATA_HOME": str(tmp_path / ".local" / "share"),
+        })
+        env.pop("RUN_DESTRUCTIVE_TESTS", None)
+        env.pop("GUI_TESTING_RESUMED", None)
+        env.pop("GUI_TESTING_RUN_DIR", None)
+        (tmp_path / "runtime").mkdir()
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "tests/test_run_report.py", "-q",
+             "-p", "no:cacheprovider", "--no-header"],
+            cwd=str(repo), env=env, capture_output=True, text=True, timeout=600,
+        )
+        assert result.returncode == 0, (
+            f"the bare invocation should still run its own tests (it is a unit-test file): "
+            f"rc={result.returncode}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
+
+        marker = tmp_path / ".local" / "share" / "gui-testing" / "run-active"
+        assert not marker.exists(), (
+            f"a bare `pytest` armed a run marker at {marker}: the destructive/reboot gate has opened again. "
+            f"stdout:\n{result.stdout[-1500:]}")
+        units = list((tmp_path / ".config" / "systemd" / "user").glob("*gui-testing*")) if (
+            tmp_path / ".config" / "systemd" / "user").is_dir() else []
+        assert not units, f"a bare `pytest` installed a resume unit: {units}"
+        bundles = sorted(p.name for p in (tmp_path / "artifacts").glob("20*")) if (
+            tmp_path / "artifacts").is_dir() else []
+        assert not bundles, (
+            f"a bare `pytest` created run bundle(s) {bundles}; a file under tests/ is not a run, and a bundle "
+            "is what the busy-checks and the boot-time recovery unit read as one")
+
+
 class TestProcessLiveness:
     """/proc says a pid exists; that is not the same question as "can it still do work".
 

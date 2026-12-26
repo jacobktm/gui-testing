@@ -63,7 +63,20 @@ if [[ -n "$LIVE" ]]; then
 fi
 
 echo "== step 1: sudoers rule, autologin, linger, keep-setup =="
-GUI_TESTING_SUDO_STDIN=1 ./pytest.sh --setup-only || { echo "not armed: --setup-only failed" >&2; exit 1; }
+if ! GUI_TESTING_SUDO_STDIN=1 ./pytest.sh --setup-only; then
+    echo "not armed: --setup-only failed." >&2
+    # Named at the point of failure rather than only in this script's header, because it is the failure mode
+    # that recurs: measured twice on 2026-12-26 (10.17.90.120 and 10.17.91.235), an arm invoked without the
+    # passphrase on stdin fails here, and everything downstream then misreads.  The box stays at
+    # `cosmic-greeter`, `cosmic-randr` answers `Error: WaylandConnection(NoCompositor)`, `pytest.sh` refuses to
+    # run, and an operator watching only the later steps concludes the desktop is broken.
+    echo "  This step reads the sudo passphrase from stdin.  Drive it as:" >&2
+    echo "    printf '%s\\n' <sudo-passphrase> | ssh <box> 'bash scripts/arm_gui_session.sh'" >&2
+    echo "  (a plain ssh, never -t: a remote tty echoes the passphrase back into the transcript)." >&2
+    echo "  If it still fails, the passphrase is not the problem: run './pytest.sh --setup-only' by hand" >&2
+    echo "  on the box and read what it says." >&2
+    exit 1
+fi
 
 echo ""
 echo "== step 2: idle/suspend/screen-off set to None, originals NOT kept =="

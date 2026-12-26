@@ -43,6 +43,23 @@ def _fake_session(collected: list[str], selected: list[str]):
     return SimpleNamespace(config=config, items=items)
 
 
+class TestTheRunAnnouncesItsOwnDirectory:
+    """So a caller never has to guess the bundle from "the newest directory"."""
+
+    def test_conftest_prints_the_run_dir_when_it_creates_one(self):
+        source = Path(__file__).resolve().parent.parent.joinpath("conftest.py").read_text()
+        assert 'print(f"GUI testing: RUN_DIR={run.run_dir}"' in source, (
+            "the bundle's path has to be in the log in a greppable form: `ls -1dt | head -1` reads the PREVIOUS "
+            "run's bundle when this one never created one, and on 2026-12-26 that made a refused run look like "
+            "it had reported `passed: 4, not_run: 29`")
+
+    def test_the_announcement_is_flushed(self):
+        """A line that sits in a buffer when the caller is tailing a log is not an announcement."""
+        source = Path(__file__).resolve().parent.parent.joinpath("conftest.py").read_text()
+        line = next(line for line in source.splitlines() if 'RUN_DIR=' in line)
+        assert "flush=True" in line, line
+
+
 class TestSelectionIsWhatGetsRecorded:
     def test_a_filter_is_recorded_apart_from_the_shortfall(self):
         collected = ["tests/cosmic-settings/test_a.py::one", "tests/cosmic-settings/test_a.py::two",
